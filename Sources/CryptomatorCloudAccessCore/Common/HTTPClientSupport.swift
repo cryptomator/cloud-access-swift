@@ -157,22 +157,6 @@ enum HTTPClientSupport {
 		return url
 	}
 
-	/**
-	 Copies up to `maxLength` bytes from the current offset of the file handle into a temporary file, which the caller deletes.
-
-	 - Returns: The temporary file and the number of bytes copied, which is 0 at the end of the file.
-	 */
-	static func writeTemporaryFile(copyingUpTo maxLength: Int, from fileHandle: FileHandle) throws -> (URL, Int) {
-		var writtenLength = 0
-		let url = try writeTemporaryFile { temporaryFileHandle in
-			while writtenLength < maxLength, let data = try fileHandle.read(upToCount: min(temporaryFileBufferLength, maxLength - writtenLength)), !data.isEmpty {
-				try temporaryFileHandle.write(contentsOf: data)
-				writtenLength += data.count
-			}
-		}
-		return (url, writtenLength)
-	}
-
 	/// Moves the body of a 2xx response to `stagingURL`, and returns a short body of any other response as data, so that its error can be parsed.
 	static func downloadHandler(movingTo stagingURL: URL, maxErrorBodyLength: Int) -> SplitURLSession.DownloadHandler {
 		return { location, response in

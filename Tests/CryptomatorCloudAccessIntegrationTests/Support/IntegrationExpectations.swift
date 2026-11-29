@@ -68,10 +68,14 @@ func patternedData(length: Int, seed: UInt32) -> Data {
 	return words.withUnsafeBufferPointer { Data(buffer: $0) }
 }
 
-/// Uploads patterned data of the length as a new file and then replacing it, and expects each download to equal its upload.
-func expectUploadRoundTrips(ofLength length: Int, to cloudPath: CloudPath, through provider: CloudProvider, in context: IntegrationTestContext) async throws {
+/**
+ Uploads patterned data as a new file and then replacing it with data of the length, and expects each download to equal its upload.
+
+ - Parameter initialLength: The length of the new file, if it differs from that of the file replacing it, e.g., so that an empty file replaces one with content.
+ */
+func expectUploadRoundTrips(ofLength length: Int, initialLength: Int? = nil, to cloudPath: CloudPath, through provider: CloudProvider, in context: IntegrationTestContext) async throws {
 	for (replaceExisting, seed) in [(false, UInt32(1)), (true, UInt32(2))] {
-		let data = patternedData(length: length, seed: seed)
+		let data = patternedData(length: replaceExisting ? length : initialLength ?? length, seed: seed)
 		let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 		try data.write(to: localURL)
 

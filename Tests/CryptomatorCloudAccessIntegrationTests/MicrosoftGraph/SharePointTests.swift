@@ -35,5 +35,13 @@ extension IntegrationTests.ProviderSpecific {
 				try await expectUploadRoundTrips(ofLength: MicrosoftGraphTests.threeChunkFileLength, to: cloudPath, through: provider, in: context)
 			}
 		}
+
+		@Test
+		func emptyFileIsUploaded() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let provider = try await MicrosoftGraphCloudProvider(credential: SharedCredentials.sharePoint, driveIdentifier: SharePointTestDrive.shared.identifier())
+				try await MicrosoftGraphTests.expectEmptyFileUploads(through: provider, in: context)
+			}
+		}
 	}
 }

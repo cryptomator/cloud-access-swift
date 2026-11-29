@@ -56,5 +56,20 @@ extension IntegrationTests.ProviderSpecific {
 				try await expectUploadRoundTrips(ofLength: MicrosoftGraphTests.threeChunkFileLength, to: cloudPath, through: provider, in: context)
 			}
 		}
+
+		@Test
+		func emptyFileIsUploaded() async throws {
+			try await withIntegrationFixture(MicrosoftGraphTests.backend) { context in
+				let provider = try MicrosoftGraphCloudProvider(credential: SharedCredentials.microsoftGraph.get())
+				try await MicrosoftGraphTests.expectEmptyFileUploads(through: provider, in: context)
+			}
+		}
+
+		/// Uploads an empty file as a new file, and one that replaces a file of 1 KiB, which a round trip of an empty file alone wouldn't show.
+		static func expectEmptyFileUploads(through provider: CloudProvider, in context: IntegrationTestContext) async throws {
+			let sandbox = try await context.makeSandbox()
+			try await expectUploadRoundTrips(ofLength: 0, to: sandbox.appendingPathComponent("new.bin"), through: provider, in: context)
+			try await expectUploadRoundTrips(ofLength: 0, initialLength: 1024, to: sandbox.appendingPathComponent("replaced.bin"), through: provider, in: context)
+		}
 	}
 }

@@ -386,13 +386,33 @@ extension UnitTests {
 				S3CloudProviderTests.initiateMultipartUpload(),
 				S3CloudProviderTests.part(1),
 				URLProtocolMock.handler(headerFields: ["ETag": "\"etag-2\""], onRequest: { _ in
-					try? FileHandle(forWritingTo: localURL).truncate(atOffset: 9)
+					try? truncateLocalFile(at: localURL, toLength: 9)
 				}),
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>AccessDenied</Code></Error>", onRequest: requests.record)
 			]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
-			#expect((error as? CocoaError)?.code == .fileReadCorruptFile)
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			try assertAborted(requests, temporaryFiles: temporaryFiles)
+		}
+
+		/// A file that grew during the upload must not complete as an object of its first bytes, so its last part isn't sent.
+		@Test
+		func fileThatGrowsDuringMultipartUploadAborts() async throws {
+			let provider = try makeMultipartProvider()
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.bin", content: "0123456789")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "file.bin"),
+				S3CloudProviderTests.initiateMultipartUpload(),
+				S3CloudProviderTests.part(1),
+				URLProtocolMock.handler(headerFields: ["ETag": "\"etag-2\""], onRequest: { _ in
+					try? appendToLocalFile(at: localURL, content: "A")
+				}),
+				S3CloudProviderTests.abortMultipartUpload(requests)
+			]
+
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
 

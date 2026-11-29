@@ -107,7 +107,7 @@ public final class DropboxCloudProvider: CloudProvider {
 			try await checkTarget(at: cloudPath)
 			try Task.checkCancellation()
 			let file = if localFile.size >= uploadSessionThreshold {
-				try await uploadLargeFile(from: localFile.url, to: cloudPath, mode: mode, fileSize: localFile.size, progress: phases[0])
+				try await uploadLargeFile(from: localFile, to: cloudPath, mode: mode, progress: phases[0])
 			} else {
 				try await client.upload(from: localFile.url, path: cloudPath.path, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
 			}
@@ -189,26 +189,24 @@ public final class DropboxCloudProvider: CloudProvider {
 
 	 An append that Dropbox rejects for its offset continues from the offset that Dropbox expects. The upload gives up after more than `maxStaleOffsetCorrections` corrections since the highest confirmed offset last rose, or for an expected offset outside the file.
 	 */
-	private func uploadLargeFile(from localURL: URL, to cloudPath: CloudPath, mode: DropboxClient.WriteMode, fileSize: Int64, progress: Progress?) async throws -> DropboxMetadata {
+	private func uploadLargeFile(from localFile: LocalUploadFile, to cloudPath: CloudPath, mode: DropboxClient.WriteMode, progress: Progress?) async throws -> DropboxMetadata {
+		let fileSize = localFile.size
 		progress?.totalUnitCount = fileSize
 		let sessionID = try await client.startUploadSession()
-		let fileHandle = try FileHandle(forReadingFrom: localURL)
-		defer {
-			try? fileHandle.close()
-		}
+		let chunks = try LocalFileChunks(localFile)
 		var offset: Int64 = 0
 		var highestConfirmedOffset: Int64 = 0
 		var staleCorrectionCount = 0
 		var sentLength: Int64 = 0
 		while offset < fileSize {
 			try Task.checkCancellation()
-			let (chunkFileURL, writtenLength) = try writeChunk(of: fileHandle, at: offset, length: min(Int64(uploadSessionChunkLength), fileSize - offset))
+			let chunk = try chunks.chunk(at: offset, maxLength: Int64(uploadSessionChunkLength))
 			defer {
-				try? FileManager.default.removeItem(at: chunkFileURL)
+				try? FileManager.default.removeItem(at: chunk.url)
 			}
-			let chunkProgress = progress?.makeExplicitChild(pendingUnitCount: writtenLength)
-			sentLength += writtenLength
-			if let correctOffset = try await client.appendToUploadSession(sessionID: sessionID, offset: offset, from: chunkFileURL, progress: chunkProgress) {
+			let chunkProgress = progress?.makeExplicitChild(pendingUnitCount: chunk.length)
+			sentLength += chunk.length
+			if let correctOffset = try await client.appendToUploadSession(sessionID: sessionID, offset: offset, from: chunk.url, progress: chunkProgress) {
 				guard (0 ... fileSize).contains(correctOffset) else {
 					throw DropboxError.unexpectedContent
 				}
@@ -225,7 +223,7 @@ public final class DropboxCloudProvider: CloudProvider {
 				// The bytes from the new offset are sent again, on top of those sent so far.
 				progress?.totalUnitCount = sentLength + fileSize - offset
 			} else {
-				offset += writtenLength
+				offset += chunk.length
 				if offset > highestConfirmedOffset {
 					highestConfirmedOffset = offset
 					staleCorrectionCount = 0
@@ -237,22 +235,6 @@ public final class DropboxCloudProvider: CloudProvider {
 		return try await withoutCancellation { [offset] in
 			try await self.client.finishUploadSession(sessionID: sessionID, offset: offset, path: cloudPath.path, mode: mode)
 		}
-	}
-
-	/**
-	 Copies a chunk of the file into a temporary file, which the caller deletes.
-
-	 - Returns: The temporary file and the length of the chunk.
-	 */
-	private func writeChunk(of fileHandle: FileHandle, at offset: Int64, length: Int64) throws -> (URL, Int64) {
-		try fileHandle.seek(toOffset: UInt64(offset))
-		let (chunkFileURL, writtenLength) = try HTTPClientSupport.writeTemporaryFile(copyingUpTo: Int(length), from: fileHandle)
-		guard writtenLength > 0 else {
-			// The file got shorter during the upload.
-			try? FileManager.default.removeItem(at: chunkFileURL)
-			throw DropboxError.unexpectedContent
-		}
-		return (chunkFileURL, Int64(writtenLength))
 	}
 
 	// MARK: - Helpers

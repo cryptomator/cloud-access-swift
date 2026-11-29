@@ -106,6 +106,7 @@ public protocol CloudProvider: Sendable {
 	   - `CloudProviderError.itemTypeMismatch` if the local file system finds a folder instead of a file at `localURL` or as the target of a symbolic link there.
 	   - `CloudProviderError.quotaInsufficient` if the quota of the cloud provider is insufficient to fulfill the request.
 	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist.
+	   - `CloudProviderError.uploadSourceSizeMismatch` if the provider detects that the local file's size changed during the upload, in which case no file is created or replaced at `cloudPath`. The S3, Dropbox and Box providers check it for the files that they upload in chunks, and the Microsoft Graph provider for every file.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.

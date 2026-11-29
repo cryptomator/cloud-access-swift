@@ -239,33 +239,22 @@ public final class BoxCloudProvider: CloudProvider {
 		var fileHash = Insecure.SHA1()
 		var parts = [BoxPart]()
 		var offset: Int64 = 0
-		let fileHandle = try FileHandle(forReadingFrom: localFile.url)
-		defer {
-			try? fileHandle.close()
-		}
-		while true {
+		let chunks = try LocalFileChunks(localFile)
+		while offset < localFile.size {
 			try Task.checkCancellation()
 			var partHash = Insecure.SHA1()
-			var partLength: Int64 = 0
-			let partFileURL = try HTTPClientSupport.writeTemporaryFile { partHandle in
-				while partLength < partSize, let chunk = try fileHandle.read(upToCount: Int(min(Int64(HTTPClientSupport.temporaryFileBufferLength), partSize - partLength))), !chunk.isEmpty {
-					try partHandle.write(contentsOf: chunk)
-					partHash.update(data: chunk)
-					fileHash.update(data: chunk)
-					partLength += Int64(chunk.count)
-				}
+			let chunk = try chunks.chunk(at: offset, maxLength: partSize) { data in
+				partHash.update(data: data)
+				fileHash.update(data: data)
 			}
 			defer {
-				try? FileManager.default.removeItem(at: partFileURL)
-			}
-			if partLength == 0 {
-				break
+				try? FileManager.default.removeItem(at: chunk.url)
 			}
 			let digest = "sha=\(Data(partHash.finalize()).base64EncodedString())"
-			let partProgress = progress?.makeExplicitChild(pendingUnitCount: partLength)
-			let part = try await client.uploadPart(url: uploadPartURL, from: partFileURL, range: offset ... offset + partLength - 1, fileSize: localFile.size, digest: digest, progress: partProgress)
+			let partProgress = progress?.makeExplicitChild(pendingUnitCount: chunk.length)
+			let part = try await client.uploadPart(url: uploadPartURL, from: chunk.url, range: offset ... offset + chunk.length - 1, fileSize: localFile.size, digest: digest, progress: partProgress)
 			parts.append(part)
-			offset += partLength
+			offset += chunk.length
 		}
 		let digest = "sha=\(Data(fileHash.finalize()).base64EncodedString())"
 		try Task.checkCancellation()

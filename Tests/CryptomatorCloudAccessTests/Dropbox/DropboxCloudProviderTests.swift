@@ -463,25 +463,59 @@ extension UnitTests {
 			}
 		}
 
+		/// The file is truncated within its second chunk, which is therefore never appended short.
 		@Test
 		func fileThatGetsShorterDuringUploadThrows() async throws {
 			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: 10, uploadSessionChunkLength: 4)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF")
 			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let log = RequestRecorder()
 			URLProtocolMock.requestHandler = [
-				URLProtocolMock.handler(body: DropboxCloudProviderTests.uploadSessionStart, onRequest: { _ in
-					try? Data("0123".utf8).write(to: localURL)
+				URLProtocolMock.handler(body: DropboxCloudProviderTests.uploadSessionStart),
+				URLProtocolMock.handler(body: "null", onRequest: { request in
+					log.record(request)
+					try? truncateLocalFile(at: localURL, toLength: 6)
 				}),
-				URLProtocolMock.handler(body: "null"),
-				URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false))
+				URLProtocolMock.handler(body: "null", onRequest: log.record),
+				URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false), onRequest: log.record)
 			]
 
-			await #expect(throws: DropboxError.unexpectedContent) {
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) {
 				try await cancellingValue(of: Task {
 					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
 				})
 			}
-			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(log.requests.map { $0.url?.lastPathComponent } == ["append_v2"])
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		/// The file grows during the upload, so its last chunk isn't appended and the upload isn't finished with its first bytes.
+		@Test
+		func fileThatGrowsDuringUploadThrows() async throws {
+			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: 10, uploadSessionChunkLength: 4)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let log = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: DropboxCloudProviderTests.uploadSessionStart),
+				URLProtocolMock.handler(body: "null", onRequest: log.record),
+				URLProtocolMock.handler(body: "null", onRequest: log.record),
+				URLProtocolMock.handler(body: "null", onRequest: { request in
+					log.record(request)
+					try? appendToLocalFile(at: localURL, content: "G")
+				}),
+				URLProtocolMock.handler(body: "null", onRequest: log.record),
+				URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false), onRequest: log.record)
+			]
+
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) {
+				try await cancellingValue(of: Task {
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				})
+			}
+			let requests = log.requests
+			#expect(requests.map { $0.url?.lastPathComponent } == ["append_v2", "append_v2", "append_v2"])
+			#expect(try requests.map(DropboxCloudProviderTests.appendOffset) == [0, 4, 8])
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 		}
 

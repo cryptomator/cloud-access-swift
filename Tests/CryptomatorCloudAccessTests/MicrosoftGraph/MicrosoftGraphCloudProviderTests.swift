@@ -15,6 +15,7 @@ import Testing
 extension UnitTests {
 	final class MicrosoftGraphCloudProviderTests {
 		private static let fileItem = #"{"id":"F","name":"file.txt","size":7,"file":{}}"#
+		private static let emptyFileItem = #"{"id":"F","name":"file.txt","size":0,"file":{}}"#
 		private static let folderItem = #"{"id":"D","name":"folder","folder":{}}"#
 		private static let remoteFolderItem = #"{"id":"shortcut","name":"shared","remoteItem":{"id":"remote","folder":{},"parentReference":{"driveId":"remoteDrive"}}}"#
 		private static let remoteFileItem = #"{"id":"fileShortcut","name":"shared.txt","remoteItem":{"id":"remoteFile","file":{},"parentReference":{"driveId":"remoteDrive"}}}"#
@@ -418,6 +419,7 @@ extension UnitTests {
 			let chunkLength = 5 * 1024 * 1024
 			let content = Data((0 ..< chunkLength * 3 / 2).map { UInt8($0 % 251) })
 			let localURL = try makeLocalFile(in: tmpDirURL, data: content)
+			let temporaryFiles = try uuidNamedTemporaryFiles()
 			let progress = Progress(totalUnitCount: 1)
 			let fractions = OSAllocatedUnfairLock(initialState: [Double]())
 			let provider = try MicrosoftGraphCloudProvider(client: .mocked(hooks: SplitURLSession.Hooks.recordingTransferProgress(of: progress, into: fractions)))
@@ -445,6 +447,137 @@ extension UnitTests {
 			// The last chunk holds the remaining third, so the upload's share isn't exceeded.
 			#expect(try abs(0.999 - #require(fractions.withLock { $0 }.last)) <= 0.001)
 			#expect(taskCount.withLock { $0 } == 0)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file's size changes while its second chunk is uploaded, so the last chunk, which would complete the upload, isn't sent.
+		@Test(arguments: [false, true])
+		func uploadOfFileWhoseSizeChangesStopsBeforeLastChunk(grows: Bool) async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "0123456789")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = uploadPreparation() + [
+				URLProtocolMock.handler(statusCode: 202, body: "{}", onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 202, body: "{}", onRequest: { request in
+					requests.record(request)
+					if grows {
+						try? appendToLocalFile(at: localURL, content: "A")
+					} else {
+						try? truncateLocalFile(at: localURL, toLength: 9)
+					}
+				}),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"F","name":"file.txt","size":10,"file":{}}"#, onRequest: requests.record)
+			]
+
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "Content-Range") } == ["bytes 0-3/10", "bytes 4-7/10"])
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		/// Graph documents that it completes an upload session with the final chunk, so a 202 to it isn't followed by an empty chunk.
+		@Test
+		func acceptedFinalChunkThrows() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			URLProtocolMock.requestHandler = uploadPreparation() + [
+				URLProtocolMock.handler(statusCode: 202, body: "{}"),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)
+			]
+
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 202) = error else {
+				Issue.record("Unexpected error: \(error)")
+				return
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		@Test(arguments: [false, true])
+		func emptyFileIsUploadedWithOneRequest(replaceExisting: Bool) async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			let taskCount = OSAllocatedUnfairLock(initialState: 0)
+			URLProtocolMock.requestHandler = [
+				replaceExisting ? URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem) : URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: replaceExisting ? 200 : 201, body: MicrosoftGraphCloudProviderTests.emptyFileItem, onRequest: requests.record)
+			]
+
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: { _ in
+				taskCount.withLock { $0 += 1 }
+			})
+
+			#expect(metadata.size == 0)
+			let request = try #require(requests.requests.first)
+			#expect(request.httpMethod == "PUT")
+			#expect(request.url?.absoluteString == "https://graph.microsoft.com/v1.0/me/drive/items/root:/file.txt:/content")
+			#expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer TOKEN")
+			#expect(request.value(forHTTPHeaderField: "Content-Type") == "text/plain")
+			#expect(request.value(forHTTPHeaderField: "Content-Range") == nil)
+			#expect((request.httpBody ?? Data()).isEmpty)
+			#expect(taskCount.withLock { $0 } == 1)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func emptyFileUploadEscapesNameAsOneComponent() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.emptyFileItem, onRequest: requests.record)
+			]
+
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/a=b #%.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+
+			#expect(requests.requests.map { $0.url?.path(percentEncoded: true) } == ["/v1.0/me/drive/items/root:/a%3Db%20%23%25.txt:/content"])
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func emptyFileThatGrewBeforeUploadThrows() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 404, onRequest: { _ in
+					try? appendToLocalFile(at: localURL, content: "A")
+				}),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.emptyFileItem)
+			]
+
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		/// A byte written to the local file after its check isn't sent by a retry, which sends the library's own empty file again.
+		@Test
+		func retriedUploadOfEmptyFileSendsNoByteWrittenAfterCheck() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 401, onRequest: { _ in
+					try? appendToLocalFile(at: localURL, content: "A")
+				}),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.emptyFileItem, onRequest: requests.record)
+			]
+
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+
+			let retry = try #require(requests.requests.first)
+			#expect(retry.value(forHTTPHeaderField: "Authorization") == "Bearer REFRESHED")
+			#expect((retry.httpBody ?? Data()).isEmpty)
+			#expect(try Data(contentsOf: localURL) == Data("A".utf8), "The local file didn't grow before the retry")
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 

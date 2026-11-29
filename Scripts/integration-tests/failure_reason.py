@@ -9,6 +9,7 @@ import re
 KNOWN_ERRORS = {
     "itemNotFound", "itemAlreadyExists", "itemTypeMismatch", "parentFolderDoesNotExist", "invalidPath", "pageTokenInvalid",
     "quotaInsufficient", "unauthorized", "noInternetConnection", "deletionIncomplete", "moveCompletedWithSourceRemaining",
+    "uploadSourceSizeMismatch",
     "consistencyTimeout", "itemNotVisible", "fixtureTimeout", "budgetExceeded", "driveNotFound",
 }
 

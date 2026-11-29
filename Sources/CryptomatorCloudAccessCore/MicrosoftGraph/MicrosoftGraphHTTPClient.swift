@@ -117,6 +117,17 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return uploadURL
 	}
 
+	/// Creates or replaces the file of the name in the folder with one request. Graph accepts at most 250 MB this way, and it requires the `Content-Type` `text/plain` whatever the content.
+	func uploadContent(named name: String, in address: MicrosoftGraphAPI.ItemAddress, fromFile fileURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		var request = try HTTPClientSupport.request("PUT", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath):/\(HTTPClientSupport.pathComponent(name)):/content"))
+		request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+		let (response, outcome) = try await transport.upload(request, fromFile: fileURL, bodyLogging: .omitted, policy: MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer), progress: progress, onTaskCreation: onTaskCreation)
+		guard response.statusCode == 201 || response.statusCode == 200 else {
+			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
+		}
+		return try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: outcome.data ?? Data())
+	}
+
 	/**
 	 Uploads one chunk of a file to the upload URL of an upload session, from a file that holds just that chunk.
 
@@ -125,7 +136,7 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	 - Throws: `MicrosoftGraphError.unexpectedHTTPStatusCode` for a 401 or a 404, rather than `unauthorized` or `itemNotFound`. The upload URL is pre-authenticated, so signing in again can't fix its 401. Its 404 concerns the upload session, e.g., an expired one, not the item.
 	 */
 	// swiftlint:disable:next function_parameter_count
-	func uploadChunk(to uploadURL: URL, fromFile chunkFileURL: URL, offset: Int, length: Int, totalLength: Int, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem? {
+	func uploadChunk(to uploadURL: URL, fromFile chunkFileURL: URL, offset: Int64, length: Int64, totalLength: Int64, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem? {
 		var request = URLRequest(url: uploadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60.0)
 		request.httpMethod = "PUT"
 		request.setValue("bytes \(offset)-\(offset + length - 1)/\(totalLength)", forHTTPHeaderField: "Content-Range")

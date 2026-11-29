@@ -219,6 +219,23 @@ func makeLocalFile(in directory: URL, named name: String = UUID().uuidString, da
 	return url
 }
 
+func appendToLocalFile(at url: URL, content: String) throws {
+	let fileHandle = try FileHandle(forWritingTo: url)
+	defer {
+		try? fileHandle.close()
+	}
+	try fileHandle.seekToEnd()
+	try fileHandle.write(contentsOf: Data(content.utf8))
+}
+
+func truncateLocalFile(at url: URL, toLength length: UInt64) throws {
+	let fileHandle = try FileHandle(forWritingTo: url)
+	defer {
+		try? fileHandle.close()
+	}
+	try fileHandle.truncate(atOffset: length)
+}
+
 // MARK: - Library
 
 /// Hands out a fixed token and runs a hook before handing out the token of one call, i.e., before that request is sent.

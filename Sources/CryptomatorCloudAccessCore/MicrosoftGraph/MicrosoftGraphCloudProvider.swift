@@ -212,38 +212,52 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 
 	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let uploadURL = try await perform { try await client.createUploadSession(named: cloudPath.lastPathComponent, in: address(of: upload.parent)) }
-		let driveItem = try await uploadFileChunks(from: upload.file.url, to: uploadURL, totalFileSize: Int(upload.file.size), progress: progress, onTaskCreation: onTaskCreation)
+		let driveItem: MicrosoftGraphAPI.DriveItem
+		if upload.file.size == 0 {
+			driveItem = try await uploadEmptyFile(upload.file, named: cloudPath.lastPathComponent, in: upload.parent, progress: progress, onTaskCreation: onTaskCreation)
+		} else {
+			let uploadURL = try await perform { try await client.createUploadSession(named: cloudPath.lastPathComponent, in: address(of: upload.parent)) }
+			driveItem = try await uploadFileChunks(from: upload.file, to: uploadURL, progress: progress, onTaskCreation: onTaskCreation)
+		}
 		let item = MicrosoftGraphItem(cloudPath: cloudPath, driveItem: driveItem)
 		try identifierCache.commitMutation(item, ifStillBelow: upload.parent, unchangedSince: upload.changeMark)
 		return try convertToCloudItemMetadata(driveItem, at: cloudPath)
+	}
+
+	/// Uploads an empty file with one request, because an upload session's `Content-Range` can't express an empty file. It sends an empty file of its own instead of the local file, so that no byte written to the local file after its check can be sent, also not by a retry.
+	private func uploadEmptyFile(_ localFile: LocalUploadFile, named name: String, in parentItem: MicrosoftGraphItem, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let emptyFile = try LocalFileChunks(localFile).chunk(at: 0, maxLength: 1)
+		defer {
+			try? FileManager.default.removeItem(at: emptyFile.url)
+		}
+		return try await perform { try await client.uploadContent(named: name, in: address(of: parentItem), fromFile: emptyFile.url, progress: progress, onTaskCreation: onTaskCreation) }
 	}
 
 	/**
 	 Uploads the chunks one by one, each from a temporary file, so that no chunk is held in memory. The progress counts bytes, and each chunk gets a share of its length.
 
 	 - Parameter onTaskCreation: Gets the task only if the file fits in one chunk, so that the task it gets uploads the whole file.
+	 - Throws: `MicrosoftGraphError.unexpectedHTTPStatusCode` if Graph answers the final chunk with 202, as if it expected more.
 	 */
-	private func uploadFileChunks(from localURL: URL, to uploadURL: URL, totalFileSize: Int, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
-		progress?.totalUnitCount = Int64(totalFileSize)
-		let taskHook = totalFileSize <= uploadSessionChunkLength ? onTaskCreation : nil
-		let fileHandle = try FileHandle(forReadingFrom: localURL)
-		defer {
-			try? fileHandle.close()
-		}
-		var offset = 0
-		while true {
+	private func uploadFileChunks(from localFile: LocalUploadFile, to uploadURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let fileSize = localFile.size
+		progress?.totalUnitCount = fileSize
+		let taskHook = fileSize <= uploadSessionChunkLength ? onTaskCreation : nil
+		let chunks = try LocalFileChunks(localFile)
+		var offset: Int64 = 0
+		while offset < fileSize {
 			try Task.checkCancellation()
-			let (chunkFileURL, chunkLength) = try HTTPClientSupport.writeTemporaryFile(copyingUpTo: uploadSessionChunkLength, from: fileHandle)
+			let chunk = try chunks.chunk(at: offset, maxLength: Int64(uploadSessionChunkLength))
 			defer {
-				try? FileManager.default.removeItem(at: chunkFileURL)
+				try? FileManager.default.removeItem(at: chunk.url)
 			}
-			let chunkProgress = progress?.makeExplicitChild(pendingUnitCount: Int64(chunkLength))
-			if let driveItem = try await perform({ try await client.uploadChunk(to: uploadURL, fromFile: chunkFileURL, offset: offset, length: chunkLength, totalLength: totalFileSize, progress: chunkProgress, onTaskCreation: taskHook) }) {
+			let chunkProgress = progress?.makeExplicitChild(pendingUnitCount: chunk.length)
+			if let driveItem = try await perform({ try await client.uploadChunk(to: uploadURL, fromFile: chunk.url, offset: offset, length: chunk.length, totalLength: fileSize, progress: chunkProgress, onTaskCreation: taskHook) }) {
 				return driveItem
 			}
-			offset += chunkLength
+			offset += chunk.length
 		}
+		throw MicrosoftGraphError.unexpectedHTTPStatusCode(code: 202)
 	}
 
 	private func createFolder(_ creation: Preflight.CreateFolder, with name: String) async throws {

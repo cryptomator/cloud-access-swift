@@ -140,7 +140,7 @@ public final class S3CloudProvider: CloudProvider {
 			try Task.checkCancellation()
 			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting)) precondition done, uploading file…")
 			if let partSize {
-				try await uploadLargeFile(from: localFile.url, key: key, fileSize: fileSize, partSize: partSize, progress: phases[0])
+				try await uploadLargeFile(from: localFile, key: key, partSize: partSize, progress: phases[0])
 			} else {
 				try await client.upload(key: key, fromFile: localFile.url, contentType: S3CloudProvider.fileContentType, progress: phases[0], onTaskCreation: onTaskCreation)
 			}
@@ -337,31 +337,22 @@ public final class S3CloudProvider: CloudProvider {
 	}
 
 	/// Uploads the file as a multipart upload, one part after the other, each from a temporary file, so that no part is held in memory. The progress counts bytes, so each part's share is its length.
-	private func uploadLargeFile(from localURL: URL, key: String, fileSize: Int, partSize: Int, progress: Progress?) async throws {
-		progress?.totalUnitCount = Int64(fileSize)
+	private func uploadLargeFile(from localFile: LocalUploadFile, key: String, partSize: Int, progress: Progress?) async throws {
+		progress?.totalUnitCount = localFile.size
 		try await client.multipartUpload(key: key, contentType: S3CloudProvider.fileContentType) { uploadID in
-			let fileHandle = try FileHandle(forReadingFrom: localURL)
-			defer {
-				try? fileHandle.close()
-			}
+			let chunks = try LocalFileChunks(localFile)
 			var parts = [S3CompletedPart]()
-			var offset = 0
-			while offset < fileSize {
+			var offset: Int64 = 0
+			while offset < localFile.size {
 				try Task.checkCancellation()
-				let expectedLength = min(partSize, fileSize - offset)
-				try fileHandle.seek(toOffset: UInt64(offset))
-				let (partFileURL, partLength) = try HTTPClientSupport.writeTemporaryFile(copyingUpTo: expectedLength, from: fileHandle)
+				let part = try chunks.chunk(at: offset, maxLength: Int64(partSize))
 				defer {
-					try? FileManager.default.removeItem(at: partFileURL)
-				}
-				guard partLength == expectedLength else {
-					// The file got shorter during the upload, which must not complete a shorter object.
-					throw CocoaError(.fileReadCorruptFile)
+					try? FileManager.default.removeItem(at: part.url)
 				}
 				let partNumber = parts.count + 1
-				let eTag = try await client.uploadPart(key: key, uploadID: uploadID, partNumber: partNumber, fromFile: partFileURL, progress: progress?.makeExplicitChild(pendingUnitCount: Int64(partLength)))
+				let eTag = try await client.uploadPart(key: key, uploadID: uploadID, partNumber: partNumber, fromFile: part.url, progress: progress?.makeExplicitChild(pendingUnitCount: part.length))
 				parts.append((partNumber: partNumber, eTag: eTag))
-				offset += partLength
+				offset += part.length
 			}
 			return parts
 		}

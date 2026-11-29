@@ -519,6 +519,7 @@ extension UnitTests {
 			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: 10)
 			let content = "0123456789"
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: content)
+			let temporaryFiles = try uuidNamedTemporaryFiles()
 			let requests = RequestRecorder()
 			let taskCount = OSAllocatedUnfairLock(initialState: 0)
 			URLProtocolMock.requestHandler = [
@@ -549,7 +550,37 @@ extension UnitTests {
 			#expect(BoxCloudProviderTests.digest(of: content) == commit.value(forHTTPHeaderField: "digest"))
 			let commitParts = try #require((JSONSerialization.jsonObject(with: commit.httpBody ?? Data()) as? [String: Any])?["parts"] as? [[String: Any]])
 			#expect(commitParts.map { $0["part_id"] as? String } == ["P0", "P1", "P2"])
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file's size changes while its second part is uploaded, so neither the last part nor the commit is sent.
+		@Test(arguments: [false, true])
+		func chunkedUploadOfFileWhoseSizeChangesStopsBeforeLastPart(grows: Bool) async throws {
+			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: 10)
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot),
+				URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession),
+				URLProtocolMock.handler(body: #"{"part":{"part_id":"P0"}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"part":{"part_id":"P1"}}"#, onRequest: { request in
+					requests.record(request)
+					if grows {
+						try? appendToLocalFile(at: localURL, content: "A")
+					} else {
+						try? truncateLocalFile(at: localURL, toLength: 9)
+					}
+				}),
+				URLProtocolMock.handler(body: #"{"part":{"part_id":"P2"}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]), onRequest: requests.record)
+			]
+
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "content-range") } == ["bytes 0-3/10", "bytes 4-7/10"])
+			#expect(URLProtocolMock.requestHandler.count == 2)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 		}
 
 		@Test

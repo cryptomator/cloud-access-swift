@@ -79,10 +79,12 @@ extension UnitTests {
 		func serverErrorsOfMutationsAreNotRetried() async throws {
 			let client: MicrosoftGraphHTTPClient = client
 			let address = address
+			let fileURL = try makeLocalFile(in: tmpDirURL, named: "content", content: "")
 			let mutations: [(method: String, operation: @Sendable () async throws -> Void)] = [
 				("POST", { _ = try await client.createFolder(named: "folder", in: address) }),
 				("PATCH", { _ = try await client.move(address, named: "a", toParentID: "2", parentDriveID: nil) }),
-				("DELETE", { try await client.delete(address) })
+				("DELETE", { try await client.delete(address) }),
+				("PUT", { _ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, progress: nil, onTaskCreation: nil) })
 			]
 			for (method, operation) in mutations {
 				for statusCode in [500, 502] {
@@ -118,6 +120,27 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.unauthorized) { try await client.item(at: address) }
 			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// Unlike a chunk of an upload session, a content upload carries the token, so its 401 is refreshed, and the retry hands over no further task.
+		@Test
+		func unauthorizedContentUploadIsRefreshedOnce() async throws {
+			let fileURL = try makeLocalFile(in: tmpDirURL, named: "content", content: "")
+			let authorizations = OSAllocatedUnfairLock(initialState: [String?]())
+			let recordAuthorization: @Sendable (URLRequest) -> Void = { request in
+				authorizations.withLock { $0.append(request.value(forHTTPHeaderField: "Authorization")) }
+			}
+			let taskCount = OSAllocatedUnfairLock(initialState: 0)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 401, onRequest: recordAuthorization), URLProtocolMock.handler(statusCode: 201, body: driveItem, onRequest: recordAuthorization)]
+
+			let item = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, progress: nil, onTaskCreation: { _ in
+				taskCount.withLock { $0 += 1 }
+			})
+
+			#expect(item.id == "1")
+			#expect(authorizations.withLock { $0 } == ["Bearer TOKEN", "Bearer REFRESHED"])
+			#expect(tokenSource.rejectedTokens == ["TOKEN"])
+			#expect(taskCount.withLock { $0 } == 1)
 		}
 
 		@Test
@@ -231,15 +254,17 @@ extension UnitTests {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "chunk", content: "chunk")
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: #"{"value":[{"id":"1","@microsoft.graph.downloadUrl":"https://content.example.com/a?tempauth=SECRET-LISTED","createdBy":{"user":{"email":"lister@example.com"}}}]}"#),
-				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"2","@content.downloadUrl":"https://content.example.com/b?tempauth=SECRET-UPLOADED","createdBy":{"user":{"email":"uploader@example.com"}}}"#)
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"2","@content.downloadUrl":"https://content.example.com/b?tempauth=SECRET-UPLOADED","createdBy":{"user":{"email":"uploader@example.com"}}}"#),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"3","@microsoft.graph.downloadUrl":"https://content.example.com/c?tempauth=SECRET-PUT","createdBy":{"user":{"email":"putter@example.com"}}}"#)
 			]
 
 			_ = try await client.children(of: address, pageSize: 10)
 			_ = try await uploadChunk(from: fileURL)
+			_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, progress: nil, onTaskCreation: nil)
 
 			let log = logCapture.joinedMessages
 			#expect(log.contains("https://graph.microsoft.com"), "\(log)")
-			for secret in ["SECRET", "lister@example.com", "uploader@example.com"] {
+			for secret in ["SECRET", "lister@example.com", "uploader@example.com", "putter@example.com"] {
 				#expect(!log.contains(secret), "\(secret) in \(log)")
 			}
 		}

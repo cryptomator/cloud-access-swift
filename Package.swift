@@ -10,17 +10,15 @@
 
 import PackageDescription
 
-let appExtensionUnsafeSources = [
-	"Dropbox/DropboxAuthenticator.swift",
-	"GoogleDrive/GoogleDriveAuthenticator.swift",
-	"MicrosoftGraph/MicrosoftGraphAuthenticator.swift",
-	"PCloud/PCloudAuthenticator.swift",
-	"Box/BoxAuthenticator.swift"
-]
-
-let swiftSettings: [SwiftSetting] = [
+var swiftSettings: [SwiftSetting] = [
 	.enableUpcomingFeature("NonisolatedNonsendingByDefault")
 ]
+
+// CI sets CLOUD_ACCESS_WARNINGS_AS_ERRORS=1 to fail on any compiler warning in the package's own targets. The setting is gated because Xcode app projects that consume a package carrying it unconditionally are reported to fail with conflicting `-warnings-as-errors` and `-suppress-warnings` options (Xcode 26.x).
+// Toggling the variable needs a clean build.
+if Context.environment["CLOUD_ACCESS_WARNINGS_AS_ERRORS"] == "1" {
+	swiftSettings.append(.treatAllWarnings(as: .error))
+}
 
 let package = Package(
 	name: "CryptomatorCloudAccess",
@@ -32,51 +30,65 @@ let package = Package(
 		.library(name: "CryptomatorCloudAccessCore", targets: ["CryptomatorCloudAccessCore"])
 	],
 	dependencies: [
-		.package(url: "https://github.com/AzureAD/microsoft-authentication-library-for-objc.git", exact: "2.16.0"),
-		.package(url: "https://github.com/aws-amplify/aws-sdk-ios-spm.git", .upToNextMinor(from: "2.41.0")),
-		.package(url: "https://github.com/box/box-ios-sdk.git", .upToNextMinor(from: "10.17.0")),
-		.package(url: "https://github.com/cryptomator/cryptolib-swift.git", .upToNextMinor(from: "2.0.0")),
+		.package(url: "https://github.com/AzureAD/microsoft-authentication-library-for-objc.git", .upToNextMinor(from: "2.18.1")),
+		.package(url: "https://github.com/cryptomator/cryptolib-swift.git", .upToNextMinor(from: "3.0.0")),
 		.package(url: "https://github.com/CocoaLumberjack/CocoaLumberjack.git", .upToNextMinor(from: "3.10.0")),
-		.package(url: "https://github.com/google/google-api-objectivec-client-for-rest.git", .upToNextMinor(from: "5.4.0")),
-		.package(url: "https://github.com/google/GTMAppAuth.git", .upToNextMinor(from: "6.0.0")),
-		.package(url: "https://github.com/google/gtm-session-fetcher.git", .upToNextMinor(from: "5.3.1")),
-		.package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMinor(from: "7.11.1")),
+		.package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMinor(from: "7.12.0")),
 		.package(url: "https://github.com/openid/AppAuth-iOS.git", .upToNextMinor(from: "3.0.0")),
-		.package(url: "https://github.com/pCloud/pcloud-sdk-swift.git", .upToNextMinor(from: "3.2.0")),
-		.package(url: "https://github.com/cryptomator/JOSESwift.git", exact: "3.0.0-cryptomator.2"),
-		.package(url: "https://github.com/dropbox/SwiftyDropbox.git", .upToNextMinor(from: "10.2.4"))
+		.package(url: "https://github.com/cryptomator/JOSESwift.git", exact: "3.0.0-cryptomator.2")
 	],
 	targets: [
 		.target(
 			name: "CryptomatorCloudAccessCore",
 			dependencies: [
-				.product(name: "AWSCore", package: "aws-sdk-ios-spm"),
-				.product(name: "AWSS3", package: "aws-sdk-ios-spm"),
-				.product(name: "BoxSDK", package: "box-ios-sdk"),
+				.product(name: "AppAuthCore", package: "AppAuth-iOS"),
 				.product(name: "CocoaLumberjackSwift", package: "CocoaLumberjack"),
 				.product(name: "CryptomatorCryptoLib", package: "cryptolib-swift"),
-				.product(name: "GoogleAPIClientForREST_Drive", package: "google-api-objectivec-client-for-rest"),
 				.product(name: "GRDB", package: "GRDB.swift"),
-				.product(name: "GTMAppAuth", package: "GTMAppAuth"),
-				.product(name: "GTMSessionFetcher", package: "gtm-session-fetcher"),
 				.product(name: "JOSESwift", package: "JOSESwift"),
-				.product(name: "MSAL", package: "microsoft-authentication-library-for-objc"),
-				.product(name: "PCloudSDKSwift", package: "pcloud-sdk-swift"),
-				.product(name: "SwiftyDropbox", package: "SwiftyDropbox")
+				.product(name: "MSAL", package: "microsoft-authentication-library-for-objc")
 			],
-			path: "Sources/CryptomatorCloudAccess",
-			exclude: appExtensionUnsafeSources,
 			swiftSettings: swiftSettings
 		),
 		.target(
 			name: "CryptomatorCloudAccess",
 			dependencies: ["CryptomatorCloudAccessCore", .product(name: "AppAuth", package: "AppAuth-iOS")],
-			sources: appExtensionUnsafeSources,
+			swiftSettings: swiftSettings
+		),
+		.target(
+			name: "CryptomatorCloudAccessTestSupport",
+			path: "Tests/CryptomatorCloudAccessTestSupport",
 			swiftSettings: swiftSettings
 		),
 		.testTarget(
 			name: "CryptomatorCloudAccessTests",
-			dependencies: ["CryptomatorCloudAccess"],
+			dependencies: [
+				"CryptomatorCloudAccess",
+				"CryptomatorCloudAccessCore",
+				"CryptomatorCloudAccessTestSupport",
+				.product(name: "AppAuth", package: "AppAuth-iOS"),
+				.product(name: "CocoaLumberjackSwift", package: "CocoaLumberjack"),
+				.product(name: "CryptomatorCryptoLib", package: "cryptolib-swift"),
+				.product(name: "GRDB", package: "GRDB.swift"),
+				.product(name: "JOSESwift", package: "JOSESwift"),
+				.product(name: "MSAL", package: "microsoft-authentication-library-for-objc")
+			],
+			resources: [
+				.process("WebDAV/AuthenticatorResponses"),
+				.process("WebDAV/ClientTestResponses"),
+				.process("WebDAV/PropfindTestRequests")
+			],
+			swiftSettings: swiftSettings
+		),
+		.testTarget(
+			name: "CryptomatorCloudAccessIntegrationTests",
+			dependencies: [
+				"CryptomatorCloudAccessCore",
+				"CryptomatorCloudAccessTestSupport",
+				.product(name: "CryptomatorCryptoLib", package: "cryptolib-swift"),
+				.product(name: "MSAL", package: "microsoft-authentication-library-for-objc")
+			],
+			exclude: ["README.md"],
 			swiftSettings: swiftSettings
 		)
 	],

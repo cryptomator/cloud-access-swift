@@ -1,5 +1,5 @@
 {
-  "originHash" : "a7c2c46f63e4d0a8528688ded87f3dc92b722f1879a998247189950c12b0dc76",
+  "originHash" : "c8c13680de0f10622617e6e97e35be8a980a63df23e6a3f1e0f43ec6005eea2b",
   "pins" : [
     {
       "identity" : "appauth-ios",
@@ -8,33 +8,6 @@
       "state" : {
         "revision" : "a972daac82d449d58ab119e91c68153e29ddac33",
         "version" : "3.0.0"
-      }
-    },
-    {
-      "identity" : "aws-sdk-ios-spm",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/aws-amplify/aws-sdk-ios-spm.git",
-      "state" : {
-        "revision" : "f2e9fbed08dd14a962f8d62d7e302d73b9ecb429",
-        "version" : "2.41.0"
-      }
-    },
-    {
-      "identity" : "base32",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/norio-nomura/Base32.git",
-      "state" : {
-        "revision" : "c4bc0a49689999ae2c7c778f3830a6a6e694efb8",
-        "version" : "0.9.0"
-      }
-    },
-    {
-      "identity" : "box-ios-sdk",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/box/box-ios-sdk.git",
-      "state" : {
-        "revision" : "0808e324bcda35d1dc86eb4b28f06629a0c9610c",
-        "version" : "10.17.0"
       }
     },
     {
@@ -51,17 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/cryptomator/cryptolib-swift.git",
       "state" : {
-        "revision" : "b339c9ba84f7737377ef187a78900f9cc384cb12",
-        "version" : "2.0.0"
-      }
-    },
-    {
-      "identity" : "google-api-objectivec-client-for-rest",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/google/google-api-objectivec-client-for-rest.git",
-      "state" : {
-        "revision" : "07cd7c8ca9119dc08afd4bad52280bd3b763196c",
-        "version" : "5.4.0"
+        "revision" : "3811cef0d8b67bee81ce541f291a7985dd8e0929",
+        "version" : "3.0.0"
       }
     },
     {
@@ -69,26 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/groue/GRDB.swift.git",
       "state" : {
-        "revision" : "b83108d10f42680d78f23fe4d4d80fc88dab3212",
-        "version" : "7.11.1"
-      }
-    },
-    {
-      "identity" : "gtm-session-fetcher",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/google/gtm-session-fetcher.git",
-      "state" : {
-        "revision" : "724a52eea6329b7e12d3ad8300d76ca9f3895fcc",
-        "version" : "5.3.1"
-      }
-    },
-    {
-      "identity" : "gtmappauth",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/google/GTMAppAuth.git",
-      "state" : {
-        "revision" : "57094cd46bc8700d3a887e2a429f42b6e8ea3f0b",
-        "version" : "6.0.0"
+        "revision" : "92a554cd0d5e8d67cb18993c6054e73fe42c066c",
+        "version" : "7.12.0"
       }
     },
     {
@@ -105,17 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/AzureAD/microsoft-authentication-library-for-objc.git",
       "state" : {
-        "revision" : "8dfe5bf41fe10e6d2afed62a72c4232adbef20f4",
-        "version" : "2.16.0"
-      }
-    },
-    {
-      "identity" : "pcloud-sdk-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/pCloud/pcloud-sdk-swift.git",
-      "state" : {
-        "revision" : "cc81e0250a9f378019470c78ce9a8bb501dcaeda",
-        "version" : "3.2.3"
+        "revision" : "7eba2116b99ff3b3323574e00de92d60ba556be8",
+        "version" : "2.18.1"
       }
     },
     {
@@ -123,17 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-log",
       "state" : {
-        "revision" : "4038b6a4f74a1426f47eb1dd5b4bb5628a15d597",
-        "version" : "1.16.1"
-      }
-    },
-    {
-      "identity" : "swiftydropbox",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/dropbox/SwiftyDropbox.git",
-      "state" : {
-        "revision" : "e315e0b14edb83f022134aef389deb4e8bee6bbf",
-        "version" : "10.2.4"
+        "revision" : "e3da04078777e6a1b72ce19981fbd6539b0847d8",
+        "version" : "1.17.0"
       }
     }
   ],

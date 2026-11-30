@@ -1,6 +1,5 @@
 # Secrets
 .integration-test-secrets.sh
-Tests/CryptomatorCloudAccessIntegrationTests/IntegrationTestSecrets.swift
 
 # macOS
 .DS_Store
@@ -36,3 +35,6 @@ playground.xcworkspace
 
 .build/
 .vscode/
+integration-output/
+integration-input/
+__pycache__/

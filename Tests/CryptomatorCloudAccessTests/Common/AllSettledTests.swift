@@ -6,55 +6,101 @@
 //  Copyright © 2026 Skymatic GmbH. All rights reserved.
 //
 
-import XCTest
-#if canImport(CryptomatorCloudAccessCore)
+import CryptomatorCloudAccessTestSupport
+import os
+import Testing
 @testable import CryptomatorCloudAccessCore
-#else
-@testable import CryptomatorCloudAccess
-#endif
 
-class AllSettledTests: XCTestCase {
-	func testReturnsEmptyResultForEmptyInput() async throws {
-		let values = try await allSettled([Int]()) { $0 }
-		XCTAssertEqual([], values)
-	}
+extension UnitTests {
+	struct AllSettledTests {
+		@Test
+		func returnsEmptyResultForEmptyInput() async throws {
+			let values = try await allSettled([Int](), limit: 2) { $0 }
+			#expect(values == [])
+		}
 
-	func testReturnsValuesOfSucceededOperationsInOrder() async throws {
-		let values = try await allSettled([1, 2, 3, 4]) { element in
-			if element.isMultiple(of: 2) {
+		@Test
+		func returnsValuesOfSucceededOperationsInOrder() async throws {
+			let values = try await allSettled([1, 2, 3, 4], limit: 4) { element in
+				if element.isMultiple(of: 2) {
+					throw CloudProviderError.itemNotFound
+				}
+				try await Task.sleep(for: .milliseconds(10 * (4 - element)))
+				return element
+			}
+			#expect(values == [1, 3])
+		}
+
+		@Test
+		func cancellationStartsNoFurtherOperations() async throws {
+			let startedCount = OSAllocatedUnfairLock(initialState: 0)
+			let gate = Gate()
+			let limitStarted = TestSignal("two operations started", expectedCount: 2, allowsOverFulfillment: true)
+			let settling = Task {
+				try await allSettled([1, 2, 3, 4], limit: 2) { element in
+					startedCount.withLock { $0 += 1 }
+					limitStarted.fulfill()
+					await gate.wait()
+					return element
+				}
+			}
+
+			await limitStarted.wait()
+			settling.cancel()
+			gate.open()
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: settling) }
+			#expect(startedCount.withLock { $0 } == 2)
+		}
+
+		@Test
+		func throwsLastErrorIfAllOperationsFailed() async {
+			await #expect(throws: CloudProviderError.noInternetConnection) {
+				try await allSettled([CloudProviderError.itemNotFound, CloudProviderError.noInternetConnection], limit: 2) { error -> Int in
+					throw error
+				}
+			}
+		}
+
+		@Test
+		func returnsEmptyResultIfAllOperationsWereSkipped() async throws {
+			let values = try await allSettled([1, 2], limit: 2, skipping: isItemNotFound) { _ -> Int in
 				throw CloudProviderError.itemNotFound
 			}
-			try await Task.sleep(for: .milliseconds(10 * (4 - element)))
-			return element
+			#expect(values == [])
 		}
-		XCTAssertEqual([1, 3], values)
-	}
 
-	func testThrowsLastErrorIfAllOperationsFailed() async {
-		await XCTAssertThrowsErrorAsync(try await allSettled([CloudProviderError.itemNotFound, CloudProviderError.noInternetConnection]) { error -> Int in
-			throw error
-		}) { error in
-			XCTAssertEqual(CloudProviderError.noInternetConnection, error as? CloudProviderError)
-		}
-	}
-
-	func testThrowsCancellationErrorIfOneOperationWasCancelled() async {
-		await XCTAssertThrowsErrorAsync(try await allSettled([1, 2]) { element in
-			if element == 2 {
-				throw CancellationError()
+		@Test
+		func throwsErrorOfFailedOperationIfTheOthersWereSkipped() async {
+			await #expect(throws: CloudProviderError.noInternetConnection) {
+				try await allSettled([CloudProviderError.noInternetConnection, CloudProviderError.itemNotFound], limit: 2, skipping: isItemNotFound) { error -> Int in
+					throw error
+				}
 			}
-			return element
-		}) { error in
-			XCTAssertTrue(error is CancellationError)
 		}
-	}
 
-	func testThrowsCancellationErrorInCancelledTask() async {
-		let settling = cancelledTask {
-			try await allSettled([1, 2]) { $0 }
+		@Test
+		func throwsCancellationErrorIfOneOperationWasCancelled() async {
+			await #expect(throws: CancellationError.self) {
+				try await allSettled([1, 2], limit: 2) { element in
+					if element == 2 {
+						throw CancellationError()
+					}
+					return element
+				}
+			}
 		}
-		await XCTAssertThrowsErrorAsync(try await value(of: settling)) { error in
-			XCTAssertTrue(error is CancellationError)
+
+		@Test
+		func throwsCancellationErrorInCancelledTask() async {
+			let settling = cancelledTask {
+				try await allSettled([1, 2], limit: 2) { $0 }
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: settling) }
 		}
 	}
+}
+
+private func isItemNotFound(_ error: Error) -> Bool {
+	return error as? CloudProviderError == .itemNotFound
 }

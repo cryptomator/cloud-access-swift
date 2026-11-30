@@ -6,27 +6,23 @@
 //  Copyright © 2024 Skymatic GmbH. All rights reserved.
 //
 
-@preconcurrency import BoxSdkGen
 import Foundation
-#if canImport(CryptomatorCloudAccessCore)
 @testable import CryptomatorCloudAccessCore
-#else
-@testable import CryptomatorCloudAccess
-#endif
 
-/// `@unchecked Sendable`: restates the conformance of `BoxCredential`; this subclass adds no state.
-class BoxCredentialMock: BoxCredential, @unchecked Sendable {
-	init() {
-		let config = CCGConfig(clientId: IntegrationTestSecrets.boxClientId, clientSecret: IntegrationTestSecrets.boxClientSecret, enterpriseId: IntegrationTestSecrets.boxEnterpriseId)
-		let auth = BoxCCGAuth(config: config)
-		super.init(auth: auth)
+extension BoxCredential {
+	static func integrationTest() -> BoxCredential {
+		return BoxCredential(userID: "IntegrationTest", tokenSource: ClientCredentialsTokenSource(fetchToken: fetchIntegrationTestToken))
 	}
-}
 
-/// `@unchecked Sendable`: restates the conformance of `BoxCredential`; this subclass adds no state.
-class BoxInvalidCredentialMock: BoxCredential, @unchecked Sendable {
-	init() {
-		let auth = BoxAuthenticationMock()
-		super.init(auth: auth)
+	static func integrationTestInvalid() -> BoxCredential {
+		return BoxCredential(userID: "IntegrationTest-Invalid", tokenSource: InvalidOAuthTokenSource())
+	}
+
+	/// Gets a token of the test enterprise's service account.
+	///
+	/// - Throws: `OAuthTokenEndpointError` for an unsuccessful response, so that a server error counts as transient.
+	@Sendable private static func fetchIntegrationTestToken() async throws -> String {
+		let endpoint = try BoxOAuthEndpoint(clientID: IntegrationTestSecrets.boxClientId, clientSecret: IntegrationTestSecrets.boxClientSecret)
+		return try await endpoint.token(for: [("grant_type", "client_credentials"), ("box_subject_type", "enterprise"), ("box_subject_id", IntegrationTestSecrets.boxEnterpriseId)]).accessToken
 	}
 }

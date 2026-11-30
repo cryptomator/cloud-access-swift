@@ -6,11 +6,13 @@
 //  Copyright © 2020 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCloudAccessCore
 import Foundation
 
-enum IntegrationTestError: Error {
-	case cloudProviderInitError
-	case missingDirectoryEnumerator
+enum IntegrationTestError: Error, Equatable {
 	case consistencyTimeout
-	case oneTimeSetUpTimeout
+	case itemNotVisible(CloudPath)
+	case fixtureTimeout(Duration)
+	case budgetExceeded(Duration)
+	case driveNotFound(name: String)
 }

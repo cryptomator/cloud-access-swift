@@ -1,0 +1,51 @@
+//
+//  SDKContinuation.swift
+//  CryptomatorCloudAccessCore
+//
+//  Created by Tobias Hagemann on 13.10.26.
+//  Copyright © 2026 Skymatic GmbH. All rights reserved.
+//
+
+import Foundation
+import os
+
+/// Resumes the suspended SDK call at most once. Any further resume is ignored and logged.
+package struct Resumer<T>: Sendable {
+	private let continuation: OSAllocatedUnfairLock<CheckedContinuation<T, any Error>?>
+
+	fileprivate init(_ continuation: CheckedContinuation<T, any Error>) {
+		self.continuation = OSAllocatedUnfairLock(initialState: continuation)
+	}
+
+	package func resume(returning value: sending T) {
+		takeContinuation()?.resume(returning: value)
+	}
+
+	package func resume(throwing error: any Error) {
+		takeContinuation()?.resume(throwing: error)
+	}
+
+	private func takeContinuation() -> CheckedContinuation<T, any Error>? {
+		let continuation = continuation.withLock { continuation in
+			defer { continuation = nil }
+			return continuation
+		}
+		if continuation == nil {
+			CloudAccessDDLogDebug("Resumer<\(T.self)>: ignored a resume after the call was already resumed")
+		}
+		return continuation
+	}
+}
+
+/**
+ Suspends until the completion handler of an SDK call resumes the given `Resumer`.
+
+ Task cancellation is not forwarded to the SDK, so the call returns only after the SDK called back.
+
+ - Parameter start: Issues the SDK call in the caller's isolation and hands the `Resumer` to its completion handler. If the caller is isolated to an actor, a completion handler written inside `start` inherits that isolation and traps when the SDK calls it on another thread, unless it is marked `@Sendable`.
+ */
+package func withSDKContinuation<T>(_ start: (Resumer<T>) -> Void) async throws -> sending T {
+	return try await withCheckedThrowingContinuation { continuation in
+		start(Resumer(continuation))
+	}
+}

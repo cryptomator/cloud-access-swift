@@ -9,11 +9,7 @@
 import CryptomatorCryptoLib
 import Foundation
 import os
-#if canImport(CryptomatorCloudAccessCore)
 @testable import CryptomatorCloudAccessCore
-#else
-@testable import CryptomatorCloudAccess
-#endif
 
 extension Dictionary where Value: Equatable {
 	func someKey(for value: Value) -> Key? {
@@ -25,12 +21,14 @@ enum CryptorMockError: Error {
 	case notMocked
 }
 
-/// `@unchecked Sendable`: `dirIds`, `fileNames`, `contents` and `fileHeaderSize` are immutable, everything else is protected by `hooks`. The class is subclassed by the vault format mocks.
-public class CryptorMock: VaultCryptor, @unchecked Sendable {
+/// `@unchecked Sendable`: `dirIds`, `fileNames`, `contents` and `fileHeaderSize` are immutable, everything else is protected by `hooks`.
+public final class CryptorMock: VaultCryptor, @unchecked Sendable {
 	private struct Hooks {
 		var decryptFileNameError: Error?
 		var encryptContentHook: (@Sendable (_ cleartextURL: URL, _ ciphertextURL: URL) throws -> Void)?
 		var decryptContentHook: (@Sendable (_ ciphertextURL: URL, _ cleartextURL: URL) throws -> Void)?
+		var encryptionEncodings: [FileNameEncoding] = []
+		var decryptionEncodings: [FileNameEncoding] = []
 	}
 
 	let dirIds: [String: String]
@@ -56,6 +54,16 @@ public class CryptorMock: VaultCryptor, @unchecked Sendable {
 		set { hooks.withLock { $0.decryptContentHook = newValue } }
 	}
 
+	/// The encodings of the `encryptFileName` calls, in order.
+	var encryptionEncodings: [FileNameEncoding] {
+		hooks.withLock { $0.encryptionEncodings }
+	}
+
+	/// The encodings of the `decryptFileName` calls, in order.
+	var decryptionEncodings: [FileNameEncoding] {
+		hooks.withLock { $0.decryptionEncodings }
+	}
+
 	init(dirIds: [String: String], fileNames: [String: String], contents: [String: String]) {
 		self.dirIds = dirIds
 		self.fileNames = fileNames
@@ -71,6 +79,7 @@ public class CryptorMock: VaultCryptor, @unchecked Sendable {
 	}
 
 	public func encryptFileName(_ cleartextName: String, dirId: Data, encoding: FileNameEncoding) throws -> String {
+		hooks.withLock { $0.encryptionEncodings.append(encoding) }
 		if let ciphertextName = fileNames.someKey(for: cleartextName) {
 			return ciphertextName
 		} else {
@@ -79,6 +88,7 @@ public class CryptorMock: VaultCryptor, @unchecked Sendable {
 	}
 
 	public func decryptFileName(_ ciphertextName: String, dirId: Data, encoding: FileNameEncoding) throws -> String {
+		hooks.withLock { $0.decryptionEncodings.append(encoding) }
 		if let decryptFileNameError {
 			throw decryptFileNameError
 		}

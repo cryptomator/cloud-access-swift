@@ -4,6 +4,12 @@ on:
   push:
   pull_request_target:
     types: [labeled]
+  workflow_dispatch:
+    inputs:
+      backends:
+        description: 'Integration test backends, e.g. pcloud,s3-vf8 (empty runs all)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -11,101 +17,173 @@ permissions:
 jobs:
   build:
     name: Build and test
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: xcode-27
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17 Pro'
+      DEVICE: 'iPhone 17'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Disable shallow clone for SonarCloud analysis
           # https://docs.sonarsource.com/sonarqube-cloud/advanced-setup/ci-based-analysis/github-actions-for-sonarcloud
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .build
+          path: ${{ env.DERIVED_DATA_PATH }}/SourcePackages
           key: ${{ runner.os }}-spm-${{ hashFiles('**/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
+          xcodebuild -version
+      - name: Install SwiftFormat and SwiftLint
+        run: |
+          brew update
+          brew install swiftformat swiftlint
       - name: Run process.sh script
         run: |
           ./Scripts/process.sh
           exit $?
+      - name: Test integration test script
+        run: python3 -I -m unittest discover -s Scripts/integration-tests/tests
       - name: Build
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES | xcbeautify
+        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES | tee "$RUNNER_TEMP/xcodebuild-build.log" | xcbeautify
+        env:
+          CLOUD_ACCESS_WARNINGS_AS_ERRORS: '1'
+      - name: Check that the package's modules compile with -warnings-as-errors
+        # xcbeautify drops the compiler command lines, so only the raw log shows whether the package's own modules were compiled with -warnings-as-errors.
+        run: |
+          status=0
+          for module in CryptomatorCloudAccessCore CryptomatorCloudAccess CryptomatorCloudAccessTestSupport CryptomatorCloudAccessTests CryptomatorCloudAccessIntegrationTests; do
+            if ! grep -F -- "-module-name $module " "$RUNNER_TEMP/xcodebuild-build.log" | grep -E -- '(^| )-warnings-as-errors( |$)' > /dev/null; then
+              echo "::error::No build-log line for $module contains -warnings-as-errors. Check that CLOUD_ACCESS_WARNINGS_AS_ERRORS reaches Package.swift and that the target passes swiftSettings."
+              status=1
+            fi
+          done
+          exit $status
       - name: Test
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild test-without-building -xctestrun $(find . -type f -name "*.xctestrun") -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH | xcbeautify
+        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild test-without-building -xctestrun $(find . -type f -name "*.xctestrun") -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -only-testing:CryptomatorCloudAccessTests -test-timeouts-enabled YES -collect-test-diagnostics never | xcbeautify
+      - name: Print unit-test failures
+        if: failure()
+        # xcbeautify drops the messages of Swift Testing issues.
+        run: /usr/bin/python3 -I Scripts/print-test-failures.py "$(find $DERIVED_DATA_PATH/Logs/Test -name "*.xcresult" | head -n 1)"
       - name: Generate coverage report
         run: |
           xcresult_path=$(find $DERIVED_DATA_PATH/Logs/Test -name "*.xcresult" | head -n 1)
           bash Scripts/xccov-to-sonarqube-generic.sh "$xcresult_path" > sonarqube-generic-coverage.xml
+      - name: Determine latest release
+        id: latest-release
+        # SonarCloud counts code as new since the first analysis of the current version, so the version is the latest release tag.
+        run: echo "version=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
       - name: SonarCloud Scan
-        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
+        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        with:
+          args: -Dsonar.projectVersion=${{ steps.latest-release.outputs.version }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         continue-on-error: true
 
   integration-tests:
-    name: Run integration tests for ${{ matrix.name }}
-    runs-on: [self-hosted, macOS, ARM64]
+    name: Run integration tests
+    runs-on: xcode-27
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read # Required for downloading the still-failing tests of the previous attempt
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17 Pro'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - name: Box
-          scheme-name: BoxIntegrationTests
-        - name: Common
-          scheme-name: CommonIntegrationTests
-        - name: Dropbox
-          scheme-name: DropboxIntegrationTests
-        - name: Google Drive
-          scheme-name: GoogleDriveIntegrationTests
-        - name: Local File System
-          scheme-name: LocalFileSystemIntegrationTests
-        - name: Microsoft Graph
-          scheme-name: MicrosoftGraphIntegrationTests
-        - name: pCloud
-          scheme-name: PCloudIntegrationTests
-        - name: S3
-          scheme-name: S3IntegrationTests
-        - name: WebDAV
-          scheme-name: WebDAVIntegrationTests
+      DEVICE: 'iPhone 17'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .build
+          path: ${{ env.DERIVED_DATA_PATH }}/SourcePackages
           key: ${{ runner.os }}-spm-${{ hashFiles('**/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-
-      - name: Run integration tests
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild -scheme '${{ matrix.scheme-name }}' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH test | xcbeautify
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
+          xcodebuild -version
+      - name: Build
+        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH | xcbeautify
+      - name: Determine previous attempt
+        id: previous-attempt
+        if: github.run_attempt > 1
+        run: echo "number=$(( GITHUB_RUN_ATTEMPT - 1 ))" >> "$GITHUB_OUTPUT"
+      - name: Download still-failing tests of previous attempt
+        if: github.run_attempt > 1
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: integration-still-failing-${{ steps.previous-attempt.outputs.number }}
+          path: integration-input
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Write integration test secrets
+        run: |
+          # The tests read the secrets from this file at run time. They read a single-quoted value literally, so it can't hold a single quote or a line break.
+          umask 077
+          : > .integration-test-secrets.sh
+          for variable in "${!SECRET_@}"; do
+            value="${!variable}"
+            case "$value" in
+              *"'"*|*$'\n'*)
+                echo "::error::The secret ${variable#SECRET_} holds a single quote or a line break."
+                exit 1
+                ;;
+            esac
+            printf "export %s='%s'\n" "${variable#SECRET_}" "$value" >> .integration-test-secrets.sh
+          done
         env:
-          BOX_CLIENT_ID: ${{ secrets.BOX_CLIENT_ID }}
-          BOX_CLIENT_SECRET: ${{ secrets.BOX_CLIENT_SECRET }}
-          BOX_ENTERPRISE_ID: ${{ secrets.BOX_ENTERPRISE_ID }}
-          DROPBOX_ACCESS_TOKEN: ${{ secrets.DROPBOX_ACCESS_TOKEN }}
-          GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.GOOGLE_DRIVE_CLIENT_ID }}
-          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
-          MICROSOFT_GRAPH_CLIENT_ID: ${{ secrets.MICROSOFT_GRAPH_CLIENT_ID }}
-          MICROSOFT_GRAPH_REDIRECT_URI_SCHEME: ${{ secrets.MICROSOFT_GRAPH_REDIRECT_URI_SCHEME }}
-          MICROSOFT_GRAPH_REFRESH_TOKEN: ${{ secrets.MICROSOFT_GRAPH_REFRESH_TOKEN }}
-          PCLOUD_APP_KEY: ${{ secrets.PCLOUD_APP_KEY }}
-          PCLOUD_ACCESS_TOKEN: ${{ secrets.PCLOUD_ACCESS_TOKEN }}
-          PCLOUD_HTTP_API_HOST_NAME: ${{ secrets.PCLOUD_HTTP_API_HOST_NAME }}
-          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
-          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
-          S3_URL: ${{ secrets.S3_URL }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          WEBDAV_BASE_URL: ${{ secrets.WEBDAV_BASE_URL }}
-          WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
-          WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
+          SECRET_BOX_CLIENT_ID: ${{ secrets.BOX_CLIENT_ID }}
+          SECRET_BOX_CLIENT_SECRET: ${{ secrets.BOX_CLIENT_SECRET }}
+          SECRET_BOX_ENTERPRISE_ID: ${{ secrets.BOX_ENTERPRISE_ID }}
+          SECRET_DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          SECRET_DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          SECRET_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.GOOGLE_DRIVE_CLIENT_ID }}
+          SECRET_GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          SECRET_MICROSOFT_GRAPH_CLIENT_ID: ${{ secrets.MICROSOFT_GRAPH_CLIENT_ID }}
+          SECRET_MICROSOFT_GRAPH_REDIRECT_URI_SCHEME: ${{ secrets.MICROSOFT_GRAPH_REDIRECT_URI_SCHEME }}
+          SECRET_MICROSOFT_GRAPH_REFRESH_TOKEN: ${{ secrets.MICROSOFT_GRAPH_REFRESH_TOKEN }}
+          SECRET_MICROSOFT_GRAPH_SHAREPOINT_TENANT_ID: ${{ secrets.MICROSOFT_GRAPH_SHAREPOINT_TENANT_ID }}
+          SECRET_MICROSOFT_GRAPH_SHAREPOINT_CLIENT_ID: ${{ secrets.MICROSOFT_GRAPH_SHAREPOINT_CLIENT_ID }}
+          SECRET_MICROSOFT_GRAPH_SHAREPOINT_CLIENT_SECRET: ${{ secrets.MICROSOFT_GRAPH_SHAREPOINT_CLIENT_SECRET }}
+          SECRET_MICROSOFT_GRAPH_SHAREPOINT_SITE_URL: ${{ secrets.MICROSOFT_GRAPH_SHAREPOINT_SITE_URL }}
+          SECRET_MICROSOFT_GRAPH_SHAREPOINT_DRIVE_NAME: ${{ secrets.MICROSOFT_GRAPH_SHAREPOINT_DRIVE_NAME }}
+          SECRET_PCLOUD_ACCESS_TOKEN: ${{ secrets.PCLOUD_ACCESS_TOKEN }}
+          SECRET_PCLOUD_HTTP_API_HOST_NAME: ${{ secrets.PCLOUD_HTTP_API_HOST_NAME }}
+          SECRET_S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          SECRET_S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+          SECRET_S3_URL: ${{ secrets.S3_URL }}
+          SECRET_S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          SECRET_S3_REGION: ${{ secrets.S3_REGION }}
+          SECRET_WEBDAV_BASE_URL: ${{ secrets.WEBDAV_BASE_URL }}
+          SECRET_WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
+          SECRET_WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
+      - name: Run integration tests
+        run: |
+          # A missing list means that the previous attempt didn't finish its main pass, and --only rejects an empty one, so either way everything runs.
+          if [ -s integration-input/still-failing.txt ]; then
+            ./Scripts/run-integration-tests.sh --only integration-input/still-failing.txt
+          else
+            ./Scripts/run-integration-tests.sh
+          fi
+        env:
+          BACKENDS: ${{ inputs.backends }}
+      - name: Upload still-failing tests
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-still-failing-${{ github.run_attempt }}
+          path: integration-output/still-failing.txt
+          if-no-files-found: ignore
 
   release:
     name: Deploy and draft a release
@@ -113,17 +191,10 @@ jobs:
     needs: build
     permissions:
       contents: write # Required for drafting the release
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Draft release
-        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # v1.1.4
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes ":construction: Work in Progress" --draft
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.ref }}
-          release_name: ${{ github.ref }}
-          body: |
-            :construction: Work in Progress
-          draft: true
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

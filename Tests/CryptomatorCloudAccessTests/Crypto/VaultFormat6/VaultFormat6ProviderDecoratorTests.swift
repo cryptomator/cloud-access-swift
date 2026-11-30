@@ -6,400 +6,296 @@
 //  Copyright © 2020 Skymatic GmbH. All rights reserved.
 //
 
-import CryptomatorCryptoLib
+import CryptomatorCloudAccessTestSupport
+import Foundation
 import os
-import XCTest
-#if canImport(CryptomatorCloudAccessCore)
+import Testing
 @testable import CryptomatorCloudAccessCore
-#else
-@testable import CryptomatorCloudAccess
-#endif
 
-class VaultFormat6ProviderDecoratorTests: XCTestCase {
-	let vaultPath = CloudPath("pathToVault")
-	let cryptor = VaultFormat6CryptorMock()
-	var tmpDirURL: URL!
-	var provider: VaultFormat6CloudProviderMock!
-	var decorator: VaultFormat6ProviderDecorator!
+/// The decorator of a test, stacked onto a fresh vault mock directly or through the shortening decorator.
+struct VaultFormat6Fixture {
+	let provider = CloudProviderMock.vaultFormat6()
+	let shorteningDecorator: VaultFormat6ShorteningProviderDecorator?
+	let decorator: VaultFormat6ProviderDecorator
 
-	override func setUpWithError() throws {
-		tmpDirURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: tmpDirURL, withIntermediateDirectories: true)
-		provider = VaultFormat6CloudProviderMock()
-		decorator = try VaultFormat6ProviderDecorator(delegate: provider, vaultPath: vaultPath, cryptor: cryptor)
-	}
-
-	override func tearDownWithError() throws {
-		decorator = nil
-		provider = nil
-		try FileManager.default.removeItem(at: tmpDirURL)
-	}
-
-	func testFetchItemMetadata() async throws {
-		let metadata = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3"))
-		XCTAssertEqual("File 3", metadata.name)
-		XCTAssertEqual(.file, metadata.itemType)
-		XCTAssertEqual("/Directory 1/File 3", metadata.cloudPath.path)
-	}
-
-	func testFetchItemListForRootDir() async throws {
-		let itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
-		XCTAssertEqual(3, itemList.items.count)
-		XCTAssertTrue(itemList.items.contains(where: { $0.name == "File 1" }))
-		XCTAssertTrue(itemList.items.contains(where: { $0.name == "File 2" }))
-		XCTAssertTrue(itemList.items.contains(where: { $0.name == "Directory 1" }))
-	}
-
-	func testFetchItemListForSubDir() async throws {
-		let itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: nil)
-		XCTAssertEqual(2, itemList.items.count)
-		XCTAssertTrue(itemList.items.contains(where: { $0.name == "File 3" }))
-		XCTAssertTrue(itemList.items.contains(where: { $0.name == "Directory 2" }))
-	}
-
-	func testFetchItemListForEmptyDir() async throws {
-		let itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1/Directory 2"), withPageToken: nil)
-		XCTAssertTrue(itemList.items.isEmpty)
-	}
-
-	func testDownloadFile() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let progress = Progress(totalUnitCount: 1)
-		let transfer = SuspendedTransfer()
-		provider.transferHook = transfer.run
-		let download = Task {
-			try await decorator.downloadFile(from: CloudPath("/File 1"), to: localURL, progress: progress, onTaskCreation: nil)
+	init(stacking: Stacking, vaultPath: CloudPath, cryptor: CryptorMock) throws {
+		switch stacking {
+		case .plain:
+			self.shorteningDecorator = nil
+			self.decorator = try VaultFormat6ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
+		case .shortening:
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
+			self.shorteningDecorator = shorteningDecorator
+			self.decorator = try VaultFormat6ProviderDecorator(shortening: shorteningDecorator, vaultPath: vaultPath, cryptor: cryptor)
 		}
-		await fulfillment(of: [transfer.suspended], timeout: 2.0)
-		XCTAssertGreaterThan(progress.fractionCompleted, 0)
-		XCTAssertLessThan(progress.fractionCompleted, 1)
-		transfer.resume()
-		let metadata = try await value(of: download)
-		XCTAssertEqual(1, progress.fractionCompleted)
-		let cleartext = try String(contentsOf: localURL, encoding: .utf8)
-		XCTAssertEqual("cleartext1", cleartext)
-		XCTAssertEqual("File 1", metadata.name)
-		XCTAssertEqual(.file, metadata.itemType)
-		XCTAssertEqual("/File 1", metadata.cloudPath.path)
-		XCTAssertEqual(provider.lastModifiedDate, metadata.lastModifiedDate)
-		XCTAssertEqual(10, metadata.size)
-		XCTAssertEqual([], try FileManager.default.contentsOfDirectory(atPath: decorator.tmpDirURL.path))
 	}
+}
 
-	func testDownloadFileWithFailingTransfer() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let progress = Progress(totalUnitCount: 1)
-		let transfer = SuspendedTransfer()
-		provider.transferHook = transfer.run
-		let download = Task {
-			try await decorator.downloadFile(from: CloudPath("/File 1"), to: localURL, progress: progress, onTaskCreation: nil)
-		}
-		await fulfillment(of: [transfer.suspended], timeout: 2.0)
-		transfer.resume(with: .failure(CloudProviderError.noInternetConnection))
-		await XCTAssertThrowsErrorAsync(try await value(of: download)) { error in
-			XCTAssertEqual(CloudProviderError.noInternetConnection, error as? CloudProviderError)
-		}
-		XCTAssertLessThan(progress.fractionCompleted, 1)
-		XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
-	}
+extension UnitTests {
+	final class VaultFormat6ProviderDecoratorTests {
+		let vaultPath = CloudPath("pathToVault")
+		let cryptor = CryptorMock.vaultFormat6()
+		let tmpDirURL: URL
 
-	func testDownloadFileWithFailingCleartextMetadata() async throws {
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let temporaryURLs = OSAllocatedUnfairLock(initialState: [URL]())
-		cryptor.decryptContentHook = { ciphertextURL, cleartextURL in
-			temporaryURLs.withLock { $0 = [ciphertextURL, cleartextURL] }
+		init() throws {
+			self.tmpDirURL = try makeTemporaryDirectory()
 		}
-		cryptor.decryptFileNameError = CryptorMockError.notMocked
-		await XCTAssertThrowsErrorAsync(try await decorator.downloadFile(from: CloudPath("/File 1"), to: localURL)) { error in
-			XCTAssertEqual(CryptorMockError.notMocked, error as? CryptorMockError)
-		}
-		XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
-		assertDeleted(temporaryURLs.withLock { $0 })
-	}
 
-	func testDownloadFileWithCancellationBeforePublication() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let temporaryURLs = OSAllocatedUnfairLock(initialState: [URL]())
-		cryptor.decryptContentHook = { ciphertextURL, cleartextURL in
-			temporaryURLs.withLock { $0 = [ciphertextURL, cleartextURL] }
-			withUnsafeCurrentTask { $0?.cancel() }
+		deinit {
+			removeItemRecordingFailure(at: tmpDirURL)
 		}
-		let download = Task {
-			try await decorator.downloadFile(from: CloudPath("/File 1"), to: localURL)
-		}
-		await XCTAssertThrowsErrorAsync(try await value(of: download)) { error in
-			XCTAssertTrue(error is CancellationError)
-		}
-		XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
-		assertDeleted(temporaryURLs.withLock { $0 })
-	}
 
-	func testDownloadFileWithDestinationCreatedDuringDownload() async throws {
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let progress = Progress(totalUnitCount: 1)
-		let temporaryURLs = OSAllocatedUnfairLock(initialState: [URL]())
-		cryptor.decryptContentHook = { ciphertextURL, cleartextURL in
-			temporaryURLs.withLock { $0 = [ciphertextURL, cleartextURL] }
-			try "other".write(to: localURL, atomically: true, encoding: .utf8)
+		/// A folder's dir file carries the `0` prefix, so the metadata of a folder is read after that of a file of the name is missing.
+		@Test(arguments: Stacking.allCases)
+		func fetchItemMetadataOfFolderReadsDirFileAfterMissingFile(stacking: Stacking) async throws {
+			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
+			let requests = fixture.provider.recordingRequests()
+			let metadata = try await fixture.decorator.fetchItemMetadata(at: CloudPath("/Directory 1/Directory 2"))
+			#expect(metadata.itemType == .folder)
+			#expect(requests() == RecordedRequests(calls: ["downloadFile", "fetchItemMetadata", "fetchItemMetadata"], metadataReads: ["\(VaultTestFormat.directory1)/dir2", "\(VaultTestFormat.directory1)/0dir2"], transfers: ["\(VaultTestFormat.rootDirectory)/0dir1"]))
 		}
-		await XCTAssertThrowsErrorAsync(try await decorator.downloadFile(from: CloudPath("/File 1"), to: localURL, progress: progress, onTaskCreation: nil)) { error in
-			XCTAssertEqual(CloudProviderError.itemAlreadyExists, error as? CloudProviderError)
-		}
-		XCTAssertEqual("other", try String(contentsOf: localURL, encoding: .utf8))
-		XCTAssertLessThan(progress.fractionCompleted, 1)
-		assertDeleted(temporaryURLs.withLock { $0 })
-	}
 
-	func testDownloadFileWithCancellationDuringDecryption() async throws {
-		let cryptor = try Cryptor(masterkey: Masterkey.createNew(), scheme: .sivCtrMac)
-		let cloudPath = CloudPath("/File")
-		let cleartextURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		try Data(count: 1024 * 1024).write(to: cleartextURL)
-		let uploadProvider = CloudProviderMock(folders: [], files: [:])
-		_ = try await VaultFormat6ProviderDecorator(delegate: uploadProvider, vaultPath: vaultPath, cryptor: cryptor).uploadFile(from: cleartextURL, to: cloudPath, replaceExisting: false)
-		let provider = CloudProviderMock(folders: [], files: uploadProvider.createdFiles)
-		let decorator = try VaultFormat6ProviderDecorator(delegate: provider, vaultPath: vaultPath, cryptor: cryptor)
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		let progress = Progress(totalUnitCount: 1)
-		// The transfer makes up the first 79.9 % of the progress, the decryption the following 20 %.
-		let progressObserver = progress.observe(\.fractionCompleted) { progress, _ in
-			if progress.fractionCompleted > 0.8 {
+		@Test(arguments: Stacking.allCases)
+		func downloadFileOfFolderThrowsItemTypeMismatch(stacking: Stacking) async throws {
+			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
+			let requests = fixture.provider.recordingRequests()
+			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await fixture.decorator.downloadFile(from: CloudPath("/Directory 1/Directory 2"), to: localURL) }
+			#expect(requests() == RecordedRequests(calls: ["downloadFile", "downloadFile", "fetchItemMetadata"], metadataReads: ["\(VaultTestFormat.directory1)/0dir2"], transfers: ["\(VaultTestFormat.rootDirectory)/0dir1"]))
+		}
+
+		@Test(arguments: Stacking.allCases)
+		func uploadFileOverFolderThrowsItemAlreadyExists(stacking: Stacking) async throws {
+			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
+			let requests = fixture.provider.recordingRequests()
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext1")
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/Directory 2"), replaceExisting: true) }
+			#expect(requests() == RecordedRequests(calls: ["downloadFile", "fetchItemMetadata"], metadataReads: ["\(VaultTestFormat.directory1)/0dir2"], transfers: ["\(VaultTestFormat.rootDirectory)/0dir1"]))
+		}
+
+		@Test(arguments: Stacking.allCases)
+		func createFolderOverFileThrowsItemAlreadyExists(stacking: Stacking) async throws {
+			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
+			let requests = fixture.provider.recordingRequests()
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.createFolder(at: CloudPath("/File 1")) }
+			#expect(requests() == RecordedRequests(calls: ["fetchItemMetadata"], metadataReads: ["\(VaultTestFormat.rootDirectory)/file1"]))
+		}
+
+		/// The upload checks cancellation after reading the parent's dir ID, so the existence check of a folder of the name isn't sent.
+		@Test
+		func uploadFileCancelledWhileReadingParentDirIdSendsNoExistenceCheck() async throws {
+			let fixture = try VaultFormat6Fixture(stacking: .plain, vaultPath: vaultPath, cryptor: cryptor)
+			fixture.provider.transferHook = { _, _ in
 				withUnsafeCurrentTask { $0?.cancel() }
 			}
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
+			let decorator = fixture.decorator
+			let upload = Task {
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), replaceExisting: false)
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
+			#expect(fixture.provider.calls == ["downloadFile"])
 		}
-		let download = Task {
-			try await decorator.downloadFile(from: cloudPath, to: localURL, progress: progress, onTaskCreation: nil)
-		}
-		await XCTAssertThrowsErrorAsync(try await value(of: download)) { error in
-			XCTAssertTrue(error is CancellationError)
-		}
-		progressObserver.invalidate()
-		XCTAssertLessThan(progress.fractionCompleted, 0.9, "The decryption must not have finished")
-		XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
-		XCTAssertEqual([], try FileManager.default.contentsOfDirectory(atPath: decorator.tmpDirURL.path))
-	}
 
-	func testUploadFile() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-		let progress = Progress(totalUnitCount: 1)
-		let transfer = SuspendedTransfer()
-		provider.transferHook = transfer.run
-		let upload = Task {
-			try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), replaceExisting: false, progress: progress, onTaskCreation: nil)
-		}
-		await fulfillment(of: [transfer.suspended], timeout: 2.0)
-		XCTAssertGreaterThan(progress.fractionCompleted, 0)
-		XCTAssertLessThan(progress.fractionCompleted, 1)
-		transfer.resume()
-		let metadata = try await value(of: upload)
-		XCTAssertEqual(1, progress.fractionCompleted)
-		XCTAssertEqual(1, provider.createdFiles.count)
-		XCTAssertEqual(Data("ciphertext1".utf8), provider.createdFiles["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/file1"])
-		XCTAssertEqual("File 1", metadata.name)
-		XCTAssertEqual(.file, metadata.itemType)
-		XCTAssertEqual("/File 1", metadata.cloudPath.path)
-		XCTAssertEqual([], try FileManager.default.contentsOfDirectory(atPath: decorator.tmpDirURL.path))
-	}
-
-	func testUploadFileWithFailingTransfer() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-		let progress = Progress(totalUnitCount: 1)
-		let transfer = SuspendedTransfer()
-		provider.transferHook = transfer.run
-		let upload = Task {
-			try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), replaceExisting: false, progress: progress, onTaskCreation: nil)
-		}
-		await fulfillment(of: [transfer.suspended], timeout: 2.0)
-		transfer.resume(with: .failure(CloudProviderError.quotaInsufficient))
-		await XCTAssertThrowsErrorAsync(try await value(of: upload)) { error in
-			XCTAssertEqual(CloudProviderError.quotaInsufficient, error as? CloudProviderError)
-		}
-		XCTAssertLessThan(progress.fractionCompleted, 1)
-	}
-
-	func testUploadFileWithCancellationAfterEncryption() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-		let temporaryURLs = OSAllocatedUnfairLock(initialState: [URL]())
-		cryptor.encryptContentHook = { _, ciphertextURL in
-			temporaryURLs.withLock { $0 = [ciphertextURL] }
-			withUnsafeCurrentTask { $0?.cancel() }
-		}
-		let upload = Task {
-			try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), replaceExisting: false)
-		}
-		await XCTAssertThrowsErrorAsync(try await value(of: upload)) { error in
-			XCTAssertTrue(error is CancellationError)
-		}
-		XCTAssertFalse(provider.calls.contains("uploadFile"))
-		assertDeleted(temporaryURLs.withLock { $0 })
-	}
-
-	func testUploadFileWithCancellationDuringEncryption() async throws {
-		let cryptor = try Cryptor(masterkey: Masterkey.createNew(), scheme: .sivCtrMac)
-		let provider = CloudProviderMock(folders: [], files: [:])
-		let decorator = try VaultFormat6ProviderDecorator(delegate: provider, vaultPath: vaultPath, cryptor: cryptor)
-		let localURL = tmpDirURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-		try Data(count: 1024 * 1024).write(to: localURL)
-		let progress = Progress(totalUnitCount: 1)
-		let progressObserver = progress.observe(\.fractionCompleted) { progress, _ in
-			if progress.fractionCompleted > 0 {
+		/// The folder creation checks cancellation after its existence check, before its first remote change.
+		@Test(arguments: Stacking.allCases)
+		func createFolderCancelledDuringExistenceCheckCreatesNothing(stacking: Stacking) async throws {
+			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
+			fixture.provider.metadataHook = { _ in
 				withUnsafeCurrentTask { $0?.cancel() }
 			}
+			let decorator = fixture.decorator
+			let creation = Task {
+				try await decorator.createFolder(at: CloudPath("/Directory 2"))
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: creation) }
+			#expect(fixture.provider.calls == ["fetchItemMetadata"])
+			#expect(fixture.provider.createdFolders.isEmpty)
+			#expect(fixture.provider.createdFiles.isEmpty)
 		}
-		let upload = Task {
-			try await decorator.uploadFile(from: localURL, to: CloudPath("/File"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+
+		/// The upload checks cancellation only after encrypting, not between the existence check and the encryption.
+		@Test
+		func uploadFileCancelledDuringExistenceCheckEncryptsBeforeThrowing() async throws {
+			let fixture = try VaultFormat6Fixture(stacking: .plain, vaultPath: vaultPath, cryptor: cryptor)
+			fixture.provider.metadataHook = { _ in
+				withUnsafeCurrentTask { $0?.cancel() }
+			}
+			let encryptions = OSAllocatedUnfairLock(initialState: 0)
+			cryptor.encryptContentHook = { _, _ in
+				encryptions.withLock { $0 += 1 }
+			}
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
+			let decorator = fixture.decorator
+			let upload = Task {
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), replaceExisting: false)
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
+			#expect(encryptions.withLock { $0 } == 1)
+			#expect(fixture.provider.calls == ["downloadFile", "fetchItemMetadata"])
 		}
-		await XCTAssertThrowsErrorAsync(try await value(of: upload)) { error in
-			XCTAssertTrue(error is CancellationError)
+
+		/// A prefix forms one `Character` with a combining mark after it, but it still marks the item type, and the encrypted name keeps the mark.
+		@Test
+		func parseCiphertextNameClassifiesByPrefixBytes() {
+			#expect(parseVaultFormat6CiphertextName("0abc") == ("abc", .folder))
+			#expect(parseVaultFormat6CiphertextName("1Sabc") == ("abc", .symlink))
+			#expect(parseVaultFormat6CiphertextName("1abc") == ("1abc", .file))
+			#expect(parseVaultFormat6CiphertextName("abc") == ("abc", .file))
+			#expect(parseVaultFormat6CiphertextName("0\u{301}abc").baseName.utf8.elementsEqual("\u{301}abc".utf8))
+			#expect(parseVaultFormat6CiphertextName("0\u{301}abc").itemType == .folder)
+			#expect(parseVaultFormat6CiphertextName("1S\u{301}abc").baseName.utf8.elementsEqual("\u{301}abc".utf8))
+			#expect(parseVaultFormat6CiphertextName("1S\u{301}abc").itemType == .symlink)
 		}
-		progressObserver.invalidate()
-		// The encryption makes up the first 20 % of the progress.
-		XCTAssertLessThan(progress.fractionCompleted, 0.2, "The encryption must not have finished")
-		XCTAssertFalse(provider.calls.contains("uploadFile"))
-		XCTAssertEqual([], try FileManager.default.contentsOfDirectory(atPath: decorator.tmpDirURL.path))
-	}
 
-	func testCreateFolder() async throws {
-		try await decorator.createFolder(at: CloudPath("/Directory 1"))
-		XCTAssertEqual(2, provider.createdFolders.count)
-		XCTAssertTrue(provider.createdFolders.contains("pathToVault/d/99"))
-		XCTAssertTrue(provider.createdFolders.contains("pathToVault/d/99/ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"))
-		XCTAssertEqual(1, provider.createdFiles.count)
-		XCTAssertNotNil(provider.createdFiles["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1"])
-	}
-
-	func testCreateFolderWithCancellationBeforeFirstRemoteChange() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		provider.metadataHook = { _ in
-			withUnsafeCurrentTask { $0?.cancel() }
+		/// A prefix forms one `Character` with a combining mark after it, but the listing still classifies the item by it.
+		@Test
+		func fetchItemListClassifiesPrefixInCombinedCharacter() async throws {
+			let dirPath = VaultTestFormat.rootDirectory
+			let provider = CloudProviderMock(folders: VaultTestFormat.rootDirectoryAncestors.union([dirPath]), files: ["\(dirPath)/0\u{301}X": Data(), "\(dirPath)/1S\u{301}Y": Data()])
+			let cryptor = CryptorMock(dirIds: ["": VaultTestFormat.encryptedRootDirId], fileNames: ["\u{301}X": "Folder", "\u{301}Y": "Link"], contents: [:])
+			let decorator = try VaultFormat6ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
+			let itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(itemList.items.map(\.name).sorted() == ["Folder", "Link"])
+			#expect(itemList.items.first { $0.name == "Folder" }?.itemType == .folder)
+			#expect(itemList.items.first { $0.name == "Link" }?.itemType == .symlink)
 		}
-		let creation = Task {
-			try await decorator.createFolder(at: CloudPath("/Directory 1"))
+
+		@Test
+		func deleteFolderWithMissingDirFileThrowsItemNotFound() async throws {
+			// pathToVault
+			// └─Directory 1
+			//   ├─ Directory 2
+			//   └─ File 3
+			let folders = VaultTestFormat.rootDirectoryAncestors.union([
+				VaultTestFormat.rootDirectory,
+				VaultTestFormat.directory1,
+				VaultTestFormat.directory2
+			])
+			let files = [
+				"\(VaultTestFormat.directory1)/0dir2": Data("dir2-id".utf8),
+				"\(VaultTestFormat.directory1)/file3": Data("ciphertext3".utf8)
+			]
+
+			let provider = CloudProviderMock(folders: folders, files: files)
+			let decorator = try VaultFormat6ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
+			await #expect(throws: CloudProviderError.itemNotFound) { try await decorator.deleteFolder(at: CloudPath("/Directory 1")) }
+			#expect(!provider.calls.contains("deleteFile"))
 		}
-		await XCTAssertThrowsErrorAsync(try await value(of: creation)) { error in
-			XCTAssertTrue(error is CancellationError)
+
+		/// A listing leaves out a dir file whose name file can't be read, but a delete must not, because the dir file's directory would stay without a reference.
+		@Test
+		func deleteFolderWithUnreadableNameFileKeepsParent() async throws {
+			let nameFilePath = "pathToVault/m/DL/2X/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng"
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/0dir2": "dir2-id", "\(VaultTestFormat.directory1)/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng": "dir3-id"], files: [nameFilePath: Data("0\(String(repeating: "dir3", count: 33))".utf8)])
+			provider.transferHook = { cloudPath, _ in
+				if cloudPath.path == nameFilePath {
+					throw CloudProviderError.quotaInsufficient
+				}
+			}
+			let decorator = try makeShorteningDecorator(over: provider)
+			await #expect(throws: CloudProviderError.quotaInsufficient) { try await decorator.deleteFolder(at: CloudPath("/Directory 1")) }
+			#expect(provider.deleted == [VaultTestFormat.directory2])
 		}
-		XCTAssertTrue(creation.isCancelled)
-		XCTAssertTrue(provider.createdFolders.isEmpty)
-		XCTAssertTrue(provider.createdFiles.isEmpty)
-	}
 
-	func testCreateFolderWithCancellationAfterFirstRemoteChange() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		try await valueCancelledAfterFirstRemoteChange(of: provider) {
-			try await decorator.createFolder(at: CloudPath("/Directory 1"))
-		}
-		XCTAssertEqual(["pathToVault/d/99", "pathToVault/d/99/ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"], provider.createdFolders.sorted())
-		XCTAssertEqual(["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1"], Array(provider.createdFiles.keys))
-		XCTAssertNotNil(try decorator.dirIdCache.get(CloudPath("/Directory 1")))
-	}
-
-	func testDeleteFile() async throws {
-		try await decorator.deleteFile(at: CloudPath("/Directory 1/File 3"))
-		XCTAssertEqual(1, provider.deleted.count)
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/file3"))
-	}
-
-	func testDeleteFolder() async throws {
-		try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-		XCTAssertEqual(3, provider.deleted.count)
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"))
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"))
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1"))
-	}
-
-	func testDeleteFolderWithoutSubDirs() async throws {
-		try await decorator.deleteFolder(at: CloudPath("/Directory 1/Directory 2"))
-		XCTAssertEqual(2, provider.deleted.count)
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"))
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/0dir2"))
-	}
-
-	func testDeleteFolderWithPagedItemList() async throws {
-		let pagingProvider = VaultFormat6CloudProviderMock(folders: provider.folders, files: provider.files, maxPageSize: 1)
-		let decorator = try VaultFormat6ProviderDecorator(delegate: pagingProvider, vaultPath: vaultPath, cryptor: cryptor)
-		try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-		XCTAssertEqual(["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1", "pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"], pagingProvider.deleted.sorted())
-	}
-
-	func testDeleteFolderWithMissingDirFile() async throws {
-		// pathToVault
-		// └─Directory 1
-		//   ├─ Directory 2
-		//   └─ File 3
-		let folders: Set = [
-			"pathToVault",
-			"pathToVault/d",
-			"pathToVault/d/00",
-			"pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-			"pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
-			"pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
-		]
-		let files = [
-			"pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/0dir2": Data("dir2-id".utf8),
-			"pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/file3": Data("ciphertext3".utf8)
-		]
-
-		let provider = VaultFormat6CloudProviderMock(folders: folders, files: files)
-		let decorator = try VaultFormat6ProviderDecorator(delegate: provider, vaultPath: vaultPath, cryptor: cryptor)
-		try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-		XCTAssertEqual(1, provider.deleted.count)
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1"))
-	}
-
-	func testDeleteFolderWithBrokenFolder() async throws {
-		let folders: Set = [
-			"pathToVault",
-			"pathToVault/d",
-			"pathToVault/d/00",
-			"pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-			"pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
-		]
-		let files = [
-			"pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1": Data("dir1-id".utf8)
-		]
-		let provider = VaultFormat6CloudProviderMock(folders: folders, files: files)
-		let decorator = try VaultFormat6ProviderDecorator(delegate: provider, vaultPath: vaultPath, cryptor: cryptor)
-		try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-		XCTAssertEqual(1, provider.deleted.count)
-		XCTAssertTrue(provider.deleted.contains("pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1"))
-	}
-
-	func testDeleteFolderWithCancellationAfterFirstRemoteChange() async throws {
-		let decorator: VaultFormat6ProviderDecorator = decorator
-		try await valueCancelledAfterFirstRemoteChange(of: provider) {
+		/// The name file doesn't hold a name that shortens to its `.lng` name. The library addresses an item by shortening its name again, so it ignores the item, and the item's directory stays.
+		@Test
+		func deleteFolderWithInvalidNameFileIgnoresItem() async throws {
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng": "dir3-id"], files: ["pathToVault/m/DL/2X/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng": Data("0dir3".utf8)])
+			let decorator = try makeShorteningDecorator(over: provider)
 			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
+			#expect(provider.deleted == [VaultTestFormat.directory1, "\(VaultTestFormat.rootDirectory)/0dir1"])
 		}
-		XCTAssertEqual(["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/0dir1", "pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "pathToVault/d/22/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"], provider.deleted.sorted())
-		XCTAssertNil(try decorator.dirIdCache.get(CloudPath("/Directory 1")))
-	}
 
-	func testMoveFile() async throws {
-		try await decorator.moveFile(from: CloudPath("/File 1"), to: CloudPath("/Directory 1/File 2"))
-		XCTAssertEqual(1, provider.moved.count)
-		XCTAssertEqual("pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/file2", provider.moved["pathToVault/d/00/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/file1"])
-	}
+		/// Old Cryptomator versions shortened names of 129 characters, which a listing moves to their original name.
+		@Test
+		func deleteFolderFollowsLegacyShortenedDirFileWithoutMovingIt() async throws {
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/NY7AR6SU3UK6BE5C526DHZZE7V72H2EV.lng": "dir3-id"], files: ["pathToVault/m/NY/7A/NY7AR6SU3UK6BE5C526DHZZE7V72H2EV.lng": Data("0\(String(repeating: "dir3", count: 32))".utf8)])
+			let decorator = try makeShorteningDecorator(over: provider)
+			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
+			#expect(provider.deleted == [VaultTestFormat.directory3, VaultTestFormat.directory1, "\(VaultTestFormat.rootDirectory)/0dir1"])
+			#expect(!provider.calls.contains("moveFile"))
+		}
 
-	func testThrowsCancellationErrorInCancelledTask() async {
-		await assertThrowsCancellationErrorInCancelledTask(decorator)
-		XCTAssertEqual([], provider.calls)
-	}
+		/// The `0` prefix forms one `Character` with a combining mark after it, but it still marks a dir file.
+		@Test(arguments: Stacking.allCases)
+		func deleteFolderFollowsDirFileWhosePrefixIsInCombinedCharacter(stacking: Stacking) async throws {
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/0\u{301}dir2": "dir2-id"])
+			let decorator = stacking == .plain ? try VaultFormat6ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor) : try makeShorteningDecorator(over: provider)
+			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
+			#expect(provider.deleted == [VaultTestFormat.directory2, VaultTestFormat.directory1, "\(VaultTestFormat.rootDirectory)/0dir1"])
+		}
 
-	// MARK: - Internal
+		/// The `.lng` suffix forms one `Character` with a prepended mark before it, but it still marks a shortened name. This one isn't a valid one, so the delete ignores it and its directory stays.
+		@Test
+		func deleteFolderDoesNotFollowInvalidShortenedNameWhoseSuffixIsInCombinedCharacter() async throws {
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/0dir3\u{600}.lng": "dir3-id"])
+			let decorator = try makeShorteningDecorator(over: provider)
+			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
+			#expect(provider.deleted == [VaultTestFormat.directory1, "\(VaultTestFormat.rootDirectory)/0dir1"])
+		}
 
-	func assertDeleted(_ temporaryURLs: [URL], file: StaticString = #filePath, line: UInt = #line) {
-		XCTAssertFalse(temporaryURLs.isEmpty, file: file, line: line)
-		for temporaryURL in temporaryURLs {
-			XCTAssertFalse(FileManager.default.fileExists(atPath: temporaryURL.path), file: file, line: line)
+		/// A shortcut named like a dir file downloads its target, which can name a directory outside the deleted folder. A shortened one is skipped before its `.lng` name file is read.
+		@Test
+		func deleteFolderDoesNotFollowShortenedAliasDirFile() async throws {
+			let lngPath = "\(VaultTestFormat.directory1)/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng"
+			let provider = makeNestedProvider(dirFiles: ["\(VaultTestFormat.directory1)/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng": "dir3-id"], files: ["pathToVault/m/DL/2X/DL2XHF4PL5BKUCEJFIOEWB5JPAURMP3Y.lng": Data("0\(String(repeating: "dir3", count: 33))".utf8)], aliases: [lngPath])
+			let (listedFolders, transferredFiles) = provider.recordingListingsAndTransfers()
+			let decorator = try makeShorteningDecorator(over: provider)
+			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
+			#expect(listedFolders.withLock { $0 } == [VaultTestFormat.directory1])
+			#expect(transferredFiles.withLock { $0 } == ["\(VaultTestFormat.rootDirectory)/0dir1"])
+			#expect(provider.deleted == [VaultTestFormat.directory1, "\(VaultTestFormat.rootDirectory)/0dir1"])
+		}
+
+		// MARK: - Parent Files
+
+		/// A folder at a file's ciphertext name, without a `0`-prefixed dir file, is no file either, so a path below it keeps `itemTypeMismatch`.
+		@Test(arguments: Stacking.allCases)
+		func readBelowFolderAtFileNameThrowsItemTypeMismatch(stacking: Stacking) async throws {
+			var cases = [(cleartextPath: "/File 1", physicalPath: "\(VaultTestFormat.rootDirectory)/file1")]
+			if stacking == .shortening {
+				cases.append((cleartextPath: "/File 4 (Long)", physicalPath: "\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng"))
+			}
+			for (cleartextPath, physicalPath) in cases {
+				let fixture = CloudProviderMock.vaultFormat6()
+				let provider = CloudProviderMock(folders: fixture.folders.union([physicalPath]), files: fixture.files.filter { $0.key != physicalPath })
+				let decorator = stacking == .plain ? try VaultFormat6ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor) : try makeShorteningDecorator(over: provider)
+				let belowPath = CloudPath(cleartextPath).appendingPathComponent("File 3")
+				await #expect(throws: CloudProviderError.itemTypeMismatch, "\(cleartextPath)") { try await decorator.fetchItemMetadata(at: belowPath) }
+				await #expect(throws: CloudProviderError.itemTypeMismatch, "\(cleartextPath)") { try await decorator.deleteFolderIfExisting(at: belowPath) }
+			}
+		}
+
+		/// The `.lng` name holds a `K`, which the provider reports as U+212A KELVIN SIGN, a canonically equivalent spelling. A stale cached ID can reach another item, so only the same bytes confirm the file.
+		@Test
+		func readBelowFileReportingEquivalentNameThrowsItemTypeMismatch() async throws {
+			let lngPath = CloudPath("\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng")
+			let reportedName = "2QODSHBUSLEFQ6UELQ45E\u{212A}J27HTAMZPH.lng"
+			#expect(reportedName == lngPath.lastPathComponent)
+			let provider = CloudProviderMock.vaultFormat6()
+			provider.metadataOverride = { cloudPath in
+				guard cloudPath.path == lngPath.path else {
+					return nil
+				}
+				return CloudItemMetadata(name: reportedName, cloudPath: cloudPath, itemType: .file, lastModifiedDate: nil, size: nil)
+			}
+			let decorator = try makeShorteningDecorator(over: provider)
+			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await decorator.fetchItemMetadata(at: CloudPath("/File 4 (Long)/File 3")) }
+		}
+
+		// MARK: - Internal
+
+		/// Returns a provider that holds `Directory 1`, the given dir files (by full path and dir ID, replacing a default one) and the given files. The directories of `dir1-id` to `dir4-id` exist. A listing marks the items at the full paths of `aliases` as aliases, and a download those of `aliasedDownloads`.
+		func makeNestedProvider(dirFiles: [String: String], files: [String: Data] = [:], aliases: Set<String> = [], aliasedDownloads: Set<String> = []) -> CloudProviderMock {
+			let folders = Set(["pathToVault", "pathToVault/d"] + VaultTestFormat.nestedDirectories.map { "pathToVault/d/\($0)" })
+			let references = ["\(VaultTestFormat.rootDirectory)/0dir1": "dir1-id"].merging(dirFiles) { $1 }
+			return CloudProviderMock(folders: folders, files: references.mapValues { Data($0.utf8) }.merging(files) { $1 }, aliases: aliases, aliasedDownloads: aliasedDownloads)
+		}
+
+		func makeShorteningDecorator(over provider: CloudProvider) throws -> VaultFormat6ProviderDecorator {
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
+			return try VaultFormat6ProviderDecorator(shortening: shorteningDecorator, vaultPath: vaultPath, cryptor: cryptor)
 		}
 	}
 }

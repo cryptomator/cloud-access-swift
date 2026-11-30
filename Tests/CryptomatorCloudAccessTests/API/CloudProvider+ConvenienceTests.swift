@@ -6,85 +6,95 @@
 //  Copyright © 2020 Skymatic GmbH. All rights reserved.
 //
 
-#if canImport(CryptomatorCloudAccessCore)
+import Foundation
+import Testing
 @testable import CryptomatorCloudAccessCore
-#else
-@testable import CryptomatorCloudAccess
-#endif
-import XCTest
 
-class CloudProvider_ConvenienceTests: XCTestCase {
-	func testFetchItemListExhaustively() async throws {
-		let provider = ConvenienceCloudProviderMock()
-		let cloudItemList = try await provider.fetchItemListExhaustively(forFolderAt: CloudPath("/"))
-		XCTAssertEqual(6, cloudItemList.items.count)
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "a" }))
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "b" }))
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "c" }))
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "d" }))
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "e" }))
-		XCTAssertTrue(cloudItemList.items.contains(where: { $0.name == "f" }))
-	}
-
-	func testCreateFolderIfMissingFulfillsForExistingItem() async throws {
-		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
-		let provider = ConvenienceCloudProviderMock()
-		try await provider.createFolderIfMissing(at: existingItemPath)
-	}
-
-	func testCreateFolderIfMissingFulfillsForMissingItem() async throws {
-		let nonExistentItemPath = CloudPath("/nonExistentFolder")
-		let provider = ConvenienceCloudProviderMock()
-		try await provider.createFolderIfMissing(at: nonExistentItemPath)
-	}
-
-	func testCreateFolderIfMissingRejectsWithErrorOtherThanItemNotFound() async throws {
-		let itemPath = CloudPath("/AAAAA/BBBB")
-		let provider = ConvenienceCloudProviderMock()
-		await XCTAssertThrowsErrorAsync(try await provider.createFolderIfMissing(at: itemPath)) { error in
-			XCTAssertEqual(CloudProviderError.noInternetConnection, error as? CloudProviderError)
+extension UnitTests {
+	struct CloudProvider_ConvenienceTests {
+		@Test
+		func testFetchItemListExhaustively() async throws {
+			let provider = ConvenienceCloudProviderMock()
+			let cloudItemList = try await provider.fetchItemListExhaustively(forFolderAt: CloudPath("/"))
+			#expect(cloudItemList.items.count == 6)
+			#expect(cloudItemList.items.contains(where: { $0.name == "a" }))
+			#expect(cloudItemList.items.contains(where: { $0.name == "b" }))
+			#expect(cloudItemList.items.contains(where: { $0.name == "c" }))
+			#expect(cloudItemList.items.contains(where: { $0.name == "d" }))
+			#expect(cloudItemList.items.contains(where: { $0.name == "e" }))
+			#expect(cloudItemList.items.contains(where: { $0.name == "f" }))
 		}
-	}
 
-	func testDeleteFolderIfExistingFulfillsForMissingItem() async throws {
-		let nonExistentItemPath = CloudPath("/nonExistentFolder")
-		let provider = ConvenienceCloudProviderMock()
-		try await provider.deleteFolderIfExisting(at: nonExistentItemPath)
-	}
-
-	func testDeleteFolderIfExistingFulfillsForExistingItem() async throws {
-		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
-		let provider = ConvenienceCloudProviderMock()
-		try await provider.deleteFolderIfExisting(at: existingItemPath)
-	}
-
-	func testDeleteFolderIfExistingRejectsWithErrorOtherThanItemNotFound() async throws {
-		let itemPath = CloudPath("/AAAAA/BBBB")
-		let provider = ConvenienceCloudProviderMock()
-		await XCTAssertThrowsErrorAsync(try await provider.deleteFolderIfExisting(at: itemPath)) { error in
-			XCTAssertEqual(CloudProviderError.noInternetConnection, error as? CloudProviderError)
+		@Test
+		func createFolderIfMissingFulfillsForExistingItem() async throws {
+			let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
+			let provider = ConvenienceCloudProviderMock()
+			try await provider.createFolderIfMissing(at: existingItemPath)
 		}
-	}
 
-	func testCheckForItemExistenceFulfillsForExistingItem() async throws {
-		let provider = ConvenienceCloudProviderMock()
-		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
-		let itemExists = try await provider.checkForItemExistence(at: existingItemPath)
-		XCTAssertTrue(itemExists)
-	}
+		@Test
+		func createFolderIfMissingFulfillsForMissingItem() async throws {
+			let nonExistentItemPath = CloudPath("/nonExistentFolder")
+			let provider = ConvenienceCloudProviderMock()
+			try await provider.createFolderIfMissing(at: nonExistentItemPath)
+		}
 
-	func testCheckForItemExistenceFulfillsForMissingItem() async throws {
-		let provider = ConvenienceCloudProviderMock()
-		let nonExistentItemPath = CloudPath("/nonExistentFile")
-		let itemExists = try await provider.checkForItemExistence(at: nonExistentItemPath)
-		XCTAssertFalse(itemExists)
-	}
+		@Test
+		func createFolderIfMissingRejectsWithErrorOtherThanItemNotFound() async throws {
+			let itemPath = CloudPath("/AAAAA/BBBB")
+			let provider = ConvenienceCloudProviderMock()
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.createFolderIfMissing(at: itemPath) }
+		}
 
-	func testCheckForItemExistenceRejectsWithErrorOtherThanItemNotFound() async throws {
-		let provider = ConvenienceCloudProviderMock()
-		let itemPath = CloudPath("/AAAAA/BBBB")
-		await XCTAssertThrowsErrorAsync(try await provider.checkForItemExistence(at: itemPath)) { error in
-			XCTAssertEqual(CloudProviderError.noInternetConnection, error as? CloudProviderError)
+		@Test
+		func deleteFolderIfExistingFulfillsForMissingItem() async throws {
+			let nonExistentItemPath = CloudPath("/nonExistentFolder")
+			let provider = ConvenienceCloudProviderMock()
+			try await provider.deleteFolderIfExisting(at: nonExistentItemPath)
+		}
+
+		@Test
+		func deleteFolderIfExistingFulfillsForExistingItem() async throws {
+			let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
+			let provider = ConvenienceCloudProviderMock()
+			try await provider.deleteFolderIfExisting(at: existingItemPath)
+		}
+
+		@Test
+		func deleteFolderIfExistingRejectsForUnlistableExistingItem() async throws {
+			let unlistableItemPath = CloudPath("/unlistableFolder")
+			let provider = ConvenienceCloudProviderMock()
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFolderIfExisting(at: unlistableItemPath) }
+		}
+
+		@Test
+		func deleteFolderIfExistingRejectsWithErrorOtherThanItemNotFound() async throws {
+			let itemPath = CloudPath("/AAAAA/BBBB")
+			let provider = ConvenienceCloudProviderMock()
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.deleteFolderIfExisting(at: itemPath) }
+		}
+
+		@Test
+		func checkForItemExistenceFulfillsForExistingItem() async throws {
+			let provider = ConvenienceCloudProviderMock()
+			let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
+			let itemExists = try await provider.checkForItemExistence(at: existingItemPath)
+			#expect(itemExists)
+		}
+
+		@Test
+		func checkForItemExistenceFulfillsForMissingItem() async throws {
+			let provider = ConvenienceCloudProviderMock()
+			let nonExistentItemPath = CloudPath("/nonExistentFile")
+			let itemExists = try await provider.checkForItemExistence(at: nonExistentItemPath)
+			#expect(!itemExists)
+		}
+
+		@Test
+		func checkForItemExistenceRejectsWithErrorOtherThanItemNotFound() async throws {
+			let provider = ConvenienceCloudProviderMock()
+			let itemPath = CloudPath("/AAAAA/BBBB")
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.checkForItemExistence(at: itemPath) }
 		}
 	}
 }
@@ -107,13 +117,13 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 
 	@concurrent
 	func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
-		let nonExistentItemPath = CloudPath("/nonExistentFile")
-		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
+		let nonExistentItemPaths = [CloudPath("/nonExistentFile"), CloudPath("/nonExistentFolder")]
+		let existingItemPaths = [CloudPath("/thisFolderExistsInTheCloud"), CloudPath("/unlistableFolder")]
 		switch cloudPath {
-		case nonExistentItemPath:
+		case _ where nonExistentItemPaths.contains(cloudPath):
 			throw CloudProviderError.itemNotFound
-		case existingItemPath:
-			return CloudItemMetadata(name: "thisFolderExistsInTheCloud", cloudPath: existingItemPath, itemType: .folder, lastModifiedDate: nil, size: nil)
+		case _ where existingItemPaths.contains(cloudPath):
+			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: nil, size: nil)
 		default:
 			throw CloudProviderError.noInternetConnection
 		}
@@ -167,11 +177,12 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 		try deleteItem(at: cloudPath)
 	}
 
+	/// `/unlistableFolder` exists, but deleting it throws `itemNotFound`, as a vault provider does for a folder it can't list.
 	private func deleteItem(at cloudPath: CloudPath) throws {
-		let nonExistentItemPath = CloudPath("/nonExistentFolder")
+		let notFoundItemPaths = [CloudPath("/nonExistentFolder"), CloudPath("/unlistableFolder")]
 		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
 		switch cloudPath {
-		case nonExistentItemPath:
+		case _ where notFoundItemPaths.contains(cloudPath):
 			throw CloudProviderError.itemNotFound
 		case existingItemPath:
 			return

@@ -54,7 +54,7 @@ extension UnitTests {
 
 			let sent = requests.requests
 			#expect(sent.map(\.httpMethod) == ["GET", "GET", "POST", "DELETE", "PATCH"])
-			#expect(sent.map { $0.url.map { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } ?? nil } == ["/drive/v3/files/a%2Fb", "/drive/v3/files", "/drive/v3/files", "/drive/v3/files/F", "/drive/v3/files/F"])
+			#expect(sent.map(URLProtocolMock.percentEncodedPath(of:)) == ["/drive/v3/files/a%2Fb", "/drive/v3/files", "/drive/v3/files", "/drive/v3/files/F", "/drive/v3/files/F"])
 			#expect(sent.allSatisfy { $0.url?.host == "www.googleapis.com" && $0.value(forHTTPHeaderField: "Authorization") == "Bearer TOKEN" })
 			#expect(try sent.map(URLProtocolMock.queryParameters(of:)) == [
 				["supportsAllDrives": "true", "fields": "name,modifiedTime,size,mimeType"],

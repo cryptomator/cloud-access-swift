@@ -194,8 +194,7 @@ extension IntegrationTests {
 		func downloadFileWithAlreadyExistsError(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
 				let cloudPath = context.treeRoot.appendingPathComponent("test 0.txt")
-				let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try "".write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "")
 				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.downloadFile(from: cloudPath, to: localURL) }
 			}
 		}
@@ -214,11 +213,9 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selected)
 		func uploadFileWithReplaceExisting(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let initialLocalURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try "Start content".write(to: initialLocalURL, atomically: true, encoding: .utf8)
-				let overwrittenUploadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				let initialLocalURL = try makeLocalFile(in: context.tmpDirURL, content: "Start content")
 				let overwrittenTestContent = "Overwritten content"
-				try overwrittenTestContent.write(to: overwrittenUploadURL, atomically: true, encoding: .utf8)
+				let overwrittenUploadURL = try makeLocalFile(in: context.tmpDirURL, content: overwrittenTestContent)
 				let overwrittenLocalURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("FileToOverwrite.txt")
 				let progress = Progress(totalUnitCount: 1)
@@ -244,8 +241,7 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selected)
 		func uploadFileWithAlreadyExistsErrorAndNotReplaceExisting(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let localURL = context.tmpDirURL.appending(component: "test 0.txt", directoryHint: .notDirectory)
-				try IntegrationFixture.testContentForFilesInTestFolder.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "test 0.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.treeRoot.appendingPathComponent("testFolder/test 0.txt")
 				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
 			}
@@ -254,8 +250,7 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selected)
 		func uploadFileWithAlreadyExistsErrorAndReplaceExisting(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let localURL = context.tmpDirURL.appending(component: "overwriteFolder.txt", directoryHint: .notDirectory)
-				try IntegrationFixture.testContentForFilesInTestFolder.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "overwriteFolder.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("overwriteFolder.txt")
 				try await context.createPrerequisiteFolder(at: cloudPath)
 				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true) }
@@ -265,8 +260,7 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selected)
 		func uploadFileWithParentFolderDoesNotExistError(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let localURL = context.tmpDirURL.appending(component: "test 0.txt", directoryHint: .notDirectory)
-				try IntegrationFixture.testContentForFilesInTestFolder.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "test 0.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.treeRoot.appendingPathComponent("testFolder/thisFolderMustNotExist/test 0.txt")
 				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
 			}
@@ -495,8 +489,7 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selected)
 		func uploadFileIntoFileWithParentFolderDoesNotExistError(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let localURL = context.tmpDirURL.appending(component: "sub", directoryHint: .notDirectory)
-				try Conformance.testContentForSandboxItems.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "sub", content: Conformance.testContentForSandboxItems)
 				let parentCloudPath = try await context.makeSandbox().appendingPathComponent("parent.txt")
 				try await context.uploadPrerequisite(Conformance.testContentForSandboxItems, to: parentCloudPath)
 				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: parentCloudPath.appendingPathComponent("sub"), replaceExisting: false) }
@@ -595,8 +588,7 @@ extension IntegrationTests {
 		@Test(arguments: IntegrationBackend.selectedPlainRemote)
 		func uploadFileWithUnauthorizedError(backend: IntegrationBackend) async throws {
 			try await withIntegrationFixture(backend) { context in
-				let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try IntegrationFixture.testContentForFilesInTestFolder.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.sandboxPath()
 				let provider = try await context.makeUnauthorizedProvider()
 				try await expectCloudProviderError(.unauthorized) { try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
@@ -661,8 +653,7 @@ extension IntegrationTests {
 				let existingFileCloudPath = context.treeRoot.appendingPathComponent("test 0.txt")
 				let uploadCloudPath = sandbox.appendingPathComponent("cancelledFile.txt")
 				let folderCloudPath = sandbox.appendingPathComponent("cancelledFolder")
-				let uploadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try IntegrationFixture.testContentForFilesInTestFolder.write(to: uploadURL, atomically: true, encoding: .utf8)
+				let uploadURL = try makeLocalFile(in: context.tmpDirURL, content: IntegrationFixture.testContentForFilesInTestFolder)
 				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 				let operations: [(String, @Sendable () async throws -> Void)] = [
 					("fetchItemMetadata", { _ = try await provider.fetchItemMetadata(at: existingFileCloudPath) }),
@@ -716,11 +707,9 @@ extension IntegrationTests {
 				let sandbox = try await context.makeSandbox()
 				let folderPath = sandbox.appendingPathComponent(String(repeating: "d", count: 200))
 				let filePath = sandbox.appendingPathComponent(String(repeating: "f", count: 200))
-				let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try Conformance.testContentForSandboxItems.write(to: localURL, atomically: true, encoding: .utf8)
-				let overwritingURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: Conformance.testContentForSandboxItems)
 				let overwrittenContent = "Overwritten content"
-				try overwrittenContent.write(to: overwritingURL, atomically: true, encoding: .utf8)
+				let overwritingURL = try makeLocalFile(in: context.tmpDirURL, content: overwrittenContent)
 				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 				let (writer, writerRecorder) = try context.makeRecordingProvider()
 
@@ -764,8 +753,7 @@ extension IntegrationTests {
 				let renamedFilePath = sandbox.appendingPathComponent(String(repeating: "r", count: 200))
 				let shortFilePath = sandbox.appendingPathComponent("shortName")
 				let nestedFilePath = folderPath.appendingPathComponent("fileInFolderWithLongName")
-				let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try Conformance.testContentForSandboxItems.write(to: localURL, atomically: true, encoding: .utf8)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: Conformance.testContentForSandboxItems)
 				let (writer, writerRecorder) = try context.makeRecordingProvider()
 				try await writer.createFolder(at: folderPath)
 				_ = try await writer.uploadFile(from: localURL, to: filePath, replaceExisting: false)

@@ -34,11 +34,11 @@ final class BoxClient: SplitSessionClient, Sendable {
 	/// - Parameter fields: The fields that the response carries besides `type`, `id` and `etag`, or `nil` for Box's standard fields.
 	func file(id: String, fields: String? = nil) async throws -> BoxEntry {
 		let parameters = fields.map { [("fields", $0)] } ?? []
-		return try await BoxJSON.decode(BoxEntry.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))", parameters: parameters))))
+		return try await BoxJSON.decode(BoxEntry.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL(BoxClient.filePath(id: id), parameters: parameters))))
 	}
 
 	func folder(id: String) async throws -> BoxEntry {
-		return try await BoxJSON.decode(BoxEntry.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL("/folders/\(HTTPClientSupport.pathComponent(id))"))))
+		return try await BoxJSON.decode(BoxEntry.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL(BoxClient.folderPath(id: id)))))
 	}
 
 	func folderItems(id: String, marker: String?, limit: Int) async throws -> BoxItems {
@@ -47,7 +47,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 			parameters.append(("marker", marker))
 		}
 		parameters.append(("limit", String(limit)))
-		return try await BoxJSON.decode(BoxItems.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL("/folders/\(HTTPClientSupport.pathComponent(id))/items", parameters: parameters))))
+		return try await BoxJSON.decode(BoxItems.self, from: data(HTTPClientSupport.request("GET", BoxClient.apiURL(BoxClient.folderPath(id: id) + "/items", parameters: parameters))))
 	}
 
 	func user() async throws -> BoxUser {
@@ -60,22 +60,25 @@ final class BoxClient: SplitSessionClient, Sendable {
 	}
 
 	func deleteFile(id: String) async throws {
-		_ = try await data(HTTPClientSupport.request("DELETE", BoxClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))")))
+		_ = try await data(HTTPClientSupport.request("DELETE", BoxClient.apiURL(BoxClient.filePath(id: id))))
 	}
 
 	func deleteFolder(id: String) async throws {
-		var request = try HTTPClientSupport.request("DELETE", BoxClient.apiURL("/folders/\(HTTPClientSupport.pathComponent(id))", parameters: [("recursive", "true")]))
+		var request = try HTTPClientSupport.request("DELETE", BoxClient.apiURL(BoxClient.folderPath(id: id), parameters: [("recursive", "true")]))
 		request.timeoutInterval = BoxClient.recursiveDeleteTimeout
 		_ = try await data(request)
 	}
 
 	func moveFile(id: String, name: String, parentID: String) async throws -> BoxEntry {
-		let request = try HTTPClientSupport.request("PUT", BoxClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))"), json: BoxItemRequest(name: name, parent: BoxParentReference(id: parentID)))
-		return try await BoxJSON.decode(BoxEntry.self, from: data(request))
+		return try await move(at: BoxClient.filePath(id: id), name: name, parentID: parentID)
 	}
 
 	func moveFolder(id: String, name: String, parentID: String) async throws -> BoxEntry {
-		let request = try HTTPClientSupport.request("PUT", BoxClient.apiURL("/folders/\(HTTPClientSupport.pathComponent(id))"), json: BoxItemRequest(name: name, parent: BoxParentReference(id: parentID)))
+		return try await move(at: BoxClient.folderPath(id: id), name: name, parentID: parentID)
+	}
+
+	private func move(at path: String, name: String, parentID: String) async throws -> BoxEntry {
+		let request = try HTTPClientSupport.request("PUT", BoxClient.apiURL(path), json: BoxItemRequest(name: name, parent: BoxParentReference(id: parentID)))
 		return try await BoxJSON.decode(BoxEntry.self, from: data(request))
 	}
 
@@ -87,7 +90,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 	 - Throws: `BoxError.fileNotReady` if Box still answered that the file isn't ready after the last attempt, in which case nothing is left at `stagingURL`.
 	 */
 	func download(fileID: String, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
-		let request = try HTTPClientSupport.request("GET", BoxClient.apiURL("/files/\(HTTPClientSupport.pathComponent(fileID))/content"))
+		let request = try HTTPClientSupport.request("GET", BoxClient.apiURL(BoxClient.filePath(id: fileID) + "/content"))
 		let (response, outcome) = try await transport.download(request, bodyLogging: .omitted, handler: BoxClient.downloadHandler(movingTo: stagingURL), policy: BoxClient.policy(for: request), progress: progress, onTaskCreation: onTaskCreation)
 		_ = try BoxClient.successfulBody(of: response, outcome, for: request)
 		guard case .file = outcome.body else {
@@ -102,7 +105,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 
 	/// Uploads the file as a new version of an existing file in a single request. It sends no name, because Box would rename the file to it, which undoes a move that landed after the file was resolved.
 	func uploadFileVersion(from fileURL: URL, fileID: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
-		return try await uploadMultipart(BoxClient.uploadURL("/files/\(HTTPClientSupport.pathComponent(fileID))/content"), attributes: BoxVersionAttributes(), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
+		return try await uploadMultipart(BoxClient.uploadURL(BoxClient.filePath(id: fileID) + "/content"), attributes: BoxVersionAttributes(), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
 	func createUploadSession(parentID: String, name: String, fileSize: Int64) async throws -> BoxUploadSession {
@@ -111,7 +114,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 	}
 
 	func createUploadSession(fileID: String, fileSize: Int64) async throws -> BoxUploadSession {
-		let request = try HTTPClientSupport.request("POST", BoxClient.uploadURL("/files/\(HTTPClientSupport.pathComponent(fileID))/upload_sessions"), json: BoxUploadSessionRequest(folderID: nil, fileSize: fileSize, fileName: nil))
+		let request = try HTTPClientSupport.request("POST", BoxClient.uploadURL(BoxClient.filePath(id: fileID) + "/upload_sessions"), json: BoxUploadSessionRequest(folderID: nil, fileSize: fileSize, fileName: nil))
 		return try await BoxJSON.decode(BoxUploadSession.self, from: data(request))
 	}
 
@@ -169,6 +172,14 @@ final class BoxClient: SplitSessionClient, Sendable {
 		default:
 			return false
 		}
+	}
+
+	private static func filePath(id: String) -> String {
+		return "/files/\(HTTPClientSupport.pathComponent(id))"
+	}
+
+	private static func folderPath(id: String) -> String {
+		return "/folders/\(HTTPClientSupport.pathComponent(id))"
 	}
 
 	private static func apiURL(_ path: String, parameters: [(String, String)] = []) throws -> URL {

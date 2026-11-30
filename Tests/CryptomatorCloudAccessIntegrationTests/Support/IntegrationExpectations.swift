@@ -7,6 +7,7 @@
 //
 
 import CryptomatorCloudAccessCore
+import CryptomatorCloudAccessTestSupport
 import Foundation
 import Testing
 
@@ -76,8 +77,7 @@ func patternedData(length: Int, seed: UInt32) -> Data {
 func expectUploadRoundTrips(ofLength length: Int, initialLength: Int? = nil, to cloudPath: CloudPath, through provider: CloudProvider, in context: IntegrationTestContext) async throws {
 	for (replaceExisting, seed) in [(false, UInt32(1)), (true, UInt32(2))] {
 		let data = patternedData(length: replaceExisting ? length : initialLength ?? length, seed: seed)
-		let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-		try data.write(to: localURL)
+		let localURL = try makeLocalFile(in: context.tmpDirURL, data: data)
 
 		let metadata = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
 		let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)

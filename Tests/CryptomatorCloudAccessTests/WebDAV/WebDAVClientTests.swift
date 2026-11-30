@@ -76,6 +76,28 @@ extension UnitTests {
 			])
 		}
 
+		// MARK: - Requests
+
+		@Test
+		func propfindSendsDepthAndPropertiesOfBothOverloads() async throws {
+			let client = WebDAVClient.mocked(baseURL: baseURL, protocolClass: URLProtocolMock.self)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 207, onRequest: requests.record), count: 4)
+
+			_ = try await client.PROPFIND(url: baseURL, depth: .zero, propertyNames: ["getlastmodified", "resourcetype"])
+			_ = try await client.PROPFIND(url: baseURL, depth: .zero)
+			_ = try await client.PROPFIND(url: baseURL, depth: .one, to: tmpDirURL.appending(component: "named.xml", directoryHint: .notDirectory), propertyNames: ["getlastmodified", "resourcetype"])
+			_ = try await client.PROPFIND(url: baseURL, depth: .one, to: tmpDirURL.appending(component: "all.xml", directoryHint: .notDirectory))
+
+			let sent = requests.requests
+			let namedBody = #"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>"#
+			let allBody = #"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>"#
+			#expect(sent.map(\.httpMethod) == Array(repeating: "PROPFIND", count: 4))
+			#expect(sent.map { $0.value(forHTTPHeaderField: "Depth") } == ["0", "0", "1", "1"])
+			#expect(sent.map { $0.value(forHTTPHeaderField: "Content-Type") } == Array(repeating: "application/xml", count: 4))
+			#expect(sent.map { $0.httpBody ?? Data() } == [namedBody, allBody, namedBody, allBody].map { Data($0.utf8) })
+		}
+
 		// MARK: - Errors
 
 		@Test

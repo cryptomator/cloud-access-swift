@@ -23,14 +23,6 @@ enum HTTPDebugLogger {
 
 	// MARK: - URLRequest
 
-	private enum RequestBodyType {
-		case none
-		case empty
-		case plaintext
-		case binary
-		case omitted
-	}
-
 	/// - Parameter session: The session that the request runs on, e.g., `foreground` or `background <identifier>`, if it should be logged.
 	static func logRequest(_ request: URLRequest, session: String? = nil, bodyLogging: BodyLogging = .logged, urlLogging: URLLogging = .redacted) {
 		guard isCloudAccessLogEnabled(for: .debug) else {
@@ -40,56 +32,12 @@ enum HTTPDebugLogger {
 		if let session {
 			CloudAccessDDLogDebug("Session: \(session)")
 		}
-		if let headerFields = request.allHTTPHeaderFields {
-			headerFields.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
-				.filter { !isExcludedHeader($0.key) }
-				.forEach { CloudAccessDDLogDebug("\($0.key): \(redactedHeaderValue($0.value, forHeader: $0.key, relativeTo: request.url, requestURL: request.url, urlLogging: urlLogging))") }
-		}
-		let bodyType = logRequestBody(request, bodyLogging: bodyLogging)
-		switch bodyType {
-		case .none:
-			CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil")")
-		case .empty:
-			CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil") (empty body)")
-		case .plaintext:
-			CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil") (\(request.httpBody?.count ?? -1)-byte body)")
-		case .binary:
-			CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil") (binary \(request.httpBody?.count ?? -1)-byte body omitted)")
-		case .omitted:
-			CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil") (\(request.httpBody?.count ?? -1)-byte body omitted)")
-		}
-	}
-
-	private static func logRequestBody(_ request: URLRequest, bodyLogging: BodyLogging) -> RequestBodyType {
-		guard let bodyData = request.httpBody else {
-			return .none
-		}
-		guard bodyLogging == .logged else {
-			return .omitted
-		}
-		if let body = String(data: bodyData, encoding: .utf8) {
-			if body.isEmpty {
-				return .empty
-			} else {
-				CloudAccessDDLogDebug("Body: \(body)")
-				return .plaintext
-			}
-		} else {
-			return .binary
-		}
+		logHeaders(request.allHTTPHeaderFields ?? [:], relativeTo: request.url, requestURL: request.url, urlLogging: urlLogging)
+		let bodyType = logBody(request.httpBody, bodyLogging: bodyLogging, isEncoded: false)
+		CloudAccessDDLogDebug("--> END \(request.httpMethod ?? "nil")\(endSuffix(of: bodyType, byteCount: request.httpBody?.count ?? -1))")
 	}
 
 	// MARK: - URLResponse
-
-	private enum ResponseBodyType {
-		case none
-		case empty
-		case encoded
-		case download
-		case plaintext
-		case binary
-		case omitted
-	}
 
 	/// - Parameter requestURL: The URL that the request was first sent to, before any redirect. Without one, every URL of the response is logged with `.originOnly`.
 	static func logResponse(_ response: URLResponse, requestURL: URL?, with data: Data?, or localURL: URL?, bodyLogging: BodyLogging = .logged, urlLogging: URLLogging = .redacted) {
@@ -102,45 +50,49 @@ enum HTTPDebugLogger {
 			return
 		}
 		CloudAccessDDLogDebug("<-- \(httpResponse.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)) \(responseURLString)")
-		httpResponse.allHeaderFields
-			.reduce(into: [String: Any]()) { result, header in
-				if let key = header.key as? String {
-					result[key] = header.value
-				}
+		let headerFields = httpResponse.allHeaderFields.reduce(into: [String: String]()) { result, header in
+			if let key = header.key as? String {
+				result[key] = "\(header.value)"
 			}
-			.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
-			.filter { !isExcludedHeader($0.key) }
-			.forEach { CloudAccessDDLogDebug("\($0.key): \(redactedHeaderValue("\($0.value)", forHeader: $0.key, relativeTo: response.url, requestURL: requestURL, urlLogging: urlLogging))") }
-		let bodyType = logResponseBody(httpResponse, with: data, or: localURL, bodyLogging: bodyLogging)
-		switch bodyType {
-		case .none:
-			CloudAccessDDLogDebug("<-- END HTTP")
-		case .empty:
-			CloudAccessDDLogDebug("<-- END HTTP (empty body)")
-		case .encoded:
-			CloudAccessDDLogDebug("<-- END HTTP (encoded body omitted)")
-		case .download:
-			CloudAccessDDLogDebug("<-- END HTTP (downloaded body omitted)")
-		case .plaintext:
-			CloudAccessDDLogDebug("<-- END HTTP (\(data?.count ?? -1)-byte body)")
-		case .binary:
-			CloudAccessDDLogDebug("<-- END HTTP (binary \(data?.count ?? -1)-byte body omitted)")
-		case .omitted:
-			CloudAccessDDLogDebug("<-- END HTTP (\(data?.count ?? -1)-byte body omitted)")
 		}
+		logHeaders(headerFields, relativeTo: response.url, requestURL: requestURL, urlLogging: urlLogging)
+		let bodyType: BodyType
+		if localURL != nil {
+			bodyType = .download
+		} else {
+			let isEncoded = httpResponse.value(forHTTPHeaderField: "Content-Encoding").map { $0.caseInsensitiveCompare("identity") != .orderedSame } ?? false
+			bodyType = logBody(data, bodyLogging: bodyLogging, isEncoded: isEncoded)
+		}
+		CloudAccessDDLogDebug("<-- END HTTP\(endSuffix(of: bodyType, byteCount: data?.count ?? -1))")
 	}
 
-	private static func logResponseBody(_ response: HTTPURLResponse, with data: Data?, or localURL: URL?, bodyLogging: BodyLogging) -> ResponseBodyType {
-		if localURL != nil {
-			return .download
-		}
+	// MARK: - Headers and Bodies
+
+	private enum BodyType {
+		case none
+		case empty
+		case encoded
+		case download
+		case plaintext
+		case binary
+		case omitted
+	}
+
+	private static func logHeaders(_ headerFields: [String: String], relativeTo baseURL: URL?, requestURL: URL?, urlLogging: URLLogging) {
+		headerFields.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+			.filter { !isExcludedHeader($0.key) }
+			.forEach { CloudAccessDDLogDebug("\($0.key): \(redactedHeaderValue($0.value, forHeader: $0.key, relativeTo: baseURL, requestURL: requestURL, urlLogging: urlLogging))") }
+	}
+
+	/// Logs a nonempty body that is UTF-8 text and isn't omitted or encoded, and returns its type.
+	private static func logBody(_ data: Data?, bodyLogging: BodyLogging, isEncoded: Bool) -> BodyType {
 		guard let bodyData = data else {
 			return .none
 		}
 		guard bodyLogging == .logged else {
 			return .omitted
 		}
-		if let contentEncodingHeaderField = response.value(forHTTPHeaderField: "Content-Encoding"), contentEncodingHeaderField.caseInsensitiveCompare("identity") != .orderedSame {
+		if isEncoded {
 			return .encoded
 		}
 		if let body = String(data: bodyData, encoding: .utf8) {
@@ -152,6 +104,25 @@ enum HTTPDebugLogger {
 			}
 		} else {
 			return .binary
+		}
+	}
+
+	private static func endSuffix(of bodyType: BodyType, byteCount: Int) -> String {
+		switch bodyType {
+		case .none:
+			return ""
+		case .empty:
+			return " (empty body)"
+		case .encoded:
+			return " (encoded body omitted)"
+		case .download:
+			return " (downloaded body omitted)"
+		case .plaintext:
+			return " (\(byteCount)-byte body)"
+		case .binary:
+			return " (binary \(byteCount)-byte body omitted)"
+		case .omitted:
+			return " (\(byteCount)-byte body omitted)"
 		}
 	}
 

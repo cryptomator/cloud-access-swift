@@ -51,8 +51,7 @@ extension IntegrationTests.ProviderSpecific {
 				let sandbox = try await context.makeSandbox()
 				let cloudPath = sandbox.appendingPathComponent("file.txt")
 				let data = Data("path style".utf8)
-				let localURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-				try data.write(to: localURL)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, data: data)
 
 				_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
 				try await waitUntilVisible(cloudPath, through: provider, on: .s3)
@@ -127,8 +126,7 @@ extension IntegrationTests.ProviderSpecific {
 		private static func uploadFileForMultiPartCopy(in context: IntegrationTestContext) async throws -> MultiPartCopyUpload {
 			let length = multiPartCopyMaxPartSize + (7 * 1024 * 1024)
 			let data = patternedData(length: length, seed: 0)
-			let tmpFileURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-			try data.write(to: tmpFileURL)
+			let tmpFileURL = try makeLocalFile(in: context.tmpDirURL, data: data)
 			let sandbox = try await context.makeSandbox()
 			let sourceCloudPath = sandbox.appendingPathComponent(tmpFileURL.lastPathComponent)
 			let targetCloudPath = sandbox.appendingPathComponent(tmpFileURL.lastPathComponent + "1")

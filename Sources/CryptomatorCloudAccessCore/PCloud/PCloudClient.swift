@@ -119,11 +119,7 @@ final class PCloudClient: SplitSessionClient, Sendable {
 		request.setValue("dwltag=\(fileLink.dwltag)", forHTTPHeaderField: "Cookie")
 		let outcome = try await session.download(request, route: .transfer, handler: HTTPClientSupport.downloadHandler(movingTo: stagingURL, maxErrorBodyLength: HTTPClientSupport.maxErrorBodyLength), bodyLogging: .omitted, urlLogging: .originOnly, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
-			let httpResponse = try HTTPClientSupport.httpResponse(of: outcome)
-			guard (200 ... 299).contains(httpResponse.statusCode), case .file = outcome.body else {
-				_ = try PCloudClient.successfulBody(of: outcome)
-				throw PCloudError.unexpectedHTTPStatusCode(code: httpResponse.statusCode)
-			}
+			_ = try PCloudClient.successfulFile(of: outcome)
 		} catch {
 			PCloudClient.logFailure(of: "file link download", with: error, describe: PCloudError.descriptionWithoutMessage(of:))
 			throw PCloudClient.converted(error)
@@ -185,18 +181,23 @@ final class PCloudClient: SplitSessionClient, Sendable {
 		}
 	}
 
+	/// Returns the file of a successful download. An unsuccessful status throws the result's error if the body is a pCloud result with a nonzero `result`, and otherwise `PCloudError.unexpectedHTTPStatusCode`.
+	private static func successfulFile(of outcome: SplitURLSession.Outcome) throws -> URL {
+		let httpResponse = try HTTPClientSupport.httpResponse(of: outcome)
+		guard (200 ... 299).contains(httpResponse.statusCode), case let .file(fileURL) = outcome.body else {
+			_ = try successfulBody(of: outcome)
+			throw PCloudError.unexpectedHTTPStatusCode(code: httpResponse.statusCode)
+		}
+		return fileURL
+	}
+
 	/**
 	 Reads a downloaded listing in full and judges its `result` and `error` as `successfulBody(of:)` judges a body, without holding the listing in memory.
 
 	 An `error` string over 4 KiB is read as no message, whatever its content. A non-2xx status throws even with a successful result, because its body isn't the listing.
 	 */
 	private static func successfulListing(of outcome: SplitURLSession.Outcome) throws -> PCloudListingReader.Summary {
-		let httpResponse = try HTTPClientSupport.httpResponse(of: outcome)
-		guard (200 ... 299).contains(httpResponse.statusCode), case let .file(fileURL) = outcome.body else {
-			_ = try successfulBody(of: outcome)
-			throw PCloudError.unexpectedHTTPStatusCode(code: httpResponse.statusCode)
-		}
-		let summary = try PCloudListingReader.validate(fileAt: fileURL)
+		let summary = try PCloudListingReader.validate(fileAt: successfulFile(of: outcome))
 		guard case let .number(result) = summary.result else {
 			throw PCloudError.unexpectedContent
 		}

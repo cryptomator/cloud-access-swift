@@ -40,25 +40,11 @@ final class WebDAVClient: Sendable {
 	}
 
 	func PROPFIND(url: URL, depth: PropfindDepth, to localURL: URL, propertyNames: [String]? = nil) async throws -> HTTPURLResponse {
-		var request = URLRequest(url: url)
-		request.httpMethod = "PROPFIND"
-		request.setValue(depth.rawValue, forHTTPHeaderField: "Depth")
-		request.setValue("application/xml", forHTTPHeaderField: "Content-Type")
-		request.httpBody = Data("""
-		<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:">\(propfindPropElementsAsXML(with: propertyNames))</d:propfind>
-		""".utf8)
-		return try await webDAVSession.performMetadataDownloadTask(with: request, to: localURL)
+		return try await webDAVSession.performMetadataDownloadTask(with: propfindRequest(url: url, depth: depth, propertyNames: propertyNames), to: localURL)
 	}
 
 	func PROPFIND(url: URL, depth: PropfindDepth, propertyNames: [String]? = nil) async throws -> (HTTPURLResponse, Data?) {
-		var request = URLRequest(url: url)
-		request.httpMethod = "PROPFIND"
-		request.setValue(depth.rawValue, forHTTPHeaderField: "Depth")
-		request.setValue("application/xml", forHTTPHeaderField: "Content-Type")
-		request.httpBody = Data("""
-		<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:">\(propfindPropElementsAsXML(with: propertyNames))</d:propfind>
-		""".utf8)
-		return try await webDAVSession.performDataTask(with: request)
+		return try await webDAVSession.performDataTask(with: propfindRequest(url: url, depth: depth, propertyNames: propertyNames))
 	}
 
 	func GET(from url: URL, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> HTTPURLResponse {
@@ -106,6 +92,17 @@ final class WebDAVClient: Sendable {
 			throw WebDAVMemberFailure(statusCode: failedStatusCode)
 		}
 		return result
+	}
+
+	private func propfindRequest(url: URL, depth: PropfindDepth, propertyNames: [String]?) -> URLRequest {
+		var request = URLRequest(url: url)
+		request.httpMethod = "PROPFIND"
+		request.setValue(depth.rawValue, forHTTPHeaderField: "Depth")
+		request.setValue("application/xml", forHTTPHeaderField: "Content-Type")
+		request.httpBody = Data("""
+		<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:">\(propfindPropElementsAsXML(with: propertyNames))</d:propfind>
+		""".utf8)
+		return request
 	}
 
 	private func propfindPropElementsAsXML(with propertyNames: [String]?) -> String {

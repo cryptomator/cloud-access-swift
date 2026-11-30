@@ -86,6 +86,9 @@ extension UnitTests {
 			let fileURL = try directory.makeFileURL()
 			#expect(processFolderURL.path == fileURL.deletingLastPathComponent().path)
 			#expect(!FileManager.default.fileExists(atPath: fileURL.path))
+			let ownedFileURL = ProcessTemporaryDirectory.makeFileURL(in: firstFolderURL)
+			#expect(firstFolderURL.path == ownedFileURL.deletingLastPathComponent().path)
+			#expect(!FileManager.default.fileExists(atPath: ownedFileURL.path))
 		}
 
 		@Test

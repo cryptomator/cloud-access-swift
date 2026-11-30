@@ -12,24 +12,32 @@ import Foundation
 /// Cloud provider decorator for Cryptomator vaults in vault format 7 (without name shortening). To be fully compatible with vault format 7, stack it onto a `VaultFormat7ShorteningProviderDecorator`.
 typealias VaultFormat7ProviderDecorator = VaultProviderDecorator<VaultFormat7Layout>
 
+enum C9RFileName {
+	static let dir = "dir.c9r"
+	static let contents = "contents.c9r"
+	static let name = "name.c9s"
+}
+
+extension CloudPath {
+	func appendingContentsFileComponent() -> CloudPath {
+		return appendingPathComponent(C9RFileName.contents)
+	}
+}
+
 private extension CloudPath {
 	func appendingDirFileComponent() -> CloudPath {
-		return appendingPathComponent("dir.c9r")
-	}
-
-	func appendingContentsFileComponent() -> CloudPath {
-		return appendingPathComponent("contents.c9r")
+		return appendingPathComponent(C9RFileName.dir)
 	}
 }
 
 /// Whether a listed item of a `.c9r` or `.c9s` is the file that holds its dir ID. A folder of that name holds none.
 private func isDirFile(_ item: CloudItemMetadata) -> Bool {
-	return item.name == "dir.c9r" && item.itemType == .file
+	return item.name == C9RFileName.dir && item.itemType == .file
 }
 
 /// Whether a listed item of a `.c9s` is the file that holds a shortened file's content.
 private func isContentsFile(_ item: CloudItemMetadata) -> Bool {
-	return item.name == "contents.c9r" && item.itemType == .file
+	return item.name == C9RFileName.contents && item.itemType == .file
 }
 
 /**

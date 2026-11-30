@@ -47,8 +47,7 @@ struct IntegrationTestContext: Sendable {
 
 	/// Uploads a file that the operation under test needs, and waits until it is visible.
 	func uploadPrerequisite(_ content: String, to cloudPath: CloudPath) async throws {
-		let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-		try content.write(to: localURL, atomically: true, encoding: .utf8)
+		let localURL = try makeLocalFile(in: tmpDirURL, content: content)
 		_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
 		try await waitUntilVisible(cloudPath, through: provider, on: backend.kind)
 	}

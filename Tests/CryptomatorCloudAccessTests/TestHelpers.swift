@@ -209,16 +209,6 @@ final class Gate: Sendable {
 
 // MARK: - Temporary Files
 
-func makeLocalFile(in directory: URL, named name: String = UUID().uuidString, content: String = "content") throws -> URL {
-	return try makeLocalFile(in: directory, named: name, data: Data(content.utf8))
-}
-
-func makeLocalFile(in directory: URL, named name: String = UUID().uuidString, data: Data) throws -> URL {
-	let url = directory.appending(component: name, directoryHint: .notDirectory)
-	try data.write(to: url)
-	return url
-}
-
 func appendToLocalFile(at url: URL, content: String) throws {
 	let fileHandle = try FileHandle(forWritingTo: url)
 	defer {

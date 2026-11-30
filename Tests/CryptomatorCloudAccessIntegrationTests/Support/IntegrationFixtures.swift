@@ -288,10 +288,8 @@ actor IntegrationFixtures {
 		defer {
 			removeItemRecordingFailure(at: tmpDirURL)
 		}
-		let fileInRootURL = tmpDirURL.appending(component: "fileInRoot", directoryHint: .notDirectory)
-		try IntegrationFixture.testContentForFilesInRoot.write(to: fileInRootURL, atomically: true, encoding: .utf8)
-		let fileInTestFolderURL = tmpDirURL.appending(component: "fileInTestFolder", directoryHint: .notDirectory)
-		try IntegrationFixture.testContentForFilesInTestFolder.write(to: fileInTestFolderURL, atomically: true, encoding: .utf8)
+		let fileInRootURL = try makeLocalFile(in: tmpDirURL, named: "fileInRoot", content: IntegrationFixture.testContentForFilesInRoot)
+		let fileInTestFolderURL = try makeLocalFile(in: tmpDirURL, named: "fileInTestFolder", content: IntegrationFixture.testContentForFilesInTestFolder)
 		let testFolder = fixture.treeRoot.appendingPathComponent("testFolder")
 		let levels: [[TreeItem]] = [
 			[.folder(fixture.treeRoot), .folder(fixture.sandboxesPath)],

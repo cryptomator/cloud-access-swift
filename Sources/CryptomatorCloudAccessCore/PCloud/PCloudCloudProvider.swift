@@ -328,7 +328,7 @@ public final class PCloudCloudProvider: CloudProvider {
 
 	/// Downloads the folder's listing to a temporary file, which `body` reads and which is deleted afterwards.
 	private func withListing<T>(of folderItem: PCloudItem, _ body: (PCloudFolderListing) async throws -> T) async throws -> T {
-		let listingURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		let listingURL = ProcessTemporaryDirectory.makeFileURL(in: tmpDirURL)
 		defer {
 			try? FileManager.default.removeItem(at: listingURL)
 		}

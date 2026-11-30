@@ -37,6 +37,11 @@ extension URLProtocolMock {
 		return try queryParameters(of: request)[name, default: nil]
 	}
 
+	/// The path of the request's URL as it was sent, with its percent-encoding, which `URL.path` would decode.
+	static func percentEncodedPath(of request: URLRequest) -> String? {
+		return request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath }
+	}
+
 	private static func uniqueParameters<Value>(_ parameters: [(String, Value)]) throws -> [String: Value] {
 		var uniqueParameters = [String: Value]()
 		for (name, value) in parameters {

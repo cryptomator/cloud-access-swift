@@ -171,6 +171,20 @@ extension UnitTests {
 		}
 
 		@Test
+		func itemRequestsEscapeIDInPath() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "a/b+c", name: "file.txt"), onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.folderEntry(id: "a/b+c", name: "folder"), onRequest: requests.record)
+			]
+
+			_ = try await client.file(id: "a/b+c")
+			_ = try await client.folder(id: "a/b+c")
+
+			#expect(requests.requests.map(URLProtocolMock.percentEncodedPath(of:)) == ["/2.0/files/a%2Fb%2Bc", "/2.0/folders/a%2Fb%2Bc"])
+		}
+
+		@Test
 		func uploadSessionURLOutsideBoxIsRejectedWithoutRequest() async throws {
 			let partFileURL = try makeLocalFile(in: tmpDirURL, named: "part", content: "part")
 

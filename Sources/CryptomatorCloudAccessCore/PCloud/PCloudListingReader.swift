@@ -167,7 +167,6 @@ private struct ListingScanner {
 	private static let trueLiteral = Array("true".utf8)
 	private static let falseLiteral = Array("false".utf8)
 	private static let nullLiteral = Array("null".utf8)
-	private static let fieldNames: Set<String> = ["isfolder", "name", "folderid", "fileid", "modified", "size"]
 
 	private(set) var summary = PCloudListingReader.Summary()
 	private let storesChildren: Bool
@@ -626,7 +625,7 @@ private struct ListingScanner {
 		if name == "contents" {
 			return .contents
 		}
-		return fieldNames.contains(name) ? .field(name) : nil
+		return PCloudMetadata.fieldNames.contains(name) ? .field(name) : nil
 	}
 
 	private static func metadataKind(startingWith byte: UInt8) -> PCloudListingReader.Summary.Metadata {

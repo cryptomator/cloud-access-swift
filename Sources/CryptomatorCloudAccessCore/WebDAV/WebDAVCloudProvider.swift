@@ -68,9 +68,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 
 	/// Doesn't check for cancellation, so that an upload can still fetch the metadata to return after its remote change.
 	private func getItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let url = try resolvedURL(for: cloudPath)
 		do {
 			let (response, data) = try await client.PROPFIND(url: url, depth: .zero, propertyNames: WebDAVCloudProvider.defaultPropertyNames)
 			guard let data else {
@@ -108,10 +106,8 @@ public final class WebDAVCloudProvider: CloudProvider {
 	}
 
 	private func publishPropfindResponseSnapshot(forFolderAt cloudPath: CloudPath) async throws -> CloudItemList {
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
-		let tmpFileURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		let url = try resolvedURL(for: cloudPath)
+		let tmpFileURL = ProcessTemporaryDirectory.makeFileURL(in: tmpDirURL)
 		defer {
 			try? FileManager.default.removeItem(at: tmpFileURL)
 		}
@@ -134,9 +130,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		try cloudPath.checkResolvable()
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let url = try resolvedURL(for: cloudPath)
 		let phases = Progress.phases(of: progress, 999)
 		do {
 			// A GET request on a collection doesn't fail, so the metadata is fetched first to ensure that the item is a file.
@@ -162,9 +156,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
 		try cloudPath.checkAsTarget()
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let url = try resolvedURL(for: cloudPath)
 		let phases = Progress.phases(of: progress, 999)
 		do {
 			// A PUT request on an existing file succeeds regardless of `replaceExisting`, so the metadata is fetched first to make that distinction.
@@ -197,9 +189,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 	public func createFolder(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		try cloudPath.checkAsTarget()
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let url = try resolvedURL(for: cloudPath)
 		do {
 			_ = try await client.MKCOL(url: url)
 		} catch {
@@ -233,9 +223,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 
 	private func deleteItem(at cloudPath: CloudPath) async throws {
 		try cloudPath.checkAsSource()
-		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let url = try resolvedURL(for: cloudPath)
 		do {
 			_ = try await client.DELETE(url: url)
 		} catch is WebDAVMemberFailure {
@@ -260,9 +248,8 @@ public final class WebDAVCloudProvider: CloudProvider {
 	private func moveItem(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try sourceCloudPath.checkAsSource()
 		try targetCloudPath.checkAsTarget()
-		guard let sourceURL = URL(cloudPath: sourceCloudPath, relativeTo: client.baseURL), let targetURL = URL(cloudPath: targetCloudPath, relativeTo: client.baseURL) else {
-			throw WebDAVProviderError.resolvingURLFailed
-		}
+		let sourceURL = try resolvedURL(for: sourceCloudPath)
+		let targetURL = try resolvedURL(for: targetCloudPath)
 		do {
 			_ = try await client.MOVE(sourceURL: sourceURL, destinationURL: targetURL)
 		} catch {
@@ -281,6 +268,13 @@ public final class WebDAVCloudProvider: CloudProvider {
 				throw convertStandardError(error)
 			}
 		}
+	}
+
+	private func resolvedURL(for cloudPath: CloudPath) throws -> URL {
+		guard let url = URL(cloudPath: cloudPath, relativeTo: client.baseURL) else {
+			throw WebDAVProviderError.resolvingURLFailed
+		}
+		return url
 	}
 
 	private func checkMarkup(_ check: () throws -> Void) throws {

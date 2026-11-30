@@ -105,10 +105,6 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 		self.dbWriter = dbWriter
 		self.maxPageSize = max(1, maxPageSize)
 		try DirectoryContentDBCache.migrator.migrate(dbWriter)
-		// reduce the cache size from 2000 KiB to 500 KiB
-		try dbWriter.write { db in
-			try db.execute(sql: "pragma cache_size = -500")
-		}
 	}
 
 	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {

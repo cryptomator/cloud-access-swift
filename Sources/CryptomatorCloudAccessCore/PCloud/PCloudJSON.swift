@@ -17,11 +17,13 @@ struct PCloudMetadata: Decodable, Sendable {
 	let modified: UInt32
 	let size: UInt64?
 
+	static let fieldNames = Set(CodingKeys.allCases.map(\.stringValue))
+
 	var identifier: UInt64? {
 		return isFolder ? folderID : fileID
 	}
 
-	private enum CodingKeys: String, CodingKey {
+	private enum CodingKeys: String, CodingKey, CaseIterable {
 		case isFolder = "isfolder"
 		case name
 		case fileID = "fileid"

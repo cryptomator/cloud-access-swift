@@ -17,9 +17,9 @@ private func isLeftOutOfListing(_ error: Error) -> Bool {
 
 func guessItemTypeByC9SItemName(_ c9sItemName: String) -> CloudItemType {
 	switch c9sItemName {
-	case "contents.c9r":
+	case C9RFileName.contents:
 		return .file
-	case "dir.c9r":
+	case C9RFileName.dir:
 		return .folder
 	case "symlink.c9r":
 		return .symlink
@@ -30,11 +30,7 @@ func guessItemTypeByC9SItemName(_ c9sItemName: String) -> CloudItemType {
 
 private extension CloudPath {
 	func appendingNameFileComponent() -> CloudPath {
-		return appendingPathComponent("name.c9s")
-	}
-
-	func appendingContentsFileComponent() -> CloudPath {
-		return appendingPathComponent("contents.c9r")
+		return appendingPathComponent(C9RFileName.name)
 	}
 }
 
@@ -315,7 +311,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 			throw CloudProviderError.itemAlreadyExists
 		}
 		try Task.checkCancellation()
-		if !c9sItemNames.contains("name.c9s") {
+		if !c9sItemNames.contains(C9RFileName.name) {
 			try await uploadNameFile(c9sDir)
 			try Task.checkCancellation()
 		}
@@ -353,7 +349,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 	}
 
 	private func uploadNameFile(_ c9sDir: C9SDir) async throws {
-		let localNameFileURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		let localNameFileURL = ProcessTemporaryDirectory.makeFileURL(in: tmpDirURL)
 		defer {
 			try? FileManager.default.removeItem(at: localNameFileURL)
 		}

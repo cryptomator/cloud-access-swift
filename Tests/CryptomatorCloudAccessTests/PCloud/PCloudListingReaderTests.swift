@@ -254,10 +254,13 @@ extension UnitTests {
 		@Test
 		func skipsLargeValuesItDoesNotRead() throws {
 			let listing = #"{"result":0,"other":"\#(String(repeating: "a", count: 2 * 1024 * 1024))","metadata":{"isfolder":true,"name":"f","folderid":3,"modified":1,"contents":[]}}"#
+			let folderListing = #"{"result":0,"metadata":{"path":"\#(String(repeating: "a", count: 128 * 1024))","isfolder":true,"name":"f","folderid":3,"modified":1,"contents":[]}}"#
 
 			let summary = try validate(listing, chunkSize: HTTPClientSupport.temporaryFileBufferLength)
+			let folderSummary = try validate(folderListing, chunkSize: HTTPClientSupport.temporaryFileBufferLength)
 
 			#expect(summary.contents == .objects)
+			#expect(try PCloudJSON.folder(fromFields: folderSummary.folderFields).name == "f")
 		}
 
 		// MARK: - Helpers

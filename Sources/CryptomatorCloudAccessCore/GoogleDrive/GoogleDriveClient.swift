@@ -34,7 +34,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	// MARK: - Operations
 
 	func file(id: String, fields: String) async throws -> GoogleDriveFile {
-		let url = try GoogleDriveClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))", parameters: [("supportsAllDrives", "true"), ("fields", fields)])
+		let url = try GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true"), ("fields", fields)])
 		return try await GoogleDriveJSON.decode(GoogleDriveFile.self, from: data(HTTPClientSupport.request("GET", url)))
 	}
 
@@ -57,7 +57,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	}
 
 	func delete(id: String) async throws {
-		_ = try await data(HTTPClientSupport.request("DELETE", GoogleDriveClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))", parameters: [("supportsAllDrives", "true")])))
+		_ = try await data(HTTPClientSupport.request("DELETE", GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true")])))
 	}
 
 	/// Renames the item, and moves it if `addParents` and `removeParents` are given.
@@ -67,7 +67,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 			parameters += [("addParents", addParents), ("removeParents", removeParents)]
 		}
 		parameters.append(("fields", fields))
-		let request = try HTTPClientSupport.request("PATCH", GoogleDriveClient.apiURL("/files/\(HTTPClientSupport.pathComponent(id))", parameters: parameters), json: GoogleDriveFileMetadata(name: name, parents: nil, mimeType: nil), charset: "UTF-8")
+		let request = try HTTPClientSupport.request("PATCH", GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: parameters), json: GoogleDriveFileMetadata(name: name, parents: nil, mimeType: nil), charset: "UTF-8")
 		return try await GoogleDriveJSON.decode(GoogleDriveFile.self, from: data(request))
 	}
 
@@ -94,7 +94,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 
 	/// Downloads the content of the file to `stagingURL`, at which no item may exist.
 	func download(fileID: String, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
-		let request = try HTTPClientSupport.request("GET", GoogleDriveClient.url(path: "/download/drive/v3/files/\(HTTPClientSupport.pathComponent(fileID))", parameters: [("alt", "media"), ("supportsAllDrives", "true")]))
+		let request = try HTTPClientSupport.request("GET", GoogleDriveClient.url(path: "/download/drive/v3" + GoogleDriveClient.filePath(id: fileID), parameters: [("alt", "media"), ("supportsAllDrives", "true")]))
 		let handler = HTTPClientSupport.downloadHandler(movingTo: stagingURL, maxErrorBodyLength: HTTPClientSupport.maxErrorBodyLength)
 		let (response, outcome) = try await transport.download(request, bodyLogging: .omitted, handler: handler, policy: GoogleDriveClient.policy(for: request), progress: progress, onTaskCreation: onTaskCreation)
 		_ = try GoogleDriveClient.successfulBody(of: response, outcome, for: request)
@@ -261,13 +261,17 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	private static func uploadSessionRequest(name: String, parentID: String, existingFileID: String?, fileSize: Int64) throws -> URLRequest {
 		let parameters = [("uploadType", "resumable"), ("supportsAllDrives", "true"), ("fields", uploadFields)]
 		var request = if let existingFileID {
-			try HTTPClientSupport.request("PATCH", url(path: "/upload/drive/v3/files/\(HTTPClientSupport.pathComponent(existingFileID))", parameters: parameters), json: GoogleDriveFileMetadata(name: nil, parents: nil, mimeType: nil), charset: "UTF-8")
+			try HTTPClientSupport.request("PATCH", url(path: "/upload/drive/v3" + filePath(id: existingFileID), parameters: parameters), json: GoogleDriveFileMetadata(name: nil, parents: nil, mimeType: nil), charset: "UTF-8")
 		} else {
 			try HTTPClientSupport.request("POST", url(path: "/upload/drive/v3/files", parameters: parameters), json: GoogleDriveFileMetadata(name: name, parents: [parentID], mimeType: nil), charset: "UTF-8")
 		}
 		request.setValue("application/octet-stream", forHTTPHeaderField: "X-Upload-Content-Type")
 		request.setValue(String(fileSize), forHTTPHeaderField: "X-Upload-Content-Length")
 		return request
+	}
+
+	private static func filePath(id: String) -> String {
+		return "/files/\(HTTPClientSupport.pathComponent(id))"
 	}
 
 	private static func apiURL(_ path: String, parameters: [(String, String)]) throws -> URL {

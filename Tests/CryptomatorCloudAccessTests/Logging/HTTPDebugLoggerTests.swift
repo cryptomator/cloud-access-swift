@@ -13,6 +13,8 @@ import Testing
 extension UnitTests {
 	final class HTTPDebugLoggerTests {
 		private let url = URL(string: "https://user:SECRET-PASSWORD@example.com:8443/path/file.txt?token=SECRET-TOKEN&SECRET-BARE-TOKEN#SECRET-FRAGMENT")!
+		private let fileURL = URL(string: "https://example.com/file")!
+		private let downloadURL = FileManager.default.temporaryDirectory.appending(component: "download", directoryHint: .notDirectory)
 		private let logCapture = LogCapture.start()
 
 		deinit {
@@ -124,6 +126,183 @@ extension UnitTests {
 			HTTPDebugLogger.logRequest(request, session: "background com.example.session")
 
 			#expect(logCapture.messages.contains("Session: background com.example.session"))
+		}
+
+		// MARK: - Complete Output
+
+		@Test
+		func requestWithoutBodyEndsWithBareEndLine() {
+			HTTPDebugLogger.logRequest(makeRequest("GET"))
+
+			expectMessages(["--> GET https://example.com/file", "--> END GET"])
+		}
+
+		@Test
+		func responseWithoutDataEndsWithBareEndLine() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: nil, or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP"])
+		}
+
+		@Test
+		func omittedRequestWithoutBodyEndsWithBareEndLine() {
+			HTTPDebugLogger.logRequest(makeRequest("GET"), bodyLogging: .omitted)
+
+			expectMessages(["--> GET https://example.com/file", "--> END GET"])
+		}
+
+		@Test
+		func omittedResponseWithoutDataEndsWithBareEndLine() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: nil, or: nil, bodyLogging: .omitted)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP"])
+		}
+
+		@Test
+		func emptyRequestBodyIsMarkedEmpty() {
+			HTTPDebugLogger.logRequest(makeRequest("POST", body: Data()))
+
+			expectMessages(["--> POST https://example.com/file", "--> END POST (empty body)"])
+		}
+
+		@Test
+		func emptyResponseBodyIsMarkedEmpty() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: Data(), or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP (empty body)"])
+		}
+
+		@Test
+		func utf8RequestBodyIsLoggedWithByteCount() {
+			HTTPDebugLogger.logRequest(makeRequest("POST", body: Data("grüße".utf8)))
+
+			expectMessages(["--> POST https://example.com/file", "Body: grüße", "--> END POST (7-byte body)"])
+		}
+
+		@Test
+		func utf8ResponseBodyIsLoggedWithByteCount() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: Data("grüße".utf8), or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "Body: grüße", "<-- END HTTP (7-byte body)"])
+		}
+
+		@Test
+		func binaryRequestBodyIsOmitted() {
+			HTTPDebugLogger.logRequest(makeRequest("POST", body: Data([0xFF, 0xFE])))
+
+			expectMessages(["--> POST https://example.com/file", "--> END POST (binary 2-byte body omitted)"])
+		}
+
+		@Test
+		func binaryResponseBodyIsOmitted() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: Data([0xFF, 0xFE]), or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP (binary 2-byte body omitted)"])
+		}
+
+		@Test
+		func omittedRequestBodyLogsOnlyByteCount() {
+			HTTPDebugLogger.logRequest(makeRequest("POST", body: Data("content".utf8)), bodyLogging: .omitted)
+
+			expectMessages(["--> POST https://example.com/file", "--> END POST (7-byte body omitted)"])
+		}
+
+		@Test
+		func encodedResponseBodyIsOmitted() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(headerFields: ["Content-Encoding": "gzip"]), requestURL: fileURL, with: Data("content".utf8), or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "Content-Encoding: gzip", "<-- END HTTP (encoded body omitted)"])
+		}
+
+		/// The omitted body is checked before the encoding.
+		@Test
+		func omittedEncodedResponseBodyLogsByteCount() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(headerFields: ["Content-Encoding": "gzip"]), requestURL: fileURL, with: Data("content".utf8), or: nil, bodyLogging: .omitted)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "Content-Encoding: gzip", "<-- END HTTP (7-byte body omitted)"])
+		}
+
+		@Test
+		func encodedResponseWithoutDataEndsWithBareEndLine() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(headerFields: ["Content-Encoding": "gzip"]), requestURL: fileURL, with: nil, or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "Content-Encoding: gzip", "<-- END HTTP"])
+		}
+
+		@Test
+		func identityEncodedResponseBodyIsLogged() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(headerFields: ["Content-Encoding": "Identity"]), requestURL: fileURL, with: Data("content".utf8), or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "Content-Encoding: Identity", "Body: content", "<-- END HTTP (7-byte body)"])
+		}
+
+		@Test
+		func downloadedResponseBodyIsOmitted() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: nil, or: downloadURL)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP (downloaded body omitted)"])
+		}
+
+		/// The download is checked before the data and the omitted body.
+		@Test
+		func downloadTakesPrecedenceOverOmittedBody() throws {
+			try HTTPDebugLogger.logResponse(makeResponse(), requestURL: fileURL, with: Data("content".utf8), or: downloadURL, bodyLogging: .omitted)
+
+			expectMessages(["<-- 200 no error https://example.com/file", "<-- END HTTP (downloaded body omitted)"])
+		}
+
+		@Test
+		func requestLogsSessionThenHeadersThenBody() {
+			var request = makeRequest("POST", body: Data("content".utf8))
+			request.setValue("value", forHTTPHeaderField: "a-Header")
+
+			HTTPDebugLogger.logRequest(request, session: "foreground")
+
+			expectMessages(["--> POST https://example.com/file", "Session: foreground", "a-Header: value", "Body: content", "--> END POST (7-byte body)"])
+		}
+
+		/// A case-sensitive sort, a reversed sort and the insertion order each give another order.
+		@Test
+		func requestHeadersAreSortedCaseInsensitivelyWithoutExcludedOnes() {
+			var request = makeRequest("GET")
+			for name in ["d-Header", "B-Header", "a-Header", "F-Header", "e-Header", "C-Header", "Authorization"] {
+				request.setValue("value", forHTTPHeaderField: name)
+			}
+
+			HTTPDebugLogger.logRequest(request)
+
+			expectMessages(["--> GET https://example.com/file"] + HTTPDebugLoggerTests.sortedHeaderLines + ["--> END GET"])
+		}
+
+		/// A case-sensitive sort, a reversed sort and the insertion order each give another order.
+		@Test
+		func responseHeadersAreSortedCaseInsensitivelyWithoutExcludedOnes() throws {
+			let headerFields = ["d-Header", "B-Header", "a-Header", "F-Header", "e-Header", "C-Header", "Set-Cookie"].reduce(into: [String: String]()) { $0[$1] = "value" }
+
+			try HTTPDebugLogger.logResponse(makeResponse(headerFields: headerFields), requestURL: fileURL, with: nil, or: nil)
+
+			expectMessages(["<-- 200 no error https://example.com/file"] + HTTPDebugLoggerTests.sortedHeaderLines + ["<-- END HTTP"])
+		}
+
+		// MARK: - Internal
+
+		private static let sortedHeaderLines = ["a-Header", "B-Header", "C-Header", "d-Header", "e-Header", "F-Header"].map { "\($0): value" }
+
+		private func makeRequest(_ method: String, body: Data? = nil) -> URLRequest {
+			var request = URLRequest(url: fileURL)
+			request.httpMethod = method
+			request.httpBody = body
+			return request
+		}
+
+		private func makeResponse(headerFields: [String: String]? = nil) throws -> HTTPURLResponse {
+			return try #require(HTTPURLResponse(url: fileURL, statusCode: 200, httpVersion: nil, headerFields: headerFields))
+		}
+
+		/// Compares the complete output by bytes, because `String` equality would accept a canonically equivalent line.
+		private func expectMessages(_ expected: [String], sourceLocation: SourceLocation = #_sourceLocation) {
+			let messages = logCapture.messages
+			#expect(messages.map { Data($0.utf8) } == expected.map { Data($0.utf8) }, "\(messages)", sourceLocation: sourceLocation)
 		}
 	}
 }

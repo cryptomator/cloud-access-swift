@@ -771,7 +771,7 @@ extension UnitTests {
 
 			let request = try #require(requests.requests.first)
 			#expect(request.httpMethod == "PUT")
-			#expect(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } == "/exampleBucket/folder/")
+			#expect(URLProtocolMock.percentEncodedPath(of: request) == "/exampleBucket/folder/")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "application/x-directory")
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -972,7 +972,7 @@ extension UnitTests {
 			try await provider.deleteFile(at: CloudPath("/a"))
 
 			#expect(requests.requests.map(\.httpMethod) == ["DELETE"])
-			#expect(requests.requests.map { $0.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } } == ["/exampleBucket/a"])
+			#expect(requests.requests.map(URLProtocolMock.percentEncodedPath(of:)) == ["/exampleBucket/a"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -988,7 +988,7 @@ extension UnitTests {
 
 			try await provider.createFolder(at: CloudPath("/a/new"))
 
-			#expect(requests.requests.map { $0.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } } == ["/exampleBucket/a/new/"])
+			#expect(requests.requests.map(URLProtocolMock.percentEncodedPath(of:)) == ["/exampleBucket/a/new/"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -1427,7 +1427,7 @@ extension UnitTests {
 		/// The copy source of each copy request by the path of its target. The copies of a page run concurrently, so their order isn't fixed.
 		private static func copySources(of requests: ArraySlice<URLRequest>) -> [String: String] {
 			let copies = requests.map { request in
-				let targetPath = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath } ?? ""
+				let targetPath = URLProtocolMock.percentEncodedPath(of: request) ?? ""
 				let copySource = request.value(forHTTPHeaderField: "x-amz-copy-source") ?? ""
 				return (targetPath, copySource)
 			}

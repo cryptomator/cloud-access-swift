@@ -68,15 +68,16 @@ enum CloudPathSubtree {
 }
 
 extension DatabaseQueue {
-	/// Opens a database file that is written without durability (`synchronous = OFF`), so its owner must delete the file with itself and never reopen it.
+	/// Opens a database file that is written without durability (`synchronous = OFF`), so its owner must delete the file with itself and never reopen it. Its page cache is capped at 500 KiB.
 	static func withoutDurability(path: String) throws -> DatabaseQueue {
 		var configuration = Configuration()
 		// WAL, because a rollback journal is created and deleted for every commit, and a `MEMORY` journal would hold every page that a large transaction changes.
 		configuration.journalMode = .wal
 		let dbQueue = try DatabaseQueue(path: path, configuration: configuration)
-		// Set after opening, because GRDB's WAL setup sets `synchronous = NORMAL`.
+		// `synchronous` is set after opening, because GRDB's WAL setup sets it to `NORMAL`.
 		try dbQueue.writeWithoutTransaction { db in
 			try db.execute(sql: "PRAGMA synchronous = OFF")
+			try db.execute(sql: "PRAGMA cache_size = -500")
 		}
 		return dbQueue
 	}
@@ -112,9 +113,6 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 	init() throws {
 		self.directoryURL = try ProcessTemporaryDirectory.shared.makeDirectory()
 		self.dbQueue = try DatabaseQueue.withoutDurability(path: directoryURL.appending(component: "identifiers.sqlite", directoryHint: .notDirectory).path(percentEncoded: false))
-		try dbQueue.writeWithoutTransaction { db in
-			try db.execute(sql: "PRAGMA cache_size = -500")
-		}
 		try dbQueue.write { db in
 			try db.create(table: Item.databaseTableName) { table in
 				table.column(Item.cloudPathKey, .text).notNull().primaryKey()

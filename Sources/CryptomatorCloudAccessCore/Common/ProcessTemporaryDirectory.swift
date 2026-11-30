@@ -67,7 +67,12 @@ final class ProcessTemporaryDirectory: Sendable {
 
 	/// Returns a new file URL in the folder of this process, at which no item exists yet. Its owner deletes the file.
 	func makeFileURL() throws -> URL {
-		return try directoryURL().appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		return try ProcessTemporaryDirectory.makeFileURL(in: directoryURL())
+	}
+
+	/// Returns a new file URL in a folder that the caller owns, at which no item exists yet. Its owner deletes the file.
+	static func makeFileURL(in directoryURL: URL) -> URL {
+		return directoryURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 	}
 
 	// MARK: - Setup

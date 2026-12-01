@@ -37,6 +37,7 @@ public protocol VaultProvider: CloudProvider {
 
 	 Known limits:
 	 - A crash after the receipt is persisted and before the first copy, or S3 refusing the first copy, leaves a receipt that resolves only once the source no longer names the moved directory.
+	 - A receipt whose move never copied resolves once a retry of the move succeeds. Retry the move only if the receipt's target hasn't been moved on since. The cleanup answers `.unresolved` for such a receipt too, and a retry would move its leftover and resolve the receipt while a second reference to the moved directory remains.
 	 - While the target names the moved directory but isn't usable, e.g., after a partial copy, the cleanup stays unresolved, also once the source is gone.
 	 - Two receipts in opposite directions whose cleanups overlap, on one device or on two, can each delete the other's target.
 	 - A copy of the vault shares its receipts, so keep the account and the vault path with each receipt.

@@ -155,7 +155,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		try dirId.write(to: dirIdFileURL)
 		try await layout.prepareFolderCreation(dirIdFileURL: dirIdFileURL, preparedFileURL: preparedFileURL, in: self)
 		let dirPath = try dirPath(of: dirId)
-		let cleanupGeneration = dirIdCache.cleanupGeneration()
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		let parentDirId = try await parentDirId(ofTarget: cleartextCloudPath)
 		try await layout.checkFolderCreationTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
 		let referencePath = try layout.folderReferencePath(cleartextCloudPath, parentDirId: parentDirId, in: self)
@@ -165,7 +165,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			try await self.delegate.createFolderIfMissing(at: dirPath.deletingLastPathComponent())
 			try await self.delegate.createFolder(at: dirPath)
 			try await self.layout.didCreateDirectory(at: dirPath, preparedFileURL: preparedFileURL, in: self)
-			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, unlessCleanedUpSince: cleanupGeneration)
+			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
 		}
 	}
 
@@ -230,7 +230,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		try cleartextSourceCloudPath.checkAsSource()
 		try cleartextTargetCloudPath.checkAsTarget()
 		try checkTarget(cleartextTargetCloudPath, isOutside: cleartextSourceCloudPath)
-		let cleanupGeneration = dirIdCache.cleanupGeneration()
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let targetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
 		let targetReferencePath = try layout.folderReferencePath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
@@ -240,10 +240,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		try await completingMove {
 			try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: nil, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 		} finalize: {
-			if let dirId = try dirIdCache.get(cleartextSourceCloudPath) {
-				try dirIdCache.addOrUpdate(cleartextTargetCloudPath, dirId: dirId, unlessCleanedUpSince: cleanupGeneration)
-			}
-			try dirIdCache.invalidate(cleartextSourceCloudPath)
+			try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: dirIdCache.get(cleartextSourceCloudPath), unlessInvalidatedSince: invalidationGeneration)
 		}
 	}
 
@@ -258,7 +255,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		guard physicalProvider is CommitPointMoving else {
 			return try await moveFolder(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
 		}
-		let cleanupGeneration = dirIdCache.cleanupGeneration()
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let cachedTargetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
 		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
@@ -268,7 +265,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		guard let dirId = try await physicalDirId(ofReference: physicalSourceReferencePath), !dirId.isEmpty else {
 			return try await moveFolder(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
 		}
-		// The cached target parent names the moved directory, e.g., a leftover of an earlier move or a stale entry after another device renamed folders. Dropping the parent's path and every path of the moved directory makes a later move resolve the parent again. The cleanup generation advances, so an operation that is still running caches no path below them.
+		// The cached target parent names the moved directory, e.g., a leftover of an earlier move or a stale entry after another device renamed folders. Dropping the parent's path and every path of the moved directory makes a later move resolve the parent again, and an operation that is still running caches no path below them.
 		guard cachedTargetParentDirId != dirId else {
 			try? dirIdCache.invalidate(cleartextTargetCloudPath.deletingLastPathComponent())
 			try? dirIdCache.invalidate(dirId: dirId)
@@ -293,10 +290,8 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			try await completingMove {
 				try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 			} finalize: {
-				try dirIdCache.invalidate(cleartextSourceCloudPath)
-				try dirIdCache.invalidate(cleartextTargetCloudPath)
-				// Caches the dir ID read from the source's dir file, because a cached one may be stale.
-				try dirIdCache.addOrUpdate(cleartextTargetCloudPath, dirId: dirId, unlessCleanedUpSince: cleanupGeneration)
+				// The dir ID read from the source's dir file, because a cached one may be stale.
+				try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
 			}
 		} catch let failure as CommitHookFailure {
 			// The hook runs before the first remote change, so nothing was moved.

@@ -14,7 +14,26 @@ import Testing
 extension DirectoryIdCache {
 	/// Seeds the cache for a test, through the guarded write that production code uses.
 	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data) throws {
-		try addOrUpdate(cleartextPath, dirId: dirId, unlessCleanedUpSince: cleanupGeneration())
+		try addOrUpdate(cleartextPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration())
+	}
+}
+
+/// An invalidation that a lookup of `/old` can race while its read, which returns the dir ID `moved`, is held. `dirId` runs it as a cleanup does, and `path` as a move of `/old` does.
+enum RacingInvalidation: CaseIterable, CustomTestStringConvertible {
+	case dirId
+	case path
+
+	var testDescription: String {
+		return "\(self)"
+	}
+
+	func run(on cache: DirectoryIdCache) throws {
+		switch self {
+		case .dirId:
+			try cache.invalidate(dirId: Data("moved".utf8))
+		case .path:
+			try cache.invalidate(CloudPath("/old"))
+		}
 	}
 }
 
@@ -125,12 +144,12 @@ extension UnitTests {
 			#expect(try Data() == cache.get(.root))
 		}
 
-		/// A lookup whose read is suspended across a cleanup caches nothing from its first read, resolves its path again and caches the fresh result.
-		@Test
-		func getRacingInvalidateDirIdCachesOnlyFreshResult() async throws {
+		/// A lookup whose read is suspended across an invalidation caches nothing from its first read, resolves its path again and caches the fresh result.
+		@Test(arguments: RacingInvalidation.allCases)
+		func getRacingInvalidationCachesOnlyFreshResult(invalidation: RacingInvalidation) async throws {
 			let cache: DirectoryIdCache = cache
 			let held = TestSignal("lookup holds its read")
-			let released = TestSignal("cleanup is done")
+			let released = TestSignal("invalidation is done")
 			let misses = OSAllocatedUnfairLock(initialState: 0)
 			let lookup = Task {
 				try await cache.get(CloudPath("/old"), onMiss: { _, _ in
@@ -148,7 +167,7 @@ extension UnitTests {
 			}
 			await held.wait()
 			try await releasingOnError(lookup, by: released) {
-				try cache.invalidate(dirId: Data("moved".utf8))
+				try invalidation.run(on: cache)
 			}
 			released.fulfill()
 			#expect(try await cancellingValue(of: lookup) == .directory(Data("fresh".utf8)))
@@ -162,9 +181,9 @@ extension UnitTests {
 			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("old".utf8))
 			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
 			#expect(try cache.get(CloudPath("/P")) == Data("old".utf8))
-			let generation = cache.cleanupGeneration()
+			let generation = cache.invalidationGeneration()
 			try cache.invalidate(dirId: Data("other".utf8))
-			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessCleanedUpSince: generation))
+			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessInvalidatedSince: generation))
 			#expect(try cache.get(CloudPath("/P")) == nil)
 			#expect(try cache.get(CloudPath("/P/sub")) == nil)
 		}
@@ -174,9 +193,9 @@ extension UnitTests {
 		func addOrUpdateRefusedOverSameDirIdKeepsCachedPaths() throws {
 			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("same".utf8))
 			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
-			let generation = cache.cleanupGeneration()
+			let generation = cache.invalidationGeneration()
 			try cache.invalidate(dirId: Data("other".utf8))
-			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("same".utf8), unlessCleanedUpSince: generation))
+			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("same".utf8), unlessInvalidatedSince: generation))
 			#expect(try cache.get(CloudPath("/P")) == Data("same".utf8))
 			#expect(try cache.get(CloudPath("/P/sub")) == Data("sub".utf8))
 		}
@@ -210,17 +229,57 @@ extension UnitTests {
 		func addOrUpdateReplacingDirIdDropsDescendants() throws {
 			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("old".utf8))
 			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
-			#expect(try cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessCleanedUpSince: cache.cleanupGeneration()))
+			#expect(try cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessInvalidatedSince: cache.invalidationGeneration()))
 			#expect(try cache.get(CloudPath("/P")) == Data("new".utf8))
 			#expect(try cache.get(CloudPath("/P/sub")) == nil)
 		}
 
-		/// A verification whose read is suspended across a cleanup caches nothing from its first read, reads again from the root and caches the fresh result.
+		/// A write that replaces another cached dir ID refuses the writes of operations that read the generation before it, because they may have resolved a path below the replaced folder.
 		@Test
-		func verifiedDirectoryRacingInvalidateDirIdCachesOnlyFreshResult() async throws {
+		func addOrUpdateReplacingDirIdRefusesWritesMarkedBefore() throws {
+			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("old".utf8))
+			let generation = cache.invalidationGeneration()
+			#expect(try cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessInvalidatedSince: generation))
+			#expect(try !cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8), unlessInvalidatedSince: generation))
+			#expect(try cache.get(CloudPath("/P/sub")) == nil)
+		}
+
+		/// A lookup whose writes an invalidation elsewhere refuses on every attempt returns its last read uncached, so that a stream of invalidations can't make it read again without end.
+		@Test
+		func getRefusedOnEveryAttemptReturnsLastReadUncached() async throws {
+			let cache: DirectoryIdCache = cache
+			let misses = OSAllocatedUnfairLock(initialState: 0)
+			let result = try await cache.get(CloudPath("/old"), onMiss: { _, _ in
+				misses.withLock { $0 += 1 }
+				try cache.invalidate(CloudPath("/elsewhere"))
+				return .directory(Data("fresh".utf8))
+			})
+			#expect(result == .directory(Data("fresh".utf8)))
+			#expect(misses.withLock { $0 } == 3)
+			#expect(try cache.get(CloudPath("/old")) == nil)
+		}
+
+		/// A verification whose writes an invalidation elsewhere refuses on every attempt returns its last reads uncached.
+		@Test
+		func verifiedDirectoryRefusedOnEveryAttemptReturnsLastReadUncached() async throws {
+			let cache: DirectoryIdCache = cache
+			let reads = OSAllocatedUnfairLock(initialState: 0)
+			let directory = try await cache.verifiedDirectory(CloudPath("/old"), readDirId: { _, _ in
+				reads.withLock { $0 += 1 }
+				try cache.invalidate(CloudPath("/elsewhere"))
+				return .directory(Data("fresh".utf8))
+			}, treatingAsMissing: { _ in false })
+			#expect(directory.dirId == Data("fresh".utf8))
+			#expect(reads.withLock { $0 } == 3)
+			#expect(try cache.get(CloudPath("/old")) == nil)
+		}
+
+		/// A verification whose read is suspended across an invalidation caches nothing from its first read, reads again from the root and caches the fresh result.
+		@Test(arguments: RacingInvalidation.allCases)
+		func verifiedDirectoryRacingInvalidationCachesOnlyFreshResult(invalidation: RacingInvalidation) async throws {
 			let cache: DirectoryIdCache = cache
 			let held = TestSignal("verification holds its read")
-			let released = TestSignal("cleanup is done")
+			let released = TestSignal("invalidation is done")
 			let reads = OSAllocatedUnfairLock(initialState: 0)
 			let verification = Task {
 				try await cache.verifiedDirectory(CloudPath("/old"), readDirId: { _, _ in
@@ -238,7 +297,7 @@ extension UnitTests {
 			}
 			await held.wait()
 			try await releasingOnError(verification, by: released) {
-				try cache.invalidate(dirId: Data("moved".utf8))
+				try invalidation.run(on: cache)
 			}
 			released.fulfill()
 			#expect(try await cancellingValue(of: verification).dirId == Data("fresh".utf8))

@@ -8,6 +8,7 @@
 
 import Foundation
 import GRDB
+import os
 
 private struct CachedEntry: Decodable, FetchableRecord, TableRecord {
 	static let databaseTableName = "entries"
@@ -24,7 +25,11 @@ extension CachedEntry: PersistableRecord {
 	}
 }
 
-/// Caches the dir IDs of cleartext paths. It keys a path by its NFC form, because the cryptor encrypts a name in that form, so canonically equivalent spellings of a path name the same folder.
+/**
+ Caches the dir IDs of cleartext paths. It keys a path by its NFC form, because the cryptor encrypts a name in that form, so canonically equivalent spellings of a path name the same folder.
+
+ `invalidate(dirId:)` advances a cleanup generation, which path invalidations don't. A lookup that started before a cleanup caches nothing and resolves its path again. A mutation that read the generation (`cleanupGeneration()`) before resolving its parent caches nothing either (`addOrUpdate(_:dirId:unlessCleanedUpSince:)`). So neither can cache a path that the cleanup removed, e.g., the source of a move whose leftover reference was just deleted, or a folder below it.
+ */
 final class DirectoryIdCache: Sendable {
 	/// The dir IDs of a folder and of the folders that contain it, read from their dir files by `verifiedDirectory(_:readDirId:treatingAsMissing:)`.
 	struct VerifiedDirectory {
@@ -32,11 +37,18 @@ final class DirectoryIdCache: Sendable {
 		let parentDirId: Data
 		/// The folder's own dir ID, or `nil` if reading its dir file failed with an error that counts as missing.
 		let dirId: Data?
-		/// The dir IDs of the vault root and of the folder's ancestors.
-		let containingDirIds: Set<Data>
+		/// The dir IDs of the vault root and of the folder's ancestors, from the root down.
+		let containingDirIdChain: [Data]
+
+		/// `containingDirIdChain` as a set.
+		var containingDirIds: Set<Data> {
+			return Set(containingDirIdChain)
+		}
 	}
 
 	private let inMemoryDB: DatabaseQueue
+	/// Advanced, and compared before a row is saved, only inside the database's serialized writes, so that a guarded save can't interleave with a cleanup. An operation reads its snapshot outside them, through `cleanupGeneration()`.
+	private let generation = OSAllocatedUnfairLock(initialState: 0)
 
 	init() throws {
 		self.inMemoryDB = try DatabaseQueue()
@@ -56,15 +68,23 @@ final class DirectoryIdCache: Sendable {
 	 */
 	func get(_ cleartextPath: CloudPath, onMiss: @Sendable (_ cleartextPath: CloudPath, _ parentDirId: Data) async throws -> DirIdReadResult) async throws -> DirIdReadResult {
 		try cleartextPath.checkResolvable()
+		return try await retryingAfterCleanup { try await self.get(cleartextPath, onMiss: onMiss, generation: $0) }
+	}
+
+	/// Returns `nil` if a cleanup ran since the generation was read, without caching anything from then on.
+	private func get(_ cleartextPath: CloudPath, onMiss: @Sendable (_ cleartextPath: CloudPath, _ parentDirId: Data) async throws -> DirIdReadResult, generation: Int) async throws -> DirIdReadResult? {
 		if let cached = try get(cleartextPath) {
 			return .directory(cached)
 		}
-		guard case let .directory(parentDirId) = try await get(cleartextPath.deletingLastPathComponent(), onMiss: onMiss) else {
+		guard let parentResult = try await get(cleartextPath.deletingLastPathComponent(), onMiss: onMiss, generation: generation) else {
+			return nil
+		}
+		guard case let .directory(parentDirId) = parentResult else {
 			throw CloudProviderError.itemNotFound
 		}
 		let result = try await onMiss(cleartextPath, parentDirId)
-		if case let .directory(dirId) = result {
-			try addOrUpdate(cleartextPath, dirId: dirId)
+		if case let .directory(dirId) = result, try !addOrUpdate(cleartextPath, dirId: dirId, unlessCleanedUpSince: generation) {
+			return nil
 		}
 		return result
 	}
@@ -82,6 +102,20 @@ final class DirectoryIdCache: Sendable {
 		guard cleartextPath != .root else {
 			throw VaultFormatError.invalidDirectoryReference
 		}
+		return try await retryingAfterCleanup { try await self.verifiedDirectory(cleartextPath, readDirId: readDirId, treatingAsMissing: isMissing, generation: $0) }
+	}
+
+	/// Runs the attempt with the current cleanup generation until it returns a result, i.e., until no cleanup ran during an attempt.
+	private func retryingAfterCleanup<T>(_ attempt: (_ generation: Int) async throws -> T?) async throws -> T {
+		while true {
+			if let result = try await attempt(cleanupGeneration()) {
+				return result
+			}
+		}
+	}
+
+	/// Returns `nil` if a cleanup ran since the generation was read, without caching anything from then on.
+	private func verifiedDirectory(_ cleartextPath: CloudPath, readDirId: @Sendable (_ cleartextPath: CloudPath, _ parentDirId: Data) async throws -> DirIdReadResult, treatingAsMissing isMissing: (Error) -> Bool, generation: Int) async throws -> VerifiedDirectory? {
 		var containingDirIds = [Data()]
 		var ancestorPath = CloudPath.root
 		for component in cleartextPath.pathComponents.dropFirst().dropLast() {
@@ -91,7 +125,9 @@ final class DirectoryIdCache: Sendable {
 				try invalidate(ancestorPath)
 				throw CloudProviderError.itemNotFound
 			}
-			try addVerified(ancestorPath, dirId: dirId, containingDirIds: containingDirIds)
+			guard try addVerified(ancestorPath, dirId: dirId, containingDirIds: containingDirIds, generation: generation) else {
+				return nil
+			}
 			containingDirIds.append(dirId)
 		}
 		let parentDirId = containingDirIds[containingDirIds.count - 1]
@@ -103,20 +139,22 @@ final class DirectoryIdCache: Sendable {
 		}
 		switch result {
 		case let .directory(dirId):
-			try addVerified(cleartextPath, dirId: dirId, containingDirIds: containingDirIds)
-			return VerifiedDirectory(parentDirId: parentDirId, dirId: dirId, containingDirIds: Set(containingDirIds))
+			guard try addVerified(cleartextPath, dirId: dirId, containingDirIds: containingDirIds, generation: generation) else {
+				return nil
+			}
+			return VerifiedDirectory(parentDirId: parentDirId, dirId: dirId, containingDirIdChain: containingDirIds)
 		case .confirmedFile:
 			try Task.checkCancellation()
 			try invalidate(cleartextPath)
 			throw CloudProviderError.itemTypeMismatch
 		case nil:
 			try Task.checkCancellation()
-			return VerifiedDirectory(parentDirId: parentDirId, dirId: nil, containingDirIds: Set(containingDirIds))
+			return VerifiedDirectory(parentDirId: parentDirId, dirId: nil, containingDirIdChain: containingDirIds)
 		}
 	}
 
-	/// Caches a dir ID that was just read from its dir file, after checking cancellation, the cached dir ID and the containing dir IDs as `verifiedDirectory` documents.
-	private func addVerified(_ cleartextPath: CloudPath, dirId: Data, containingDirIds: [Data]) throws {
+	/// Caches a dir ID that was just read from its dir file, after checking cancellation, the cached dir ID and the containing dir IDs as `verifiedDirectory` documents. Returns `false` without caching it if a cleanup ran since the generation was read.
+	private func addVerified(_ cleartextPath: CloudPath, dirId: Data, containingDirIds: [Data], generation: Int) throws -> Bool {
 		try Task.checkCancellation()
 		if let cached = try get(cleartextPath), cached != dirId {
 			try invalidate(cleartextPath)
@@ -125,7 +163,7 @@ final class DirectoryIdCache: Sendable {
 		guard !containingDirIds.contains(dirId) else {
 			throw VaultFormatError.invalidDirectoryReference
 		}
-		try addOrUpdate(cleartextPath, dirId: dirId)
+		return try addOrUpdate(cleartextPath, dirId: dirId, unlessCleanedUpSince: generation)
 	}
 
 	func get(_ cleartextPath: CloudPath) throws -> Data? {
@@ -135,17 +173,54 @@ final class DirectoryIdCache: Sendable {
 		return entry?.dirId
 	}
 
-	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data) throws {
-		try inMemoryDB.write { db in
-			try CachedEntry(cleartextPath: key(cleartextPath), dirId: dirId).save(db)
-		}
-	}
-
 	/// Removes the directory ID of the path and those of its descendants.
 	func invalidate(_ cleartextPath: CloudPath) throws {
 		try inMemoryDB.write { db in
-			_ = try CachedEntry.filter(CloudPathSubtree.condition(Column(CachedEntry.cleartextPathKey), path: key(cleartextPath))).deleteAll(db)
+			try DirectoryIdCache.deleteSubtree(atKey: key(cleartextPath), in: db)
 		}
+	}
+
+	/// Removes every path that maps to the dir ID, with its descendants, and advances the cleanup generation, so that a lookup that is still running caches none of them again. The root's empty dir ID is ignored, so that the root always stays.
+	func invalidate(dirId: Data) throws {
+		guard !dirId.isEmpty else {
+			return
+		}
+		try inMemoryDB.write { db in
+			let paths = try String.fetchAll(db, CachedEntry.select(Column(CachedEntry.cleartextPathKey)).filter(Column(CachedEntry.dirIdKey) == dirId))
+			for path in paths {
+				try DirectoryIdCache.deleteSubtree(atKey: path, in: db)
+			}
+			generation.withLock { $0 += 1 }
+		}
+	}
+
+	/// The cleanup generation, which a mutation reads before it resolves the parent of a folder that it caches.
+	func cleanupGeneration() -> Int {
+		return generation.withLock { $0 }
+	}
+
+	/**
+	 Caches the dir ID in the same write that checks the cleanup generation, and returns `false` without caching it if a cleanup ran since the generation was read.
+
+	 If the path holds another cached dir ID, e.g., of a folder that was replaced, the path and its descendants are removed first, whether the write is refused or not, because they were cached below that other directory. A refused write over the same or no cached dir ID changes nothing, so that a lookup's retry still finds the dir ID it compares a fresh read with.
+	 */
+	@discardableResult
+	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data, unlessCleanedUpSince generation: Int) throws -> Bool {
+		return try inMemoryDB.write { db in
+			let pathKey = key(cleartextPath)
+			if let cached = try CachedEntry.fetchOne(db, key: pathKey), cached.dirId != dirId {
+				try DirectoryIdCache.deleteSubtree(atKey: pathKey, in: db)
+			}
+			guard cleanupGeneration() == generation else {
+				return false
+			}
+			try CachedEntry(cleartextPath: pathKey, dirId: dirId).save(db)
+			return true
+		}
+	}
+
+	private static func deleteSubtree(atKey key: String, in db: Database) throws {
+		_ = try CachedEntry.filter(CloudPathSubtree.condition(Column(CachedEntry.cleartextPathKey), path: key)).deleteAll(db)
 	}
 
 	private func key(_ cleartextPath: CloudPath) -> String {

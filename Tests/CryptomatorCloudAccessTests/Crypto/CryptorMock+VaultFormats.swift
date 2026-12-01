@@ -28,7 +28,7 @@ extension CryptorMock {
 	private static func vaultFormat(dirNameRepeatCount: Int, fileNameRepeatCount: Int) -> CryptorMock {
 		let dirIds = [
 			"": VaultTestFormat.encryptedRootDirId,
-			"dir1-id": "11BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+			"dir1-id": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
 			"dir2-id": "22CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
 			"dir3-id": "33DDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
 			"dir4-id": "44EEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"

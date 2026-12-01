@@ -28,12 +28,6 @@ func guessItemTypeByC9SItemName(_ c9sItemName: String) -> CloudItemType {
 	}
 }
 
-private extension CloudPath {
-	func appendingNameFileComponent() -> CloudPath {
-		return appendingPathComponent(C9RFileName.name)
-	}
-}
-
 /**
  Cloud provider decorator for Cryptomator vaults in vault format 7 (only name shortening).
 
@@ -173,7 +167,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		let shortenedTarget = shortenedNameCache.getShortenedPath(targetCloudPath)
 		switch (shortenedSource, shortenedTarget) {
 		case let (.c9sDirectory, .c9sDirectory(targetC9SDir)):
-			try await moveFolder(from: shortenedSource, toC9S: targetC9SDir)
+			try await moveFolder(from: shortenedSource, toC9S: targetC9SDir, beforeFirstChange: nil)
 		case let (.c9sDirectory(sourceC9SDir), _):
 			try await withoutCancellation {
 				// A move that left `contents.c9r` at the source keeps the source `.c9s` whole. Deleting the `.c9s` could remove `name.c9s` but not `contents.c9r`, and a `.c9s` without a name can't be listed.
@@ -196,18 +190,24 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 
 	@concurrent
 	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await moveFolder(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: nil)
+	}
+
+	/// Moves the folder like `moveFolder(from:to:)` and passes the hook to the provider below, which calls it before its first remote change if it is `CommitPointMoving`.
+	@concurrent
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: MoveCommitHook?) async throws {
 		try Task.checkCancellation()
 		let shortenedSource = shortenedNameCache.getShortenedPath(sourceCloudPath)
 		let shortenedTarget = shortenedNameCache.getShortenedPath(targetCloudPath)
 		switch (shortenedSource, shortenedTarget) {
 		case let (_, .c9sDirectory(targetC9SDir)):
-			try await moveFolder(from: shortenedSource, toC9S: targetC9SDir)
+			try await moveFolder(from: shortenedSource, toC9S: targetC9SDir, beforeFirstChange: beforeFirstChange)
 		case let (.c9sDirectory(sourceC9SDir), _):
 			try await withoutCancellation {
 				var isSourceRemaining = false
 				do {
 					try await self.restoringNameFile(of: sourceC9SDir) {
-						try await self.delegate.moveFolder(from: sourceC9SDir.cloudPath, to: shortenedTarget.cloudPath)
+						try await self.delegate.moveFolder(from: sourceC9SDir.cloudPath, to: shortenedTarget.cloudPath, committingWith: beforeFirstChange)
 					}
 				} catch CloudProviderError.moveCompletedWithSourceRemaining {
 					isSourceRemaining = true
@@ -222,18 +222,18 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 				}
 			}
 		default:
-			try await delegate.moveFolder(from: shortenedSource.cloudPath, to: shortenedTarget.cloudPath)
+			try await delegate.moveFolder(from: shortenedSource.cloudPath, to: shortenedTarget.cloudPath, committingWith: beforeFirstChange)
 		}
 	}
 
 	// MARK: - Internal
 
 	/// Moves a folder to a `.c9s` and uploads the target's name file, also if the move left leftovers at the source. A `.c9s` source with leftovers gets its name file back before that upload, so that the leftovers stay listable even if the upload fails.
-	private func moveFolder(from shortenedSource: VaultFormat7ShorteningResult, toC9S targetC9SDir: C9SDir) async throws {
+	private func moveFolder(from shortenedSource: VaultFormat7ShorteningResult, toC9S targetC9SDir: C9SDir, beforeFirstChange: MoveCommitHook?) async throws {
 		try await withoutCancellation {
 			try await completingMove {
 				do {
-					try await self.delegate.moveFolder(from: shortenedSource.cloudPath, to: targetC9SDir.cloudPath)
+					try await self.delegate.moveFolder(from: shortenedSource.cloudPath, to: targetC9SDir.cloudPath, committingWith: beforeFirstChange)
 				} catch CloudProviderError.moveCompletedWithSourceRemaining {
 					if case let .c9sDirectory(sourceC9SDir) = shortenedSource {
 						try await self.restoreNameFile(of: sourceC9SDir)

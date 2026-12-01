@@ -8,6 +8,7 @@
 
 import CryptomatorCloudAccessTestSupport
 import Foundation
+import os
 import Testing
 @testable import CryptomatorCloudAccessCore
 
@@ -67,6 +68,64 @@ extension IntegrationTests.ProviderSpecific {
 				#expect(try Data(contentsOf: downloadURL) == data)
 				#expect(isDeleted)
 			}
+		}
+
+		/// A hooked vault move hands out one receipt. Its cleanup resolves the clean move, and then deletes a leftover reference recreated at the source through the raw provider, without touching the moved folder's content.
+		@Test(arguments: [IntegrationVaultFormat.vf6, .vf8])
+		func cleanupMoveSourceDeletesLeftoverReference(format: IntegrationVaultFormat) async throws {
+			try await withIntegrationFixture(IntegrationBackend(.s3, format)) { context in
+				try await S3Tests.cleanupMoveSourceDeletesLeftoverReference(in: context, format: format)
+			}
+		}
+
+		private static func cleanupMoveSourceDeletesLeftoverReference(in context: IntegrationTestContext, format: IntegrationVaultFormat) async throws {
+			let vault = try #require(context.provider as? any VaultProvider)
+			let (rawProvider, vaultPath) = context.rawProviderAndVaultPath
+			let sandbox = try await context.makeSandbox()
+			let source = sandbox.appendingPathComponent("source")
+			let target = sandbox.appendingPathComponent("target")
+			try await context.createPrerequisiteFolder(at: source)
+			try await context.uploadPrerequisite("content", to: source.appendingPathComponent("file.txt"))
+			let receipts = OSAllocatedUnfairLock(initialState: [VaultMoveReceipt]())
+			try await vault.moveFolder(from: source, to: target) { receipt in
+				receipts.withLock { $0.append(receipt) }
+			}
+			let receipt = try #require(receipts.withLock { $0 }.first)
+			#expect(receipts.withLock { $0 }.count == 1)
+			#expect(try await vault.cleanupMoveSource(receipt) == .resolved)
+
+			let reference: ([String]) throws -> CloudPath = { components in
+				try components.reduce(#require(vaultPath)) { $0.appendingPathComponent($1) }
+			}
+			let dirFile: (CloudPath) -> CloudPath = { format == .vf6 ? $0 : $0.appendingPathComponent("dir.c9r") }
+			let sourceDirFile = try dirFile(reference(receipt.sourceReference))
+			let dirId = try await rawProvider.downloadDirFile(at: dirFile(reference(receipt.targetReference)), refusingAlias: true)
+			let isSourceGone = try await eventually(on: .s3) {
+				try await !rawProvider.checkForItemExistence(at: reference(receipt.sourceReference))
+			}
+			#expect(isSourceGone)
+			if format != .vf6 {
+				try await rawProvider.createFolder(at: reference(receipt.sourceReference))
+			}
+			_ = try await rawProvider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: dirId), to: sourceDirFile, replaceExisting: false)
+			let isLeftoverVisible = try await eventually(on: .s3) {
+				do {
+					return try await rawProvider.downloadDirFile(at: sourceDirFile, refusingAlias: true) == dirId
+				} catch CloudProviderError.itemNotFound {
+					return false
+				}
+			}
+			#expect(isLeftoverVisible)
+
+			#expect(try await vault.cleanupMoveSource(receipt) == .resolved)
+			let isLeftoverGone = try await eventually(on: .s3) {
+				try await !rawProvider.checkForItemExistence(at: sourceDirFile)
+			}
+			#expect(isLeftoverGone)
+			let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+			_ = try await context.makeProvider().downloadFile(from: target.appendingPathComponent("file.txt"), to: downloadURL)
+			#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "content")
+			#expect(try await vault.cleanupMoveSource(receipt) == .resolved)
 		}
 
 		/// Compares the credentials outside `#expect`, which would print both, secret key included, on a failure.

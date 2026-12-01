@@ -11,6 +11,13 @@ import os
 import Testing
 @testable import CryptomatorCloudAccessCore
 
+extension DirectoryIdCache {
+	/// Seeds the cache for a test, through the guarded write that production code uses.
+	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data) throws {
+		try addOrUpdate(cleartextPath, dirId: dirId, unlessCleanedUpSince: cleanupGeneration())
+	}
+}
+
 extension UnitTests {
 	struct DirectoryIdCacheTests {
 		let cache: DirectoryIdCache
@@ -90,6 +97,153 @@ extension UnitTests {
 					#expect(try dirId == cache.get(CloudPath(path)), "\(path) after invalidating \(invalidated)")
 				}
 			}
+		}
+
+		@Test
+		func invalidateDirIdRemovesEveryPathThatMapsToItWithDescendants() async throws {
+			let dirId = Data("moved".utf8)
+			try cache.addOrUpdate(CloudPath("/old"), dirId: dirId)
+			try cache.addOrUpdate(CloudPath("/old/sub"), dirId: Data("sub".utf8))
+			try cache.addOrUpdate(CloudPath("/new"), dirId: dirId)
+			try cache.addOrUpdate(CloudPath("/other"), dirId: Data("other".utf8))
+
+			try cache.invalidate(dirId: dirId)
+
+			#expect(try cache.get(CloudPath("/old")) == nil)
+			#expect(try cache.get(CloudPath("/old/sub")) == nil)
+			#expect(try cache.get(CloudPath("/new")) == nil)
+			#expect(try Data("other".utf8) == cache.get(CloudPath("/other")))
+			#expect(try Data() == cache.get(.root))
+			let result = try await cache.get(CloudPath("/one"), onMiss: { _, parentDirId in .directory(parentDirId + Data("ONE".utf8)) })
+			#expect(result == .directory(Data("ONE".utf8)))
+		}
+
+		/// The root's empty dir ID is never removed, because every lookup starts from it.
+		@Test
+		func invalidateEmptyDirIdKeepsRoot() throws {
+			try cache.invalidate(dirId: Data())
+			#expect(try Data() == cache.get(.root))
+		}
+
+		/// A lookup whose read is suspended across a cleanup caches nothing from its first read, resolves its path again and caches the fresh result.
+		@Test
+		func getRacingInvalidateDirIdCachesOnlyFreshResult() async throws {
+			let cache: DirectoryIdCache = cache
+			let held = TestSignal("lookup holds its read")
+			let released = TestSignal("cleanup is done")
+			let misses = OSAllocatedUnfairLock(initialState: 0)
+			let lookup = Task {
+				try await cache.get(CloudPath("/old"), onMiss: { _, _ in
+					let miss = misses.withLock { count in
+						count += 1
+						return count
+					}
+					guard miss == 1 else {
+						return .directory(Data("fresh".utf8))
+					}
+					held.fulfill()
+					await released.wait()
+					return .directory(Data("moved".utf8))
+				})
+			}
+			await held.wait()
+			try await releasingOnError(lookup, by: released) {
+				try cache.invalidate(dirId: Data("moved".utf8))
+			}
+			released.fulfill()
+			#expect(try await cancellingValue(of: lookup) == .directory(Data("fresh".utf8)))
+			#expect(misses.withLock { $0 } == 2)
+			#expect(try Data("fresh".utf8) == cache.get(CloudPath("/old")))
+		}
+
+		/// A write refused after a cleanup also drops the dir ID cached at its path before, which may be stale, e.g., after the folder was replaced.
+		@Test
+		func addOrUpdateRefusedAfterCleanupDropsCachedPath() throws {
+			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("old".utf8))
+			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
+			#expect(try cache.get(CloudPath("/P")) == Data("old".utf8))
+			let generation = cache.cleanupGeneration()
+			try cache.invalidate(dirId: Data("other".utf8))
+			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessCleanedUpSince: generation))
+			#expect(try cache.get(CloudPath("/P")) == nil)
+			#expect(try cache.get(CloudPath("/P/sub")) == nil)
+		}
+
+		/// A write refused over the dir ID that is cached already changes nothing, so that a retry still finds the dir IDs it compares fresh reads with.
+		@Test
+		func addOrUpdateRefusedOverSameDirIdKeepsCachedPaths() throws {
+			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("same".utf8))
+			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
+			let generation = cache.cleanupGeneration()
+			try cache.invalidate(dirId: Data("other".utf8))
+			#expect(try !cache.addOrUpdate(CloudPath("/P"), dirId: Data("same".utf8), unlessCleanedUpSince: generation))
+			#expect(try cache.get(CloudPath("/P")) == Data("same".utf8))
+			#expect(try cache.get(CloudPath("/P/sub")) == Data("sub".utf8))
+		}
+
+		/// A cleanup during a verification makes it read again from the root. The retry still compares the folder's fresh dir ID with the cached one, so a folder that was replaced meanwhile is reported as gone.
+		@Test
+		func verifiedDirectoryRetriedAfterCleanupDetectsReplacedFolder() async throws {
+			let cache: DirectoryIdCache = cache
+			try cache.addOrUpdate(CloudPath("/A"), dirId: Data("a".utf8))
+			try cache.addOrUpdate(CloudPath("/A/P"), dirId: Data("x".utf8))
+			let ancestorReads = OSAllocatedUnfairLock(initialState: 0)
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await cache.verifiedDirectory(CloudPath("/A/P"), readDirId: { cleartextPath, _ in
+					guard cleartextPath == CloudPath("/A") else {
+						return .directory(Data("y".utf8))
+					}
+					if ancestorReads.withLock({ count in
+						count += 1
+						return count == 1
+					}) {
+						try cache.invalidate(dirId: Data("other".utf8))
+					}
+					return .directory(Data("a".utf8))
+				}, treatingAsMissing: { _ in false })
+			}
+			#expect(ancestorReads.withLock { $0 } == 2)
+		}
+
+		/// A write that replaces another cached dir ID drops the descendants cached below that other directory.
+		@Test
+		func addOrUpdateReplacingDirIdDropsDescendants() throws {
+			try cache.addOrUpdate(CloudPath("/P"), dirId: Data("old".utf8))
+			try cache.addOrUpdate(CloudPath("/P/sub"), dirId: Data("sub".utf8))
+			#expect(try cache.addOrUpdate(CloudPath("/P"), dirId: Data("new".utf8), unlessCleanedUpSince: cache.cleanupGeneration()))
+			#expect(try cache.get(CloudPath("/P")) == Data("new".utf8))
+			#expect(try cache.get(CloudPath("/P/sub")) == nil)
+		}
+
+		/// A verification whose read is suspended across a cleanup caches nothing from its first read, reads again from the root and caches the fresh result.
+		@Test
+		func verifiedDirectoryRacingInvalidateDirIdCachesOnlyFreshResult() async throws {
+			let cache: DirectoryIdCache = cache
+			let held = TestSignal("verification holds its read")
+			let released = TestSignal("cleanup is done")
+			let reads = OSAllocatedUnfairLock(initialState: 0)
+			let verification = Task {
+				try await cache.verifiedDirectory(CloudPath("/old"), readDirId: { _, _ in
+					let read = reads.withLock { count in
+						count += 1
+						return count
+					}
+					guard read == 1 else {
+						return .directory(Data("fresh".utf8))
+					}
+					held.fulfill()
+					await released.wait()
+					return .directory(Data("moved".utf8))
+				}, treatingAsMissing: { _ in false })
+			}
+			await held.wait()
+			try await releasingOnError(verification, by: released) {
+				try cache.invalidate(dirId: Data("moved".utf8))
+			}
+			released.fulfill()
+			#expect(try await cancellingValue(of: verification).dirId == Data("fresh".utf8))
+			#expect(reads.withLock { $0 } == 2)
+			#expect(try Data("fresh".utf8) == cache.get(CloudPath("/old")))
 		}
 
 		@Test

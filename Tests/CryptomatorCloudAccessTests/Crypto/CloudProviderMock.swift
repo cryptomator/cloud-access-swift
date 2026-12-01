@@ -37,6 +37,10 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		case full
 
 		init(of failure: Error?) {
+			if failure is PreChangeFailure {
+				self = .none
+				return
+			}
 			switch failure as? CloudProviderError {
 			case .deletionIncomplete:
 				self = .none
@@ -94,6 +98,16 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 				throw CloudProviderError.itemAlreadyExists
 			}
 			try requireParent(of: path)
+		}
+
+		func checkMove(from sourcePath: String, to targetPath: String, isFolder: Bool) throws {
+			guard try item(at: sourcePath).isFolder == isFolder else {
+				throw CloudProviderError.itemTypeMismatch
+			}
+			try requireParent(of: targetPath)
+			guard items[targetPath] == nil else {
+				throw CloudProviderError.itemAlreadyExists
+			}
 		}
 
 		/// The item at the path and the items below it. Descendants match by the bytes of the path and a slash, because a slash forms one `Character` with a combining mark after it.
@@ -197,10 +211,25 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		set { state.withLock { $0.listingHook = newValue } }
 	}
 
-	/// Returns the error that a deletion or a move throws once it passed the provider's checks, or `nil`. It gets the name of the call and its cloud path (a move's source). `deletionIncomplete` removes nothing, `moveCompletedWithSourceRemaining` copies the source to the target, and any other error applies the whole change before it is thrown.
+	/// Returns the error that a deletion or a move throws once it passed the provider's checks, or `nil`. It gets the name of the call and its cloud path (a move's source). `deletionIncomplete` and `PreChangeFailure` remove nothing, `moveCompletedWithSourceRemaining` copies the source to the target, and any other error applies the whole change before it is thrown. A hooked move throws `PreChangeFailure` before it calls its hook.
 	var mutationFailure: (@Sendable (String, CloudPath) -> Error?)? {
 		get { state.withLock { $0.mutationFailure } }
 		set { state.withLock { $0.mutationFailure = newValue } }
+	}
+
+	/// Returns a `transferHook` that holds the first transfer of the given cloud path, or of any, until `released` is fulfilled, after fulfilling `held`.
+	static func holdingFirstTransfer(of path: String? = nil, held: TestSignal, released: TestSignal) -> @Sendable (CloudPath, Progress?) async throws -> Void {
+		let transfers = OSAllocatedUnfairLock(initialState: 0)
+		return { cloudPath, _ in
+			guard path.map({ $0 == cloudPath.path }) ?? true, transfers.withLock({ count in
+				defer { count += 1 }
+				return count == 0
+			}) else {
+				return
+			}
+			held.fulfill()
+			await released.wait()
+		}
 	}
 
 	/// Returns a `mutationFailure` that fails the call of the given name with the error at the given cloud paths, or at every path if `paths` is empty.
@@ -403,6 +432,31 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		try moveItem("moveFolder", from: sourceCloudPath, to: targetCloudPath, isFolder: true)
 	}
 
+	/// Moves like `moveFile(from:to:)`, and calls the hook after the provider's checks and before the move takes effect, as a `CommitPointMoving` provider does. The checks run again once the hook returned.
+	func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: MoveCommitHook) async throws {
+		record("moveFile")
+		try Task.checkCancellation()
+		try moveHook?()
+		try await moveItem("moveFile", from: sourceCloudPath, to: targetCloudPath, isFolder: false, beforeFirstChange: beforeFirstChange)
+	}
+
+	/// Moves like `moveFolder(from:to:)`, and calls the hook after the provider's checks and before the move takes effect, as a `CommitPointMoving` provider does. The checks run again once the hook returned.
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: MoveCommitHook) async throws {
+		record("moveFolder")
+		try Task.checkCancellation()
+		try await moveItem("moveFolder", from: sourceCloudPath, to: targetCloudPath, isFolder: true, beforeFirstChange: beforeFirstChange)
+	}
+
+	private func moveItem(_ call: String, from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, isFolder: Bool, beforeFirstChange: MoveCommitHook) async throws {
+		try state.withLock { try $0.checkMove(from: sourceCloudPath.path, to: targetCloudPath.path, isFolder: isFolder) }
+		if let failure = mutationFailure?(call, sourceCloudPath), failure is PreChangeFailure {
+			throw failure
+		}
+		record("beforeFirstChange")
+		try await beforeFirstChange()
+		try moveItem(call, from: sourceCloudPath, to: targetCloudPath, isFolder: isFolder)
+	}
+
 	private func record(_ call: String) {
 		state.withLock { $0.calls.append(call) }
 	}
@@ -439,13 +493,7 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		let failure = mutationFailure?(call, sourceCloudPath)
 		let effect = Effect(of: failure)
 		try state.withLock { state in
-			guard try state.item(at: sourceCloudPath.path).isFolder == isFolder else {
-				throw CloudProviderError.itemTypeMismatch
-			}
-			try state.requireParent(of: targetCloudPath.path)
-			guard state.items[targetCloudPath.path] == nil else {
-				throw CloudProviderError.itemAlreadyExists
-			}
+			try state.checkMove(from: sourceCloudPath.path, to: targetCloudPath.path, isFolder: isFolder)
 			state.moved[sourceCloudPath.path] = targetCloudPath.path
 			if effect != .none {
 				state.copySubtree(from: sourceCloudPath.path, to: targetCloudPath.path)
@@ -514,4 +562,71 @@ func valueCancelledAfterFirstRemoteChange<Value: Sendable>(of provider: CloudPro
 	let result = try await cancellingValue(of: task, sourceLocation: sourceLocation)
 	#expect(task.isCancelled, "No remote change cancelled the task", sourceLocation: sourceLocation)
 	return result
+}
+
+/// A failure of a move before its first change, which a `CommitPointMoving` provider throws before it calls its hook, e.g., a failed request of S3's checks. The mock throws it once its own checks passed, and the move changes nothing.
+struct PreChangeFailure: Error, Equatable {}
+
+/// A `CommitPointMoving` provider that forwards every call to a `CloudProviderMock`, so that a vault decorator over it takes part in move receipts as it does over S3.
+final class CommitPointMovingMock: CommitPointMoving {
+	let mock: CloudProviderMock
+
+	init(_ mock: CloudProviderMock) {
+		self.mock = mock
+	}
+
+	@concurrent
+	func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
+		return try await mock.fetchItemMetadata(at: cloudPath)
+	}
+
+	@concurrent
+	func fetchItemList(forFolderAt cloudPath: CloudPath, withPageToken pageToken: String?) async throws -> CloudItemList {
+		return try await mock.fetchItemList(forFolderAt: cloudPath, withPageToken: pageToken)
+	}
+
+	@concurrent
+	func downloadFile(from cloudPath: CloudPath, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		return try await mock.downloadFile(from: cloudPath, to: localURL, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	@concurrent
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		return try await mock.uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	@concurrent
+	func createFolder(at cloudPath: CloudPath) async throws {
+		try await mock.createFolder(at: cloudPath)
+	}
+
+	@concurrent
+	func deleteFile(at cloudPath: CloudPath) async throws {
+		try await mock.deleteFile(at: cloudPath)
+	}
+
+	@concurrent
+	func deleteFolder(at cloudPath: CloudPath) async throws {
+		try await mock.deleteFolder(at: cloudPath)
+	}
+
+	@concurrent
+	func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await mock.moveFile(from: sourceCloudPath, to: targetCloudPath)
+	}
+
+	@concurrent
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await mock.moveFolder(from: sourceCloudPath, to: targetCloudPath)
+	}
+
+	@concurrent
+	func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: @escaping MoveCommitHook) async throws {
+		try await mock.moveFile(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: beforeFirstChange)
+	}
+
+	@concurrent
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: @escaping MoveCommitHook) async throws {
+		try await mock.moveFolder(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: beforeFirstChange)
+	}
 }

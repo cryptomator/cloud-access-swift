@@ -22,17 +22,24 @@ extension CloudPath {
 	func appendingContentsFileComponent() -> CloudPath {
 		return appendingPathComponent(C9RFileName.contents)
 	}
-}
 
-private extension CloudPath {
 	func appendingDirFileComponent() -> CloudPath {
 		return appendingPathComponent(C9RFileName.dir)
+	}
+
+	func appendingNameFileComponent() -> CloudPath {
+		return appendingPathComponent(C9RFileName.name)
 	}
 }
 
 /// Whether a listed item of a `.c9r` or `.c9s` is the file that holds its dir ID. A folder of that name holds none.
 private func isDirFile(_ item: CloudItemMetadata) -> Bool {
 	return item.name == C9RFileName.dir && item.itemType == .file
+}
+
+/// Whether a listed item of a `.c9s` is the file that holds its name.
+private func isNameFile(_ item: CloudItemMetadata) -> Bool {
+	return item.name == C9RFileName.name && item.itemType == .file
 }
 
 /// Whether a listed item of a `.c9s` is the file that holds a shortened file's content.
@@ -132,8 +139,72 @@ extension C9RVaultLayout {
 		try await decorator.delegate.deleteFolder(at: referencePath)
 	}
 
-	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws {
-		try await decorator.delegate.moveFolder(from: sourceReferencePath, to: targetReferencePath)
+	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, beforeFirstChange: MoveCommitHook?, in decorator: VaultProviderDecorator<Self>) async throws {
+		if let shortening = decorator.shortening {
+			try await shortening.moveFolder(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange)
+		} else {
+			try await decorator.delegate.moveFolder(from: sourceReferencePath, to: targetReferencePath, committingWith: beforeFirstChange)
+		}
+	}
+
+	var receiptLayout: VaultMoveReceipt.Layout {
+		return .c9r
+	}
+
+	func physicalReferencePath(_ referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) -> CloudPath {
+		return decorator.shortening?.shortenedNameCache.getShortenedPath(referencePath).cloudPath ?? referencePath
+	}
+
+	func physicalDirFilePath(ofPhysicalReference referencePath: CloudPath) -> CloudPath {
+		return referencePath.appendingDirFileComponent()
+	}
+
+	/// The provider below moves a `.c9s` to a `.c9s` whole, so a `dir.c9r` in the source, e.g., of a folder that the caller took for a file, would be copied.
+	func fileMoveCopiesDirReference(from sourceCiphertextPath: CloudPath, to targetCiphertextPath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool {
+		guard let shortenedNameCache = decorator.shortening?.shortenedNameCache, case let .c9sDirectory(sourceC9SDir) = shortenedNameCache.getShortenedPath(sourceCiphertextPath), case .c9sDirectory = shortenedNameCache.getShortenedPath(targetCiphertextPath) else {
+			return false
+		}
+		do {
+			_ = try await decorator.physicalProvider.downloadDirFile(at: sourceC9SDir.cloudPath.appendingDirFileComponent(), refusingAlias: true)
+			return true
+		} catch CloudProviderError.itemNotFound {
+			return false
+		} catch VaultFormatError.invalidDirectoryReference {
+			// A dir file that exists, e.g., an oversized one, is copied as well.
+			return true
+		}
+	}
+
+	/// The `name.c9s` of a `.c9s` is read from the cloud, not from the name cache, because a copy of a `.c9s` carries the source's `name.c9s` until the move rewrites it.
+	func isUsableReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool {
+		let c9sName = referencePath.lastPathComponent
+		guard c9sName.hasUTF8Suffix(".c9s") else {
+			return true
+		}
+		guard let shortenedNameCache = decorator.shortening?.shortenedNameCache else {
+			return false
+		}
+		do {
+			return try await shortenedNameCache.restores(c9sName, fromNameFile: decorator.physicalProvider.downloadNameFile(at: referencePath.appendingNameFileComponent()))
+		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch, VaultFormatError.invalidNameFile {
+			return false
+		}
+	}
+
+	/// The `.c9r` or `.c9s` stays whole if it holds another item than a `name.c9s` file, e.g., the `contents.c9r` of a shortened file that uses the name now. Its listing spans every page, because on S3 the folder's marker can fill a page of its own. It stops at the first page with another item, so a folder of many items is never held in memory whole.
+	func deleteSourceReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws {
+		try await decorator.physicalProvider.deleteFile(at: referencePath.appendingDirFileComponent())
+		// The dir file is gone, so a later cleanup would find no reference and leave the folder. The folder is therefore removed even if the task is cancelled. A folder that stays holds no reference.
+		try await withoutCancellation {
+			var pageToken: String?
+			repeat {
+				guard let page = try? await decorator.physicalProvider.fetchItemList(forFolderAt: referencePath, withPageToken: pageToken), page.items.allSatisfy(isNameFile) else {
+					return
+				}
+				pageToken = page.nextPageToken
+			} while pageToken != nil
+			try? await decorator.physicalProvider.deleteFolder(at: referencePath)
+		}
 	}
 
 	func ciphertextItem(named ciphertextName: String, itemType: CloudItemType) throws -> (baseName: String, itemType: CloudItemType) {

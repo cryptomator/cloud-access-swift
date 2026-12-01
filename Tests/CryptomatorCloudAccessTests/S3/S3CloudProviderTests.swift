@@ -870,6 +870,64 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		// MARK: - Commit Point
+
+		/// The hook runs once every check passed, when only the copy and the delete are left.
+		@Test(arguments: [false, true])
+		func moveCallsHookAfterChecksBeforeCopy(isFolder: Bool) async throws {
+			let remainingAtHook = OSAllocatedUnfairLock(initialState: [Int]())
+			let hook: MoveCommitHook = {
+				remainingAtHook.withLock { $0.append(URLProtocolMock.requestHandler.count) }
+			}
+			if isFolder {
+				URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"]) + [URLProtocolMock.handler(body: S3MockResponse.copyObjectResult), URLProtocolMock.handler(body: "<DeleteResult/>")]
+				try await provider.moveFolder(from: CloudPath("/folder"), to: CloudPath("/target"), beforeFirstChange: hook)
+			} else {
+				URLProtocolMock.requestHandler = S3CloudProviderTests.fileMoveChecksAndCopy() + [URLProtocolMock.handler(statusCode: 204)]
+				try await provider.moveFile(from: CloudPath("/a.txt"), to: CloudPath("/b.txt"), beforeFirstChange: hook)
+			}
+			#expect(remainingAtHook.withLock { $0 } == [2])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func moveOntoExistingTargetDoesNotCallHook() async throws {
+			let hookCalls = OSAllocatedUnfairLock(initialState: 0)
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.listing(of: "a.txt", keys: ["a.txt"]), S3CloudProviderTests.listing(of: "b.txt", keys: ["b.txt"])]
+			await #expect(throws: CloudProviderError.itemAlreadyExists) {
+				try await provider.moveFile(from: CloudPath("/a.txt"), to: CloudPath("/b.txt"), beforeFirstChange: { hookCalls.withLock { $0 += 1 } })
+			}
+			#expect(hookCalls.withLock { $0 } == 0)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func throwingHookSendsNoCopy() async throws {
+			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"]) + [URLProtocolMock.handler(body: S3MockResponse.copyObjectResult)]
+			await #expect(throws: HookError()) {
+				try await provider.moveFolder(from: CloudPath("/folder"), to: CloudPath("/target"), beforeFirstChange: { throw HookError() })
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// The vault decorator's `onCommit` error crosses S3's error conversion unchanged, which would map it to `noInternetConnection`.
+		@Test
+		func vaultMoveRethrowsOnCommitErrorUnconverted() async throws {
+			let root = "vault/d/AA/\(String(repeating: "A", count: 30))"
+			let decorator = try VaultFormat7ProviderDecorator(provider: provider, vaultPath: CloudPath("/vault"), cryptor: CryptorMock.vaultFormat7())
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "\(root)/dir1.c9r/dir.c9r", keys: ["\(root)/dir1.c9r/dir.c9r"]),
+				URLProtocolMock.handler(body: "dir1-id"),
+				S3CloudProviderTests.listing(of: "\(root)/", keys: ["\(root)/"]),
+				S3CloudProviderTests.listing(of: "\(root)/dir1.c9r/", recursive: true, keys: ["\(root)/dir1.c9r/dir.c9r"]),
+				S3CloudProviderTests.listing(of: "\(root)/dir2.c9r")
+			]
+			await #expect(throws: URLError(.notConnectedToInternet)) {
+				try await decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2")) { _ in throw URLError(.notConnectedToInternet) }
+			}
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Mutation Checks
 
 		/// A folder is judged by a listing of its prefix, and a file by a listing of its key. A source folder whose prefix holds nothing is then looked up by its key.
@@ -1477,6 +1535,8 @@ extension UnitTests {
 		}
 	}
 }
+
+private struct HookError: Error, Equatable {}
 
 /// A mutation whose task the handler of one of its requests cancels.
 private struct CancelledMutationCase {

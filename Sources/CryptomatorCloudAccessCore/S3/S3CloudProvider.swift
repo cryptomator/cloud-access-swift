@@ -8,7 +8,7 @@
 
 import Foundation
 
-public final class S3CloudProvider: CloudProvider {
+public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 	private let client: S3Client
 	private let copyUtility: S3CopyTaskUtility
 	private let maxPageSize: Int
@@ -205,6 +205,17 @@ public final class S3CloudProvider: CloudProvider {
 	/// Checks the target's parent, then the source, then the target, so that a missing source throws `parentFolderDoesNotExist` into a missing parent and `itemNotFound` onto an existing target.
 	@concurrent
 	public func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await moveFile(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: {})
+	}
+
+	/// Checks the target's parent, then the source, then the target, so that a missing source throws `parentFolderDoesNotExist` into a missing parent and `itemNotFound` onto an existing target.
+	@concurrent
+	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await moveFolder(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: {})
+	}
+
+	@concurrent
+	func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: @escaping MoveCommitHook) async throws {
 		try Task.checkCancellation()
 		try await perform("moveFile(from: \(sourceCloudPath.path), to: \(targetCloudPath.path))") {
 			try sourceCloudPath.checkAsSource()
@@ -217,6 +228,7 @@ public final class S3CloudProvider: CloudProvider {
 			let targetKey = getKey(for: targetCloudPath)
 			let copyRequest = S3CopyRequest(sourceKey: sourceKey, targetKey: targetKey, itemSize: itemSize)
 			try Task.checkCancellation()
+			try await beforeFirstChange()
 			try await withoutCancellation {
 				try await self.copyUtility.copy(copyRequest)
 				if try await self.isDeletionRefused(self.client.deleteObject(key: sourceKey)) {
@@ -227,9 +239,8 @@ public final class S3CloudProvider: CloudProvider {
 		}
 	}
 
-	/// Checks the target's parent, then the source, then the target, so that a missing source throws `parentFolderDoesNotExist` into a missing parent and `itemNotFound` onto an existing target.
 	@concurrent
-	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, beforeFirstChange: @escaping MoveCommitHook) async throws {
 		try Task.checkCancellation()
 		try await perform("moveFolder(from: \(sourceCloudPath.path), to: \(targetCloudPath.path))") {
 			try sourceCloudPath.checkAsSource()
@@ -238,6 +249,7 @@ public final class S3CloudProvider: CloudProvider {
 			let firstPage = try await requireFolder(at: sourceCloudPath)
 			try await assertItemDoesNotExist(at: targetCloudPath)
 			try Task.checkCancellation()
+			try await beforeFirstChange()
 			try await withoutCancellation {
 				try await self.moveFolderAfterCheck(from: sourceCloudPath, to: targetCloudPath, firstPage: firstPage)
 			}

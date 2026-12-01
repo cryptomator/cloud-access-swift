@@ -51,6 +51,14 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		@Test
+		func verifyClientThrowsUntrustedCertificateForUntrustedServerCertificate() async {
+			URLProtocolMock.requestHandler.append({ _ in throw URLError(.serverCertificateUntrusted) })
+
+			await #expect(throws: WebDAVAuthenticatorError.untrustedCertificate) { try await WebDAVAuthenticator.verifyClient(client: client) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Internal
 
 		private func getTestData(forResource name: String, withExtension ext: String) throws -> Data {

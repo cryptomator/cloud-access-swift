@@ -28,8 +28,7 @@ public enum WebDAVAuthenticator {
 			try await checkServerCompatibility(client: client)
 			try await tryAuthenticatedRequest(client: client)
 		} catch {
-			let nsError = error as NSError
-			if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorServerCertificateUntrusted {
+			if (error as? URLError)?.code == .serverCertificateUntrusted {
 				throw WebDAVAuthenticatorError.untrustedCertificate
 			} else {
 				throw error

@@ -8,7 +8,7 @@
 #
 # Environment:
 #   DERIVED_DATA_PATH  DerivedData of `xcodebuild build-for-testing -scheme CryptomatorCloudAccess-Package` (default: Xcode's default)
-#   DEVICE             Simulator name (default: iPhone 17)
+#   DEVICE             Simulator name (default: iPhone 18 Pro)
 #   BACKENDS           INTEGRATION_BACKENDS filter, e.g. `pcloud,s3-vf8` (default: all backends, ignored with --only)
 #
 # --only runs just the tests of a still-failing.txt of an earlier run, on the backends it lists. Each of its lines is
@@ -17,7 +17,7 @@
 
 set -uo pipefail
 
-DEVICE="${DEVICE:-iPhone 17}"
+DEVICE="${DEVICE:-iPhone 18 Pro}"
 BACKENDS="${BACKENDS:-}"
 OUTPUT_DIR="integration-output"
 STILL_FAILING_FILE="$OUTPUT_DIR/still-failing.txt"

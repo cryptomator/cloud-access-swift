@@ -20,7 +20,7 @@ jobs:
     runs-on: xcode-27
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17'
+      DEVICE: 'iPhone 18 Pro'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
       actions: read # Required for downloading the still-failing tests of the previous attempt
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17'
+      DEVICE: 'iPhone 18 Pro'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

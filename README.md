@@ -554,7 +554,7 @@ chmod +x .git/hooks/pre-commit
 CI fails on any compiler warning in the package's own targets, deprecations included, so use a `// TODO:` comment instead of `#warning`. To check a change the same way locally, run:
 
 ```sh
-CLOUD_ACCESS_WARNINGS_AS_ERRORS=1 xcodebuild clean build-for-testing -scheme CryptomatorCloudAccess-Package -destination 'name=iPhone 17'
+CLOUD_ACCESS_WARNINGS_AS_ERRORS=1 xcodebuild clean build-for-testing -scheme CryptomatorCloudAccess-Package -destination 'name=iPhone 18 Pro'
 ```
 
 Keep `clean`, because an incremental build doesn't recompile when the variable changes. Set the variable on that command only, not exported for the shell, because an app you build from the same shell would otherwise compile this package with warnings as errors too.

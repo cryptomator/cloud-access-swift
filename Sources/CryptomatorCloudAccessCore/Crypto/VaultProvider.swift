@@ -39,6 +39,7 @@ public protocol VaultProvider: CloudProvider {
 	 - A crash after the receipt is persisted and before the first copy, or S3 refusing the first copy, leaves a receipt that resolves only once the source no longer names the moved directory.
 	 - A receipt whose move never copied resolves once a retry of the move succeeds. Retry the move only if the receipt's target hasn't been moved on since. The cleanup answers `.unresolved` for such a receipt too, and a retry would move its leftover and resolve the receipt while a second reference to the moved directory remains.
 	 - While the target names the moved directory but isn't usable, the cleanup stays unresolved, whatever the source names. This happens, e.g., after a partial copy or once another client's file of the same long name joined its `.c9s`.
+	 - While the source and the target name the same directory other than the moved one, two references to that directory remain, so the cleanup stays unresolved until one of them no longer names it.
 	 - Two receipts in opposite directions whose cleanups overlap, on one device or on two, can each delete the other's target.
 	 - A copy of the vault shares its receipts, so keep the account and the vault path with each receipt.
 	 - A receipt whose target was moved again stays unresolved while its source still names the moved directory.
@@ -46,7 +47,7 @@ public protocol VaultProvider: CloudProvider {
 	 - If another client vacates and refills the source's name between the cleanup's last read and its delete, the cleanup can delete the new folder's reference. The folder's content stays, but the folder is no longer listed. An item that another client adds to the source's `.c9r` or `.c9s` folder between the cleanup's listing of it and its removal is deleted with it, e.g., a shortened file's content.
 	 - If another device replaced the source between the move's read of its dir file and the copy, the cleanup can miss the copied reference.
 
-	 - Returns: `.resolved` once no reference at the receipt's source names the moved directory and no unusable target still names it, `.unresolved` otherwise.
+	 - Returns: `.resolved` once no reference at the receipt's source names the moved directory, unless a target that isn't usable names it or the source and the target name the same directory other than the moved one. `.unresolved` otherwise.
 	 - Throws: A failed read or delete, apart from a missing item or a refused delete. `CancellationError` if the task is cancelled before the delete is sent. An error after the delete was sent can follow a delete that S3 applied, and the receipt stays valid for a later cleanup.
 	 */
 	@concurrent
@@ -57,7 +58,7 @@ public protocol VaultProvider: CloudProvider {
 public enum VaultMoveCleanupResult: Sendable {
 	/// No reference at the receipt's source names the moved directory any more. This doesn't mean that the vault holds no other duplicate reference, see the known limits of `VaultProvider.cleanupMoveSource(_:)`.
 	case resolved
-	/// A reference at the receipt's source, or a target that isn't usable, may still name the moved directory, so keep folder deletes locked and run the cleanup again later.
+	/// A reference at the receipt's source or a target that isn't usable may still name the moved directory, or the source and the target name the same directory other than the moved one. Keep folder deletes locked and run the cleanup again later.
 	case unresolved
 }
 

@@ -328,6 +328,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			}
 			return try await deleteSourceReference(at: sourceReferencePath, of: receipt.dirId)
 		case let otherDirId? where targetDirId == otherDirId:
+			// Two references to that directory remain, so folder deletes stay locked.
 			return .unresolved
 		default:
 			break

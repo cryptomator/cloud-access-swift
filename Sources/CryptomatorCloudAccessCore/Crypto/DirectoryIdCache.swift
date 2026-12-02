@@ -222,7 +222,7 @@ final class DirectoryIdCache: Sendable {
 		}
 	}
 
-	/// Caches a moved folder's dir ID at the target, as `addOrUpdate(_:dirId:unlessInvalidatedSince:)` does, and then invalidates the source, in one write, so that the move's own invalidation can't refuse its write. A `nil` dir ID only invalidates the source.
+	/// Caches a moved folder's dir ID at the target, as `addOrUpdate(_:dirId:unlessInvalidatedSince:)` does, and then invalidates the source, in one write, so that the move's own invalidation can't refuse its write. A `nil` dir ID only invalidates the source. Pass a dir ID known before the move, because caching a path that held no dir ID doesn't advance the generation, so the source's cache entry can change after the move without refusing this write.
 	func commitMove(from cleartextSourceCloudPath: CloudPath, to cleartextTargetCloudPath: CloudPath, dirId: Data?, unlessInvalidatedSince mark: Int) throws {
 		try inMemoryDB.write { db in
 			if let dirId {

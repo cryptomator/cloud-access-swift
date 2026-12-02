@@ -765,6 +765,18 @@ extension UnitTests {
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 		}
 
+		/// A folder created at the uncached source once the move took effect caches its own dir ID there, which the move must not cache for its target. Over a cached source, that write would replace a dir ID and advance the generation, which refuses the target's write anyway.
+		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
+		func moveFolderLeavesTargetUncachedDespiteFolderCreatedAtSource(format: VaultTestFormat, stacking: Stacking) async throws {
+			let fixture = try format.makeFixture(stacking: stacking)
+			let dirIdCache = fixture.dirIdCache
+			fixture.provider.mutationHook = {
+				#expect(throws: Never.self) { try dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("created-id".utf8)) }
+			}
+			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"))
+			#expect(try dirIdCache.get(CloudPath("/Directory 2")) == nil)
+		}
+
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
 		func throwsCancellationErrorInCancelledTask(format: VaultTestFormat, stacking: Stacking) async throws {
 			let fixture = try format.makeFixture(stacking: stacking)

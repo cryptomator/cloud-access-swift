@@ -236,11 +236,13 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		let targetReferencePath = try layout.folderReferencePath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
 		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
 		let sourceReferencePath = try layout.folderReferencePath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
+		// Read before the move, because once the move took effect, a folder created at the source caches its own dir ID there, which the target must not get.
+		let cachedSourceDirId = try dirIdCache.get(cleartextSourceCloudPath)
 		try Task.checkCancellation()
 		try await completingMove {
 			try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: nil, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 		} finalize: {
-			try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: dirIdCache.get(cleartextSourceCloudPath), unlessInvalidatedSince: invalidationGeneration)
+			try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: cachedSourceDirId, unlessInvalidatedSince: invalidationGeneration)
 		}
 	}
 

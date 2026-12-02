@@ -27,7 +27,10 @@ public final class PCloudCloudProvider: CloudProvider {
 	let directoryContentCache: DirectoryContentCache
 	let tmpDirURL: URL
 
-	/// - Parameter maxPageSize: The maximum number of items on a page of a folder listing. pCloud lists a folder in one response, whose items the provider saves on disk and returns page by page.
+	/**
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. pCloud lists a folder in one response, whose items the provider saves on disk and returns page by page.
+	 - Throws: An error of the file system or of SQLite if the provider can't create its caches in the temporary folder, e.g., when the disk is full.
+	 */
 	public convenience init(credential: PCloudCredential, maxPageSize: Int = .max) throws {
 		try self.init(client: .foreground(tokenSource: credential.tokenSource), maxPageSize: maxPageSize)
 	}
@@ -38,6 +41,7 @@ public final class PCloudCloudProvider: CloudProvider {
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. pCloud lists a folder in one response, whose items the provider saves on disk and returns page by page.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
+	 - Throws: An error of the file system or of SQLite if the provider can't create its caches in the temporary folder, e.g., when the disk is full.
 	 */
 	public static func withBackgroundSession(credential: PCloudCredential, maxPageSize: Int = .max, sessionIdentifier: String, sharedContainerIdentifier: String?) throws -> PCloudCloudProvider {
 		return try PCloudCloudProvider(client: .background(tokenSource: credential.tokenSource, sessionIdentifier: sessionIdentifier, sharedContainerIdentifier: sharedContainerIdentifier), maxPageSize: maxPageSize)

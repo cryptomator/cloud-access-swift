@@ -27,7 +27,10 @@ public final class BoxCloudProvider: CloudProvider {
 		self.chunkedUploadThreshold = chunkedUploadThreshold
 	}
 
-	/// - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A lookup of an item by name pages through its folder in pages of this size, so a smaller value costs more requests in a large folder.
+	/**
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A lookup of an item by name pages through its folder in pages of this size, so a smaller value costs more requests in a large folder.
+	 - Throws: An error of the file system or of SQLite if the provider can't create its cache in the temporary folder, e.g., when the disk is full.
+	 */
 	public convenience init(credential: BoxCredential, maxPageSize: Int = .max) throws {
 		try self.init(client: .foreground(tokenSource: credential.tokenSource), maxPageSize: maxPageSize)
 	}
@@ -38,6 +41,7 @@ public final class BoxCloudProvider: CloudProvider {
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A lookup of an item by name pages through its folder in pages of this size, so a smaller value costs more requests in a large folder.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
+	 - Throws: An error of the file system or of SQLite if the provider can't create its cache in the temporary folder, e.g., when the disk is full.
 	 */
 	public static func withBackgroundSession(credential: BoxCredential, maxPageSize: Int = .max, sessionIdentifier: String, sharedContainerIdentifier: String?) throws -> BoxCloudProvider {
 		return try BoxCloudProvider(client: .background(tokenSource: credential.tokenSource, sessionIdentifier: sessionIdentifier, sharedContainerIdentifier: sharedContainerIdentifier), maxPageSize: maxPageSize)

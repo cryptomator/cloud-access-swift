@@ -34,6 +34,11 @@ public final class MicrosoftGraphCredential: @unchecked Sendable {
 		self.clientApplication = clientApplication
 	}
 
+	/**
+	 Returns the account's username from the MSAL application's cache, without a request.
+
+	 - Throws: `MicrosoftGraphCredentialError.noUsername` if the account has no username, and otherwise what MSAL's account lookup throws.
+	 */
 	@MainActor
 	public func getUsername() throws -> String {
 		let account = try clientApplication.account(forIdentifier: identifier)

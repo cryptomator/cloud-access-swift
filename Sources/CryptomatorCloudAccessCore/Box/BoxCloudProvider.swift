@@ -27,6 +27,7 @@ public final class BoxCloudProvider: CloudProvider {
 		self.chunkedUploadThreshold = chunkedUploadThreshold
 	}
 
+	/// - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A lookup of an item by name pages through its folder in pages of this size, so a smaller value costs more requests in a large folder.
 	public convenience init(credential: BoxCredential, maxPageSize: Int = .max) throws {
 		try self.init(client: .foreground(tokenSource: credential.tokenSource), maxPageSize: maxPageSize)
 	}
@@ -34,6 +35,7 @@ public final class BoxCloudProvider: CloudProvider {
 	/**
 	 Creates a Box provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on a foreground URL session.
 
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A lookup of an item by name pages through its folder in pages of this size, so a smaller value costs more requests in a large folder.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
 	 */

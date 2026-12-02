@@ -33,6 +33,7 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 	/**
 	 Creates an S3 provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on a foreground URL session.
 
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A folder's marker object counts toward the page size, so the page that holds it has one item fewer.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
 	 - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host.
@@ -41,7 +42,10 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		return try S3CloudProvider(client: .background(credential: credential, sessionIdentifier: sessionIdentifier, sharedContainerIdentifier: sharedContainerIdentifier), maxPageSize: maxPageSize)
 	}
 
-	/// - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host.
+	/**
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing, capped at 1000. A folder's marker object counts toward the page size, so the page that holds it has one item fewer.
+	 - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host.
+	 */
 	public convenience init(credential: S3Credential, maxPageSize: Int = .max) throws {
 		try self.init(client: .foreground(credential: credential), maxPageSize: maxPageSize)
 	}

@@ -32,6 +32,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 	let directoryContentCache: DirectoryContentCache
 	private let tmpDirURL: URL
 
+	/// - Parameter maxPageSize: The maximum number of items on a page of a folder listing. WebDAV lists a folder in one response, whose items the provider saves on disk and returns page by page.
 	public convenience init(credential: WebDAVCredential, maxPageSize: Int = .max) throws {
 		try self.init(client: WebDAVClient(credential: credential), maxPageSize: maxPageSize)
 	}
@@ -39,6 +40,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 	/**
 	 Creates a WebDAV provider whose file downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests, including streamed folder listings, run on a foreground URL session.
 
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. WebDAV lists a folder in one response, whose items the provider saves on disk and returns page by page.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
 	 */

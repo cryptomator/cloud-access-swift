@@ -337,9 +337,9 @@ extension UnitTests {
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == (names.expected == .resolved ? nil : Data("dir1-id".utf8)))
 		}
 
-		/// A shortened target whose name file doesn't restore its name isn't usable, even if the name cache knows the right name. It still names the moved directory, so the cleanup stays unresolved also once the source is gone.
-		@Test(arguments: VaultTestFormat.allCases, [false, true])
-		func cleanupWithUnusableShortenedTargetStaysUnresolved(format: VaultTestFormat, sourceIsGone: Bool) async throws {
+		/// A shortened target whose name file doesn't restore its name isn't usable, even if the name cache knows the right name. It still names the moved directory, so the cleanup stays unresolved whatever the source names.
+		@Test(arguments: VaultTestFormat.allCases, ["dir1-id", nil, "other-id"] as [String?])
+		func cleanupWithUnusableShortenedTargetStaysUnresolved(format: VaultTestFormat, sourceDirId: String?) async throws {
 			for nameFile in [TargetNameFile.content(Data("dir1".utf8)), .missing, .content(Data(count: vaultNameFileMaxLength + 1)), .folder] {
 				let (fixture, receipt) = try await moveWithReceipt(format: format, from: "/Directory 1", to: "/Directory 4 (Long)")
 				let nameFilePath = nameFilePath(of: receipt.targetReference, format: format)
@@ -352,9 +352,7 @@ extension UnitTests {
 				case .folder:
 					try await fixture.provider.createFolder(at: nameFilePath)
 				}
-				if sourceIsGone {
-					try await rewriteDirFile(of: receipt.sourceReference, to: nil, in: fixture, format: format)
-				}
+				try await rewriteDirFile(of: receipt.sourceReference, to: sourceDirId, in: fixture, format: format)
 				let deletedBefore = fixture.provider.deleted
 				#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 				#expect(fixture.provider.deleted == deletedBefore)
@@ -580,17 +578,15 @@ extension UnitTests {
 			#expect(fixture.provider.deleted == deletedBefore)
 		}
 
-		/// A shortened target, or a shortened ancestor, that also holds a `contents.c9r` or `symlink.c9r` may list as a file or a symlink, so the cleanup stays unresolved. Such a target still names the moved directory, so it does so also once the source is gone. One item per page puts `symlink.c9r` on a later page than `dir.c9r`, so every page is read.
+		/// A shortened target, or a shortened ancestor, that also holds a `contents.c9r` or `symlink.c9r` may list as a file or a symlink, so the cleanup stays unresolved. Such a target still names the moved directory, so it does so whatever the source names. One item per page puts `symlink.c9r` on a later page than `dir.c9r`, so every page is read.
 		@Test(arguments: ["/Directory 4 (Long)", "/Directory 3 (Long)/Directory 2"], ["contents.c9r", "symlink.c9r"])
 		func cleanupThroughShortenedNameWithOtherItemFileStaysUnresolved(target: String, itemFile: String) async throws {
 			let format = VaultTestFormat.vf7
-			for sourceIsGone in [false, true] where !sourceIsGone || target == "/Directory 4 (Long)" {
+			for sourceDirId in ["dir1-id", nil, "other-id"] as [String?] where sourceDirId == "dir1-id" || target == "/Directory 4 (Long)" {
 				let (fixture, receipt) = try await moveWithReceipt(format: format, to: target, maxPageSize: 1)
 				let c9sPath = format.physicalPath(receipt.targetAncestors.last?.reference ?? receipt.targetReference)
 				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), replaceExisting: false)
-				if sourceIsGone {
-					try await rewriteDirFile(of: receipt.sourceReference, to: nil, in: fixture, format: format)
-				}
+				try await rewriteDirFile(of: receipt.sourceReference, to: sourceDirId, in: fixture, format: format)
 				let deletedBefore = fixture.provider.deleted
 				#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 				#expect(fixture.provider.deleted == deletedBefore)

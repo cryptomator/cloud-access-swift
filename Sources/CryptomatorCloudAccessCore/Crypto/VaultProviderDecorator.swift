@@ -312,29 +312,25 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		let isTargetReachable = try await isReachable(targetReferencePath, through: receipt.targetAncestors, excluding: receipt.dirId)
 		try Task.checkCancellation()
 		let targetDirId = try await physicalDirId(ofReference: targetReferencePath)
-		var isTargetUsable = false
-		if targetDirId == receipt.dirId {
-			isTargetUsable = try await layout.isUsableReference(atPhysical: targetReferencePath, in: self)
+		// A target that names the moved directory but isn't usable, e.g., after a partial copy, still refers to it, whatever the source names.
+		if targetDirId == receipt.dirId, try await !layout.isUsableReference(atPhysical: targetReferencePath, in: self) {
+			return .unresolved
 		}
 		try Task.checkCancellation()
 		// The source is read last, so that a source that still names the moved directory is deleted only after the target was confirmed.
 		let sourceDirId = try await physicalDirId(ofReference: sourceReferencePath)
 		try Task.checkCancellation()
 		switch sourceDirId {
-		case nil:
-			// A target that names the moved directory but isn't usable, e.g., after a partial copy, still refers to it.
-			if targetDirId == receipt.dirId, !isTargetUsable {
-				return .unresolved
-			}
 		case receipt.dirId:
-			guard isTargetUsable, isTargetReachable else {
+			// A target that names the moved directory is usable by now.
+			guard targetDirId == receipt.dirId, isTargetReachable else {
 				return .unresolved
 			}
 			return try await deleteSourceReference(at: sourceReferencePath, of: receipt.dirId)
-		case let otherDirId?:
-			if targetDirId == otherDirId {
-				return .unresolved
-			}
+		case let otherDirId? where targetDirId == otherDirId:
+			return .unresolved
+		default:
+			break
 		}
 		try dirIdCache.invalidate(dirId: receipt.dirId)
 		return .resolved

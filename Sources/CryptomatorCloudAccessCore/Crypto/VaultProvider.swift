@@ -31,14 +31,14 @@ public protocol VaultProvider: CloudProvider {
 	/**
 	 Deletes the reference that a move left at its source, if the move's target is verified to refer to the moved folder's directory.
 
-	 It reads the target's dir IDs from the root down, then the target's reference, then the source's reference last. It deletes the source's dir file only if both references name the moved directory, the target's reference is usable and the target's ancestors still lead to it. A reference is usable if a listing shows it as a folder under its name: a shortened name's name file, VF6's under `m/` or VF7/VF8's `name.c9s`, holds a name that shortens to it, and a VF7/VF8 `.c9s` holds no `contents.c9r` or `symlink.c9r`. The ancestors are checked the same way. It then removes the source's `.c9r` or `.c9s` folder if that holds nothing else but its `name.c9s`, ignoring a failure of that removal. It never deletes anything in a folder's directory or under `m/`. Run the cleanups of a vault one at a time, through the vault provider that serves the vault's operations.
+	 It reads the target's dir IDs from the root down, then the target's reference, then the source's reference last. It skips the source if the target names the moved directory but isn't usable. It deletes the source's dir file only if both references name the moved directory, the target's reference is usable and the target's ancestors still lead to it. A reference is usable if a listing shows it as a folder under its name: a shortened name's name file, VF6's under `m/` or VF7/VF8's `name.c9s`, holds a name that shortens to it, and a VF7/VF8 `.c9s` holds no `contents.c9r` or `symlink.c9r`. The ancestors are checked the same way. It then removes the source's `.c9r` or `.c9s` folder if that holds nothing else but its `name.c9s`, ignoring a failure of that removal. It never deletes anything in a folder's directory or under `m/`. Run the cleanups of a vault one at a time, through the vault provider that serves the vault's operations.
 
 	 It costs four to six requests on S3 to decide, about two per folder level of the target's parent, and one per page to list each VF7/VF8 `.c9s` among the target and its ancestors. It costs two more when it deletes the dir file, then one per page to list a `.c9r` or `.c9s` folder that held it (one more if nothing is left in it), and two more if it removes that folder. On any other storage, and for a receipt of another vault or vault format, it sends no request.
 
 	 Known limits:
 	 - A crash after the receipt is persisted and before the first copy, or S3 refusing the first copy, leaves a receipt that resolves only once the source no longer names the moved directory.
 	 - A receipt whose move never copied resolves once a retry of the move succeeds. Retry the move only if the receipt's target hasn't been moved on since. The cleanup answers `.unresolved` for such a receipt too, and a retry would move its leftover and resolve the receipt while a second reference to the moved directory remains.
-	 - While the target names the moved directory but isn't usable, e.g., after a partial copy or once another client's file of the same long name joined its `.c9s`, the cleanup stays unresolved, also once the source is gone.
+	 - While the target names the moved directory but isn't usable, the cleanup stays unresolved, whatever the source names. This happens, e.g., after a partial copy or once another client's file of the same long name joined its `.c9s`.
 	 - Two receipts in opposite directions whose cleanups overlap, on one device or on two, can each delete the other's target.
 	 - A copy of the vault shares its receipts, so keep the account and the vault path with each receipt.
 	 - A receipt whose target was moved again stays unresolved while its source still names the moved directory.
@@ -46,7 +46,7 @@ public protocol VaultProvider: CloudProvider {
 	 - If another client vacates and refills the source's name between the cleanup's last read and its delete, the cleanup can delete the new folder's reference. The folder's content stays, but the folder is no longer listed. An item that another client adds to the source's `.c9r` or `.c9s` folder between the cleanup's listing of it and its removal is deleted with it, e.g., a shortened file's content.
 	 - If another device replaced the source between the move's read of its dir file and the copy, the cleanup can miss the copied reference.
 
-	 - Returns: `.resolved` once no reference at the receipt's source names the moved directory, `.unresolved` otherwise.
+	 - Returns: `.resolved` once no reference at the receipt's source names the moved directory and no unusable target still names it, `.unresolved` otherwise.
 	 - Throws: A failed read or delete, apart from a missing item or a refused delete. `CancellationError` if the task is cancelled before the delete is sent. An error after the delete was sent can follow a delete that S3 applied, and the receipt stays valid for a later cleanup.
 	 */
 	@concurrent
@@ -57,7 +57,7 @@ public protocol VaultProvider: CloudProvider {
 public enum VaultMoveCleanupResult: Sendable {
 	/// No reference at the receipt's source names the moved directory any more. This doesn't mean that the vault holds no other duplicate reference, see the known limits of `VaultProvider.cleanupMoveSource(_:)`.
 	case resolved
-	/// A reference at the receipt's source may still name the moved directory, so keep folder deletes locked and run the cleanup again later.
+	/// A reference at the receipt's source, or a target that isn't usable, may still name the moved directory, so keep folder deletes locked and run the cleanup again later.
 	case unresolved
 }
 

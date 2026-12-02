@@ -1,14 +1,23 @@
 import os
+import re
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from retry_log import retry_lines
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+TEST_RUNNER = "Tests/CryptomatorCloudAccessIntegrationTests/Support/IntegrationTestRunner.swift"
+SWIFT_INTERPOLATION = re.compile(r"\\\(([^)]*)\)")
+
 
 class RetryLinesTests(unittest.TestCase):
     def test_retry_of_test_runner_is_listed(self):
-        log = "[integration-retry] deleteFile(backend:) pcloud-vf8 attempt 1: noInternetConnection\n"
+        with open(os.path.join(REPO_ROOT, TEST_RUNNER)) as file:
+            literals = re.findall(r'^\s*print\("(\[integration-retry\] .*)"\)$', file.read(), re.MULTILINE)
+        self.assertEqual(1, len(literals))
+        sample_by_expression = {'Test.current?.name ?? "-"': "deleteFile(backend:)", "token": "pcloud-vf8", "attemptNumber": "1", "error": "noInternetConnection"}
+        log = SWIFT_INTERPOLATION.sub(lambda match: sample_by_expression[match.group(1)], literals[0]) + "\n"
         self.assertEqual(["- pass1: `deleteFile(backend:)` `pcloud-vf8` attempt 1: noInternetConnection"], retry_lines(log, "pass1"))
 
     def test_message_ends_at_backslash_and_double_quote(self):

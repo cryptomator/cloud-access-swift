@@ -966,6 +966,25 @@ extension UnitTests {
 			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try S3CloudProvider(client: .mocked(), maxPageSize: .max) }
 		}
 
+		/// A folder move into its own descendant would copy its keys into the prefix that it is still listing.
+		@Test
+		func moveFolderIntoItsOwnDescendantThrowsWithoutRequest() async throws {
+			let cases = [
+				MutationGuardCase(name: "moveFolder into its child", responses: [], expected: .invalidPath) { try await $0.moveFolder(from: CloudPath("/f"), to: CloudPath("/f/sub")) },
+				MutationGuardCase(name: "moveFolder into its grandchild", responses: [], expected: .invalidPath) { try await $0.moveFolder(from: CloudPath("/f"), to: CloudPath("/f/a/b")) }
+			]
+			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try S3CloudProvider(client: .mocked(), maxPageSize: .max) }
+		}
+
+		/// The target is the source itself, not below it, so the move is refused like any move onto an existing item.
+		@Test
+		func moveFolderOntoItselfThrowsItemAlreadyExists() async throws {
+			let cases = [
+				MutationGuardCase(name: "moveFolder onto itself", responses: [S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/x"]), S3CloudProviderTests.listing(of: "f", commonPrefixes: ["f/"])], expected: .itemAlreadyExists) { try await $0.moveFolder(from: CloudPath("/f"), to: CloudPath("/f")) }
+			]
+			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try S3CloudProvider(client: .mocked(), maxPageSize: .max) }
+		}
+
 		/// Each path maps to a key: one that no listing shows (`..`, `a/../b`) or, for a relative path, the key of its absolute spelling.
 		@Test
 		func unresolvablePathsThrowWithoutRequest() async throws {
@@ -1050,21 +1069,22 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
-		@Test
-		func moveFolderOfKeyThatIsAlsoPrefixMovesOnlyPrefix() async throws {
+		/// A target that shares the source's name (`ab` beside `a`) starts with the source's key but not with its prefix, so it lies beside the source, not below it.
+		@Test(arguments: ["b", "ab"])
+		func moveFolderOfKeyThatIsAlsoPrefixMovesOnlyPrefix(target: String) async throws {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "a/", recursive: true, keys: ["a/x"]),
-				S3CloudProviderTests.listing(of: "b"),
+				S3CloudProviderTests.listing(of: target),
 				S3CloudProviderTests.copyObject(requests),
 				URLProtocolMock.handler(body: "<DeleteResult/>", onRequest: requests.record)
 			]
 
-			try await provider.moveFolder(from: CloudPath("/a"), to: CloudPath("/b"))
+			try await provider.moveFolder(from: CloudPath("/a"), to: CloudPath("/\(target)"))
 
 			let sent = requests.requests
-			#expect(sent.map(\.httpMethod) == ["PUT", "POST"])
-			#expect(S3CloudProviderTests.copySources(of: sent[0 ... 0]) == ["/exampleBucket/b/x": "exampleBucket/a/x"])
+			try #require(sent.map(\.httpMethod) == ["PUT", "POST"])
+			#expect(S3CloudProviderTests.copySources(of: sent[0 ... 0]) == ["/exampleBucket/\(target)/x": "exampleBucket/a/x"])
 			#expect(S3CloudProviderTests.deletedKeys(of: sent[1]) == ["a/x"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}

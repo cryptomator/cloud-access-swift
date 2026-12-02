@@ -208,7 +208,7 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		try await moveFile(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: {})
 	}
 
-	/// Checks the target's parent, then the source, then the target, so that a missing source throws `parentFolderDoesNotExist` into a missing parent and `itemNotFound` onto an existing target.
+	/// Refuses a target below the source without a request, then checks the target's parent, the source and the target, so that a missing source throws `parentFolderDoesNotExist` into a missing parent and `itemNotFound` onto an existing target.
 	@concurrent
 	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try await moveFolder(from: sourceCloudPath, to: targetCloudPath, beforeFirstChange: {})
@@ -245,6 +245,7 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		try await perform("moveFolder(from: \(sourceCloudPath.path), to: \(targetCloudPath.path))") {
 			try sourceCloudPath.checkAsSource()
 			try targetCloudPath.checkAsTarget()
+			try checkTarget(targetCloudPath, isOutside: sourceCloudPath)
 			try await assertParentFolderExists(for: targetCloudPath)
 			let firstPage = try await requireFolder(at: sourceCloudPath)
 			try await assertItemDoesNotExist(at: targetCloudPath)
@@ -561,6 +562,13 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 			throw CloudProviderError.itemNotFound
 		}
 		return page
+	}
+
+	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source, because a folder move would copy its keys into the prefix it is still listing. Keys compare by bytes, as S3 compares them.
+	private func checkTarget(_ targetCloudPath: CloudPath, isOutside sourceCloudPath: CloudPath) throws {
+		if getKey(for: targetCloudPath).hasUTF8Prefix(getPrefix(for: sourceCloudPath)) {
+			throw CloudProviderError.invalidPath
+		}
 	}
 
 	/// Whether any key starts with the folder's prefix, the folder's marker included.

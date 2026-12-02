@@ -1,8 +1,10 @@
 # Runs Scripts/run-integration-tests.sh as a whole, with stubs for xcodebuild and xcrun and hand-written results.
 
 import collections
+import glob
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -11,8 +13,11 @@ import tempfile
 import unittest
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(os.path.dirname(os.path.dirname(TESTS_DIR)), "run-integration-tests.sh")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(TESTS_DIR)))
+SCRIPT = os.path.join(REPO_ROOT, "Scripts", "run-integration-tests.sh")
 BUNDLE = "CryptomatorCloudAccessIntegrationTests"
+INTEGRATION_TESTS_DIR = os.path.join(REPO_ROOT, "Tests", BUNDLE)
+INTEGRATION_PROVIDER = os.path.join(INTEGRATION_TESTS_DIR, "Support", "IntegrationBackend.swift")
 STILL_FAILING = os.path.join("integration-output", "still-failing.txt")
 
 FETCH = "IntegrationTests/Conformance/fetchItemMetadataForFile(backend:)"
@@ -67,6 +72,20 @@ def results(*test_cases):
 
 def only_testing(*identifiers):
     return ["-only-testing:{}/{}".format(BUNDLE, identifier) for identifier in identifiers]
+
+
+PROVIDER_SPECIFIC_EXTENSION = "extension IntegrationTests.ProviderSpecific {"
+# A suite declaration right after the `.enabled(if:)` trait that selects its provider, as the suite's name and the provider's case.
+GATED_SUITE = re.compile(r"IntegrationBackend\.isSelected\(\.(?P<case>\w+)\)\)\)\s+(?:struct|final class|class|enum) (?P<name>\w+)")
+PROVIDER_ENUM = re.compile(r"^enum IntegrationProvider\b.*?^\}$", re.MULTILINE | re.DOTALL)
+PROVIDER_CASE = re.compile(r'^\tcase (\w+)(?: = "([^"]+)")?$', re.MULTILINE)
+
+
+def provider_tokens():
+    """Maps each case of `IntegrationProvider` to its raw value, which is the provider's token."""
+    with open(INTEGRATION_PROVIDER) as file:
+        provider_enum = PROVIDER_ENUM.search(file.read()).group(0)
+    return {case: raw_value or case for case, raw_value in PROVIDER_CASE.findall(provider_enum)}
 
 
 class RunIntegrationTestsScriptTests(unittest.TestCase):
@@ -340,6 +359,26 @@ class RunIntegrationTestsScriptTests(unittest.TestCase):
         self.assertEqual("", self.still_failing())
         self.assertIn("| `s3` | 0 | 0 | 1 | 0 |", result.stdout.splitlines())
         self.assert_last_call(2, "s3", S3)
+
+    def test_provider_specific_suite_is_rerun_with_the_provider_it_is_gated_on(self):
+        """The script derives a provider-specific suite's provider from its name, so each suite's name has to match its gate."""
+        tokens = provider_tokens()
+        suites = []
+        for path in glob.glob(os.path.join(INTEGRATION_TESTS_DIR, "**", "*.swift"), recursive=True):
+            with open(path) as file:
+                source = file.read()
+            found = [match.groupdict() for match in GATED_SUITE.finditer(source)]
+            self.assertEqual(source.count(PROVIDER_SPECIFIC_EXTENSION), len(found), "Each extension of IntegrationTests.ProviderSpecific in {} has to declare one suite right after its gate.".format(path))
+            suites += found
+        self.assertTrue(suites, "No provider-specific suite was found.")
+        suites.sort(key=lambda suite: suite["name"])
+        identifiers = ["IntegrationTests/ProviderSpecific/{}/test()".format(suite["name"]) for suite in suites]
+        self.write_pass("pass1", results(*[test_case(identifier, "Failed") for identifier in identifiers]), exit_code=65)
+        self.write_pass("pass2", results(*[test_case(identifier, "Passed") for identifier in identifiers]))
+
+        self.run_script()
+
+        self.assert_last_call(2, ",".join(dict.fromkeys(tokens[suite["case"]] for suite in suites)), *identifiers)
 
     # --only
 

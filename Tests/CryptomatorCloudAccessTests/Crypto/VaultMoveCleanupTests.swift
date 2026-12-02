@@ -580,6 +580,23 @@ extension UnitTests {
 			#expect(fixture.provider.deleted == deletedBefore)
 		}
 
+		/// A shortened target, or a shortened ancestor, that also holds a `contents.c9r` or `symlink.c9r` may list as a file or a symlink, so the cleanup stays unresolved. Such a target still names the moved directory, so it does so also once the source is gone. One item per page puts `symlink.c9r` on a later page than `dir.c9r`, so every page is read.
+		@Test(arguments: ["/Directory 4 (Long)", "/Directory 3 (Long)/Directory 2"], ["contents.c9r", "symlink.c9r"])
+		func cleanupThroughShortenedNameWithOtherItemFileStaysUnresolved(target: String, itemFile: String) async throws {
+			let format = VaultTestFormat.vf7
+			for sourceIsGone in [false, true] where !sourceIsGone || target == "/Directory 4 (Long)" {
+				let (fixture, receipt) = try await moveWithReceipt(format: format, to: target, maxPageSize: 1)
+				let c9sPath = format.physicalPath(receipt.targetAncestors.last?.reference ?? receipt.targetReference)
+				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), replaceExisting: false)
+				if sourceIsGone {
+					try await rewriteDirFile(of: receipt.sourceReference, to: nil, in: fixture, format: format)
+				}
+				let deletedBefore = fixture.provider.deleted
+				#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
+				#expect(fixture.provider.deleted == deletedBefore)
+			}
+		}
+
 		/// A folder creation in the leftover, held while a cleanup removes the leftover, caches no path below it, which would reach the moved folder's directory.
 		@Test(arguments: VaultTestFormat.allCases)
 		func folderCreationRacingCleanupCachesNothing(format: VaultTestFormat) async throws {

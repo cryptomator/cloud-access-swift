@@ -113,7 +113,7 @@ protocol VaultLayout: Sendable {
 	/// Whether a file move between the given ciphertext paths would copy a reference to a directory, because the provider below the shortening decorator moves a shortened name's folder whole. A dir file that exists but names no directory (`invalidDirectoryReference`) counts as one. Any other failure but `itemNotFound` of the probe is thrown.
 	func fileMoveCopiesDirReference(from sourceCiphertextPath: CloudPath, to targetCiphertextPath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool
 
-	/// Whether a listing restores the name of the reference at the physical path: a shortened name's name file holds a valid name that shortens to it. A missing or oversized name file, or a folder in its place, makes it unusable. Any other failure is thrown.
+	/// Whether a listing shows the reference at the physical path as a folder under its name: a shortened name's name file holds a valid name that shortens to it, and a VF7/VF8 `.c9s` holds no `contents.c9r` or `symlink.c9r`. A missing or oversized name file, a folder in its place, or a `.c9s` that can't be listed makes it unusable. Any other failure is thrown.
 	func isUsableReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool
 
 	/// Deletes the dir file of a leftover reference at the physical path, and then, without cancellation and ignoring any failure, a folder that held it if nothing else but a name file remains in it. Throws the dir file delete's error.

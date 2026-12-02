@@ -47,6 +47,11 @@ private func isContentsFile(_ item: CloudItemMetadata) -> Bool {
 	return item.name == C9RFileName.contents && item.itemType == .file
 }
 
+/// Whether a listed item of a `.c9s` makes a listing type it as a file or a symlink. Only the name counts, as in `guessItemTypeByC9SItemName`.
+private func isFileOrSymlinkItemFile(_ item: CloudItemMetadata) -> Bool {
+	return [.file, .symlink].contains(guessItemTypeByC9SItemName(item.name))
+}
+
 /**
  The ciphertext layout of vault formats 7 and 8, see the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.5/security/architecture/): Base64url names with a `.c9r` extension, and a folder's dir ID in the `dir.c9r` file of a `.c9r` folder.
 
@@ -175,7 +180,7 @@ extension C9RVaultLayout {
 		}
 	}
 
-	/// The `name.c9s` of a `.c9s` is read from the cloud, not from the name cache, because a copy of a `.c9s` carries the source's `name.c9s` until the move rewrites it.
+	/// The `name.c9s` of a `.c9s` is read from the cloud, not from the name cache, because a copy of a `.c9s` carries the source's `name.c9s` until the move rewrites it. A `.c9s` that also holds a `contents.c9r` or `symlink.c9r`, e.g., after an upload and a folder creation of the same long name raced, isn't usable, because clients type such a `.c9s` differently: this library's listing by the first item file it lists, Android by preferring `contents.c9r`.
 	func isUsableReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool {
 		let c9sName = referencePath.lastPathComponent
 		guard c9sName.hasUTF8Suffix(".c9s") else {
@@ -185,7 +190,11 @@ extension C9RVaultLayout {
 			return false
 		}
 		do {
-			return try await shortenedNameCache.restores(c9sName, fromNameFile: decorator.physicalProvider.downloadNameFile(at: referencePath.appendingNameFileComponent()))
+			guard try await shortenedNameCache.restores(c9sName, fromNameFile: decorator.physicalProvider.downloadNameFile(at: referencePath.appendingNameFileComponent())) else {
+				return false
+			}
+			let items = try await decorator.physicalProvider.fetchItemListExhaustively(forFolderAt: referencePath).items
+			return !items.contains(where: isFileOrSymlinkItemFile)
 		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch, VaultFormatError.invalidNameFile {
 			return false
 		}

@@ -49,7 +49,7 @@ func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) 
   - An upload, folder creation, deletion or move commits with its first remote change after which stopping would break the item, e.g., leave it unreadable or impossible to create again. Without such a change, it commits with its last remote change. From its commit point on, it finishes its remaining remote changes even if the task is cancelled.
 
   Remote changes are not rolled back. After a call that threw, a remote item that the call was supposed to create, replace, delete or move may or may not exist.
-- **Partial deletes and moves:** `CloudProviderError.deletionIncomplete` means that the cloud refused to delete the item, wholly or in part. The item may still exist, and a later delete can finish it. `CloudProviderError.moveCompletedWithSourceRemaining` means that the target of the move is complete and usable, but leftovers remain at the source, so treat the item as moved. The S3 provider throws them, also when a vault provider wraps it, because S3 moves an item by copying and then deleting it and can refuse to delete single objects. The WebDAV provider throws `deletionIncomplete` when the server answers a delete with a 207 Multi-Status that reports a member it couldn't delete. The pCloud provider throws it when pCloud refuses a delete, e.g., of a folder with active shares. Both also do when a vault provider wraps them. The leftovers of a moved vault folder can still refer to the moved folder's directory, so deleting them through the vault provider deletes the moved folder's content.
+- **Partial deletes and moves:** `CloudProviderError.deletionIncomplete` means that the cloud refused to delete the item, wholly or in part. The item may still exist, and a later delete can finish it. `CloudProviderError.moveCompletedWithSourceRemaining` means that the target of the move is complete and usable, but leftovers remain at the source, so treat the item as moved. The S3 provider throws them, also when a vault provider wraps it, because S3 moves an item by copying and then deleting it and can refuse to delete single objects. The WebDAV provider throws `deletionIncomplete` when the server answers a delete with a 207 Multi-Status that reports a member it couldn't delete. The pCloud provider throws it when pCloud refuses a delete, e.g., of a folder with active shares. Both also do when a vault provider wraps them. The leftovers of a moved vault folder can still refer to the moved folder's directory, so deleting them through the vault provider deletes the moved folder's content. To clean them up after a vault folder move on S3, move the folder with a receipt (see [Move receipts](#move-receipts)).
 - **Local file changing during an upload:** `CloudProviderError.uploadSourceSizeMismatch` means that the local file's size changed while it was uploaded. No file was created or replaced at the cloud path, so retry once the file no longer changes. The S3, Dropbox and Box providers check the files that they upload in parts (see `onTaskCreation`), and the Microsoft Graph provider checks every file. Before it sends a part, the provider checks that the part could be read in full and that the file still has the size it measured when the upload started. Because it compares only sizes, and once per part, it misses a change after the last part was read, a change that keeps the size, and a size change that is undone between two parts. The provider opens the file right after it creates its upload session, or right before it uploads an empty file. A file replaced at its path before then is uploaded if it has the measured size. After then, the upload keeps reading the file it opened. Through a vault provider, a change to the cleartext isn't detected, because the vault provider uploads the ciphertext file that it encrypted the cleartext into.
 - **Downloads:** The file is created at `localURL` only if the download succeeds. An item that already exists there is not overwritten (`CloudProviderError.itemAlreadyExists`). The returned metadata has the size of the local file and the `lastModifiedDate` that `fetchItemMetadata(at:)` reports, which is never newer than the downloaded content.
 - **Progress:** Pass a fresh `Progress` to observe a download or upload. The provider is its exclusive writer and sets its unit counts. The progress completes only when the method returns and stays incomplete if the method throws.
@@ -80,7 +80,46 @@ let masterkey = ...
 let cryptoDecorator = try VaultProviderFactory.createLegacyVaultProvider(from: masterkey, vaultVersion: vaultVersion, vaultPath: vaultPath, with: provider)
 ```
 
+Both factory methods return a `VaultProvider`, a `CloudProvider` that also hands out [move receipts](#move-receipts).
+
 :warning: This library supports vault version 6 and higher.
+
+A vault provider refuses a folder move into the folder's own descendant (`/A` to `/A/B`) with `CloudProviderError.invalidPath` before any request, because the moved folder would no longer be reachable from the vault's root.
+
+#### Move receipts
+
+On S3, a vault folder move copies and then deletes, so a refused delete, an unknown delete outcome or a crash between the two can leave a second reference to the moved folder's directory at the source. Deleting that source, or a folder that contains it, would delete the moved folder's content. To guard against it, move folders with `moveFolder(from:to:onCommit:)` and lock folder deletes in the vault while a receipt is unresolved:
+
+```swift
+let vaultProvider = try VaultProviderFactory.createVaultProvider(...)
+try await vaultProvider.moveFolder(from: sourcePath, to: targetPath) { receipt in
+  // persist the receipt, e.g., `try JSONEncoder().encode(receipt)`, with the account and the vault path, before returning
+}
+// later, for a receipt whose move threw or never returned (e.g., after a crash); if the cleanup throws, keep the receipt
+switch try await vaultProvider.cleanupMoveSource(receipt) {
+case .resolved:
+  // no reference at the receipt's source names the moved directory any more, so drop the receipt
+case .unresolved:
+  // keep the receipt and the lock, and try again later
+}
+```
+
+`onCommit` gets a receipt right before the move's first remote change, at most once, and only on S3 for a source with a readable, non-empty dir file. If it throws, the move throws that error and copies nothing. On other storage, `moveFolder(from:to:onCommit:)` moves like `moveFolder(from:to:)` without calling `onCommit`, and the cleanup answers `.unresolved` without a request.
+
+The cleanup deletes the source's reference only once the target's reference names the moved directory, lists as a folder, and is still reached from the vault's root. Deciding this costs four to six S3 requests, plus about two for each folder level above the target. In vault format 7 or 8, it also lists each shortened (`.c9s`) reference among the target and its ancestors, with one request per page, to check that it holds no file or symlink. Deleting the source's dir file costs two more. After that, a vault format 7 or 8 cleanup lists the `.c9r` or `.c9s` folder that held the dir file, with one request per page (one more if nothing is left in it). Removing that folder costs two more requests.
+
+Run the cleanups of a vault one at a time, through the vault provider that serves the vault's operations, so that its cache drops the moved folder's old paths.
+
+Known limits of move receipts:
+
+- `.resolved` speaks only for the receipt's source: if another device moved the leftover itself, a duplicate reference remains.
+- Two receipts in opposite directions whose cleanups overlap, on one device or on two, can each delete the other's target, so that no reference to the moved folder remains. Running the cleanups one at a time prevents this only on one device.
+- A receipt stays unresolved while its source still names the moved directory, if the move crashed before the copy, S3 refused the first copy, or the target was moved again. It also stays unresolved while its target names the moved directory but doesn't list as a folder, whatever its source holds, and while its source and its target name the same directory other than the moved one.
+- A receipt whose move never copied resolves once a retry of the move succeeds. Retry the move only if the receipt's target hasn't been moved on since. The cleanup answers `.unresolved` for such a receipt too, and a retry would move its leftover and resolve the receipt while a second reference to the moved directory remains.
+- If another client vacates and refills the source's name during the cleanup, the cleanup can delete the new folder's reference. The folder's content stays, but the folder is no longer listed. An item that another client adds to the source's `.c9r` or `.c9s` folder while the cleanup removes it is deleted with it.
+- If another device replaced the source between the move's read of its dir file and the copy, the cleanup can miss the copied reference.
+- Cancelling a move to or from a shortened VF7 or VF8 name during S3's checks doesn't stop it: `onCommit` is still called and the move goes on.
+- A receipt identifies its vault only by the masterkey, which a copy of the vault shares, so keep the account and the vault path with each receipt.
 
 ### Setups
 

@@ -277,6 +277,70 @@ extension UnitTests {
 			#expect(itemList.items.map { Array($0.name.utf8) } == [Array(legacyOriginalNameWithKelvinSign.utf8), Array(legacyOriginalNameWithK.utf8)])
 		}
 
+		/// A legacy folder name whose move left its `.lng` dir file at the listed name, as S3 can, through an existing target or leftovers.
+		private func makeLegacyFolderDuplicate(originalDirId: String = "dir-id", failure: CloudProviderError) -> CloudProviderMock {
+			if failure == .moveCompletedWithSourceRemaining {
+				let provider = makeProviderWithLegacyShortenedName(files: ["\(legacyDirPath)/\(legacyShortenedName)": Data("dir-id".utf8)])
+				provider.mutationFailure = CloudProviderMock.failing("moveFile", with: failure)
+				return provider
+			}
+			let provider = makeProviderWithLegacyShortenedName(files: ["\(legacyDirPath)/\(legacyShortenedName)": Data("dir-id".utf8), "\(legacyDirPath)/\(legacyOriginalName)": Data(originalDirId.utf8)])
+			provider.moveHook = { throw failure }
+			return provider
+		}
+
+		@Test(arguments: [CloudProviderError.itemAlreadyExists, .moveCompletedWithSourceRemaining])
+		func fetchItemListOverCommittingStorageDeletesLegacyDuplicateOfFolder(failure: CloudProviderError) async throws {
+			let provider = makeLegacyFolderDuplicate(failure: failure)
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: CommitPointMovingMock(provider), vaultPath: vaultPath)
+			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
+			#expect(itemList.items.map(\.cloudPath.path) == ["\(legacyDirPath)/\(legacyOriginalName)"])
+			#expect(provider.deleted == ["\(legacyDirPath)/\(legacyShortenedName)"])
+		}
+
+		/// The duplicate's dir file names another directory, the delete is refused, or the provider is no `CommitPointMoving`, so the `.lng` stays and the listing still returns the item under its original name.
+		@Test(arguments: [(originalDirId: "other-id", deleteFailure: nil as CloudProviderError?, isCommitting: true), ("dir-id", .deletionIncomplete, true), ("dir-id", nil, false)])
+		func fetchItemListKeepsLegacyDuplicate(originalDirId: String, deleteFailure: CloudProviderError?, isCommitting: Bool) async throws {
+			let provider = makeLegacyFolderDuplicate(originalDirId: originalDirId, failure: .itemAlreadyExists)
+			if let deleteFailure {
+				provider.mutationFailure = CloudProviderMock.failing("deleteFile", with: deleteFailure)
+			}
+			let (_, transferredFiles) = provider.recordingListingsAndTransfers()
+			let delegate: CloudProvider = isCommitting ? CommitPointMovingMock(provider) : provider
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: delegate, vaultPath: vaultPath)
+			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
+			#expect(itemList.items.map(\.cloudPath.path) == ["\(legacyDirPath)/\(legacyOriginalName)"])
+			#expect(provider.files["\(legacyDirPath)/\(legacyShortenedName)"] != nil)
+			#expect(transferredFiles.withLock { $0 }.contains("\(legacyDirPath)/\(legacyShortenedName)") == isCommitting)
+		}
+
+		/// Only a folder's legacy name is a dir file, so a file's isn't read.
+		@Test
+		func fetchItemListOverCommittingStorageReadsNoLegacyDuplicateOfFile() async throws {
+			let originalName = String(repeating: "A", count: 129)
+			let shortenedName = shortenedNameHash(of: originalName, encoding: .base32) + ".lng"
+			let provider = CloudProviderMock(folders: legacyFolders, files: legacyFiles(shortenedName, nameFileContent: originalName).merging(["\(legacyDirPath)/\(originalName)": Data()]) { $1 })
+			provider.moveHook = { throw CloudProviderError.itemAlreadyExists }
+			let (_, transferredFiles) = provider.recordingListingsAndTransfers()
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: CommitPointMovingMock(provider), vaultPath: vaultPath)
+			_ = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
+			#expect(!transferredFiles.withLock { $0 }.contains("\(legacyDirPath)/\(shortenedName)"))
+			#expect(provider.deleted.isEmpty)
+		}
+
+		@Test
+		func fetchItemListWithCancelledRemovalOfLegacyDuplicateThrows() async throws {
+			let provider = makeLegacyFolderDuplicate(failure: .itemAlreadyExists)
+			let lngPath = "\(legacyDirPath)/\(legacyShortenedName)"
+			provider.downloadHook = { cloudPath in
+				if cloudPath.path == lngPath {
+					throw CancellationError()
+				}
+			}
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: CommitPointMovingMock(provider), vaultPath: vaultPath)
+			await #expect(throws: CancellationError.self) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil) }
+		}
+
 		@Test
 		func fetchItemListWithCancelledMoveOfLegacyShortenedName() async throws {
 			try await assertFetchItemListOfLegacyShortenedNameThrowsCancellationError { $0.moveHook = { throw CancellationError() } }

@@ -93,7 +93,7 @@ enum VaultTestFormat: CaseIterable, CustomTestStringConvertible {
 		}
 	}
 
-	/// Returns a provider that holds the given folder references and, unless one replaces it, that of `Directory 1`. A key is the path of the directory and the encrypted folder name (e.g. `pathToVault/d/11/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/dir2`), a value the dir ID. The directories of the root and of `dir1-id` to `dir4-id` exist. A download of a file at a path of `aliasedDownloads` reports an alias.
+	/// Returns a provider that holds the given folder references and, unless one replaces it, that of `Directory 1`. A key is the path of the directory and the encrypted folder name (e.g. `pathToVault/d/BB/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/dir2`), a value the dir ID. The directories of the root and of `dir1-id` to `dir4-id` exist. A download of a file at a path of `aliasedDownloads` reports an alias.
 	func makeNestedProvider(references: [String: String], aliasedDownloads: Set<String> = []) -> CloudProviderMock {
 		let references = ["\(VaultTestFormat.rootDirectory)/dir1": "dir1-id"].merging(references) { $1 }
 		let referenceLocations = references.keys.map { CloudPath($0) }.map { (name: $0.lastPathComponent, directory: $0.deletingLastPathComponent().path) }
@@ -646,7 +646,7 @@ extension UnitTests {
 			let pagingProvider = CloudProviderMock(folders: fixture.provider.folders, files: files, maxPageSize: 1)
 			let decorator = try format.makeDecorator(provider: pagingProvider, cryptor: fixture.cryptor)
 			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-			#expect(pagingProvider.deleted.sorted() == [format.referencePath("dir1", in: VaultTestFormat.rootDirectory), VaultTestFormat.directory1, VaultTestFormat.directory2])
+			#expect(pagingProvider.deleted.sorted() == [format.referencePath("dir1", in: VaultTestFormat.rootDirectory), VaultTestFormat.directory1, VaultTestFormat.directory2].sorted())
 		}
 
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
@@ -656,7 +656,7 @@ extension UnitTests {
 			try await valueCancelledAfterFirstRemoteChange(of: fixture.provider) {
 				try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
 			}
-			#expect(fixture.provider.deleted.sorted() == [format.referencePath("dir1", in: VaultTestFormat.rootDirectory), VaultTestFormat.directory1, VaultTestFormat.directory2])
+			#expect(fixture.provider.deleted.sorted() == [format.referencePath("dir1", in: VaultTestFormat.rootDirectory), VaultTestFormat.directory1, VaultTestFormat.directory2].sorted())
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
 		}
 
@@ -763,6 +763,18 @@ extension UnitTests {
 			await #expect(throws: URLError(.timedOut)) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2")) }
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
+		}
+
+		/// A folder created at the uncached source once the move took effect caches its own dir ID there, which the move must not cache for its target. Over a cached source, that write would replace a dir ID and advance the generation, which refuses the target's write anyway.
+		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
+		func moveFolderLeavesTargetUncachedDespiteFolderCreatedAtSource(format: VaultTestFormat, stacking: Stacking) async throws {
+			let fixture = try format.makeFixture(stacking: stacking)
+			let dirIdCache = fixture.dirIdCache
+			fixture.provider.mutationHook = {
+				#expect(throws: Never.self) { try dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("created-id".utf8)) }
+			}
+			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"))
+			#expect(try dirIdCache.get(CloudPath("/Directory 2")) == nil)
 		}
 
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)

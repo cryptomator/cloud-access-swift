@@ -74,7 +74,7 @@ public final class CryptorMock: VaultCryptor, @unchecked Sendable {
 		if let dirId = dirIds[String(data: dirId, encoding: .utf8)!] {
 			return dirId
 		} else {
-			return "99ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+			return "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
 		}
 	}
 

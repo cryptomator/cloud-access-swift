@@ -125,8 +125,48 @@ struct VaultFormat6Layout: VaultLayout {
 		try await decorator.delegate.deleteFile(at: referencePath)
 	}
 
-	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, in decorator: VaultFormat6ProviderDecorator) async throws {
-		try await decorator.delegate.moveFile(from: sourceReferencePath, to: targetReferencePath)
+	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, beforeFirstChange: MoveCommitHook?, in decorator: VaultFormat6ProviderDecorator) async throws {
+		if let shortening = decorator.shortening {
+			try await shortening.moveFile(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange)
+		} else {
+			try await decorator.delegate.moveFile(from: sourceReferencePath, to: targetReferencePath, committingWith: beforeFirstChange)
+		}
+	}
+
+	var receiptLayout: VaultMoveReceipt.Layout {
+		return .vaultFormat6
+	}
+
+	func physicalReferencePath(_ referencePath: CloudPath, in decorator: VaultFormat6ProviderDecorator) -> CloudPath {
+		return decorator.shortening?.shortenedNameCache.getShortenedPath(referencePath).cloudPath ?? referencePath
+	}
+
+	func physicalDirFilePath(ofPhysicalReference referencePath: CloudPath) -> CloudPath {
+		return referencePath
+	}
+
+	/// A VF6 file move moves one file, whose ciphertext name never names a folder's dir file (those carry the `0` prefix).
+	func fileMoveCopiesDirReference(from sourceCiphertextPath: CloudPath, to targetCiphertextPath: CloudPath, in decorator: VaultFormat6ProviderDecorator) async throws -> Bool {
+		return false
+	}
+
+	func isUsableReference(atPhysical referencePath: CloudPath, in decorator: VaultFormat6ProviderDecorator) async throws -> Bool {
+		let lngName = referencePath.lastPathComponent
+		guard lngName.hasUTF8Suffix(".lng") else {
+			return true
+		}
+		guard let shortening = decorator.shortening else {
+			return false
+		}
+		do {
+			return try await shortening.shortenedNameCache.restores(lngName, fromNameFile: decorator.physicalProvider.downloadNameFile(at: shortening.nameFilePath(ofShortenedName: lngName)))
+		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch, VaultFormatError.invalidNameFile {
+			return false
+		}
+	}
+
+	func deleteSourceReference(atPhysical referencePath: CloudPath, in decorator: VaultFormat6ProviderDecorator) async throws {
+		try await decorator.physicalProvider.deleteFile(at: referencePath)
 	}
 
 	func ciphertextItem(named ciphertextName: String, itemType: CloudItemType) -> (baseName: String, itemType: CloudItemType) {

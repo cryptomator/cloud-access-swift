@@ -35,13 +35,26 @@ final class ShortenedNameMap: Sendable {
 		if let originalName = originalName(forShortenedName: shortenedName) {
 			return originalName
 		}
-		let data = try await loadNameFile()
-		guard let originalName = String(data: data, encoding: .utf8), originalName.isSinglePathComponent, isAccepted(originalName), shorten(originalName).utf8.elementsEqual(shortenedName.utf8) else {
+		guard let originalName = try await ShortenedNameMap.acceptedOriginalName(in: loadNameFile(), forShortenedName: shortenedName, shortening: shorten, accepting: isAccepted) else {
 			throw VaultFormatError.invalidNameFile
 		}
 		record(shortenedName: shortenedName, originalName: originalName)
 		return originalName
 	}
+
+	/// Returns the name that a name file holds if it is UTF-8, a single path component, accepted by `isAccepted`, and shortens to the shortened name byte for byte. Records nothing.
+	static func acceptedOriginalName(in data: Data, forShortenedName shortenedName: String, shortening shorten: (String) -> String, accepting isAccepted: (String) -> Bool = { _ in true }) -> String? {
+		guard let originalName = String(data: data, encoding: .utf8), originalName.isSinglePathComponent, isAccepted(originalName), shorten(originalName).utf8.elementsEqual(shortenedName.utf8) else {
+			return nil
+		}
+		return originalName
+	}
+}
+
+/// Whether the string consists of exactly `count` characters of the Base32 alphabet `A-Z2-7`, as a shortened VF6 name's hash and a dir ID's digest do.
+func isBase32(_ string: String, count: Int) -> Bool {
+	let bytes = string.utf8
+	return bytes.count == count && bytes.allSatisfy { (UInt8(ascii: "A") ... UInt8(ascii: "Z")).contains($0) || (UInt8(ascii: "2") ... UInt8(ascii: "7")).contains($0) }
 }
 
 /// Returns the hash that a long name shortens to, without the extension: the SHA-1 of the name's NFC form in UTF-8, in the given encoding.

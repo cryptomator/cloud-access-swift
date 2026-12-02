@@ -38,6 +38,14 @@ extension UnitTests {
 			#expect((vaultFormat8Provider.physicalProvider as? CloudProviderMock) === cloudProviderMock)
 		}
 
+		/// A vault provider can be stored as `CloudProvider`.
+		@Test
+		func vaultProviderIsUsableAsCloudProvider() throws {
+			let masterkey = try Masterkey.createFromRaw(rawKey: [UInt8](repeating: 0x55, count: 32) + [UInt8](repeating: 0x77, count: 32))
+			let cloudProvider: CloudProvider = try VaultProviderFactory.createLegacyVaultProvider(from: masterkey, vaultVersion: 6, vaultPath: vaultPath, with: cloudProviderMock)
+			#expect(cloudProvider is VaultFormat6ProviderDecorator)
+		}
+
 		/// A name longer than the config's threshold but not than the default of 220 is shortened.
 		@Test
 		func createVaultProviderShortensAtConfigThreshold() throws {

@@ -28,10 +28,10 @@ public struct OAuthPersistence: Sendable {
 	/**
 	 Keeps the logins in the keychain, one generic password per account. An item that the library adds is accessible after the first unlock on this device only, and an existing item keeps its accessibility.
 
-	 A Google Drive login is kept in GTMAppAuth's item layout (service `GoogleDriveAuth` followed by the user ID, account `OAuth`), so that a login that GTMAppAuth stored is read in place. Any other provider's login is an item whose account is the user ID, in the service of `services`, or else in `CryptomatorCloudAccess.OAuth.<provider>`.
+	 A Google Drive login is kept in GTMAppAuth's item layout (service `GoogleDriveAuth` followed by the user ID, account `OAuth`), so that a login that GTMAppAuth stored is read in place. Any other provider's login is an item whose account is the user ID, in the service of `services`, or else in `CryptomatorCloudAccess.OAuth.<provider>`. A login that the Box SDK, a Dropbox SDK or the pCloud SDK stored is read in place if `services` names its keychain service. The library rewrites a login of an earlier SDK in its own format when it first saves it.
 
 	 - Parameter accessGroup: The keychain access group of the items. With `nil`, a new item goes to the default group, which is the first group of the `keychain-access-groups` entitlement. An existing item is then found in any group that the process is entitled to.
-	 - Parameter services: The keychain service of each provider's items, e.g., the one in which the app keeps its Box logins. To read the Dropbox logins that earlier versions of the library stored, pass `legacyDropboxService(keychainService:)` as the `.dropbox` service. Google Drive ignores it.
+	 - Parameter services: The keychain service of each provider's items, e.g., the one in which the app keeps its Box logins or the pCloud SDK kept its logins. To read the Dropbox logins that earlier versions of the library stored, pass `legacyDropboxService(keychainService:)` as the `.dropbox` service. Google Drive ignores it.
 	 - Throws: `OAuthTokenStoreError.invalidLockDirectory` if `tokenLockDirectory` isn't a file URL.
 	 */
 	public static func keychain(accessGroup: String?, tokenLockDirectory: URL, services: [OAuthProvider: String] = [:]) throws -> OAuthPersistence {

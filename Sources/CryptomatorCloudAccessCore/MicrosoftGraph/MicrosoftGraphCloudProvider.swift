@@ -29,6 +29,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		self.uploadSessionChunkLength = uploadSessionChunkLength
 	}
 
+	/// - Parameter driveIdentifier: The drive to access, e.g., a SharePoint document library that `MicrosoftGraphDiscovery` found. With `nil`, the signed-in user's OneDrive.
 	public convenience init(credential: MicrosoftGraphCredential, driveIdentifier: String? = nil, maxPageSize: Int = .max) throws {
 		try self.init(client: .foreground(tokenSource: credential.tokenSource), driveIdentifier: driveIdentifier, maxPageSize: maxPageSize)
 	}
@@ -36,6 +37,8 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	/**
 	 Creates a Microsoft Graph provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on a foreground URL session.
 
+	 - Parameter driveIdentifier: The drive to access, e.g., a SharePoint document library that `MicrosoftGraphDiscovery` found. With `nil`, the signed-in user's OneDrive.
+	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
 	 */
 	public static func withBackgroundSession(credential: MicrosoftGraphCredential, driveIdentifier: String? = nil, maxPageSize: Int = .max, sessionIdentifier: String, sharedContainerIdentifier: String?) throws -> MicrosoftGraphCloudProvider {
@@ -71,6 +74,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		return metadata
 	}
 
+	/// A file of more than 5 MiB is uploaded in chunks, whose tasks aren't passed to `onTaskCreation`.
 	@concurrent
 	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)

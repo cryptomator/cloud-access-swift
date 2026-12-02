@@ -8,6 +8,7 @@
 
 import Foundation
 
+/// The failure of a WebDAV request. The provider maps it to a `CloudProviderError` where one applies, e.g., a 401 to `unauthorized`.
 public enum WebDAVError: Error, Equatable {
 	/// The server answered with a status other than 2xx.
 	case httpError(statusCode: Int)

@@ -8,10 +8,13 @@
 
 import Foundation
 
+/// The access to a WebDAV server. It holds the password, so persist it in the keychain.
 public struct WebDAVCredential: Codable, Sendable {
+	/// The URL of the WebDAV folder that the provider's root path names.
 	public let baseURL: URL
 	public let username: String
 	public let password: String
+	/// The DER data of the server's own (leaf) certificate to trust even if the system doesn't, e.g., a self-signed one, as `TLSCertificateValidator` returns it in `TLSCertificate.data`.
 	public let allowedCertificate: Data?
 	public let identifier: String
 

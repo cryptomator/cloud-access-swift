@@ -108,7 +108,7 @@ public final class BoxCredential: Sendable {
 		}
 	}
 
-	/// Deletes the stored token and revokes it. The token is deleted also if the revocation fails.
+	/// Deletes the stored token and revokes it, which ends only this login. The token is deleted also if the revocation fails.
 	@concurrent
 	public func deauthenticate() async throws {
 		try await tokenSource.deauthenticate()

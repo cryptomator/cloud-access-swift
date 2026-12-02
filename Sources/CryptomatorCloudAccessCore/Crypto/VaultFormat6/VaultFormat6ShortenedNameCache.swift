@@ -76,6 +76,11 @@ final class VaultFormat6ShortenedNameCache: Sendable {
 		}
 	}
 
+	/// Whether a listing restores the `.lng` name from the contents of its name file, as `getOriginalPath` checks them.
+	func restores(_ lngName: String, fromNameFile data: Data) -> Bool {
+		return ShortenedNameMap.acceptedOriginalName(in: data, forShortenedName: lngName, shortening: deflateName) != nil
+	}
+
 	// MARK: - Internal
 
 	private func deflateName(_ originalName: String) -> String {
@@ -83,9 +88,8 @@ final class VaultFormat6ShortenedNameCache: Sendable {
 	}
 
 	/// Whether the name before `.lng` has the shape of the hash that `deflateName` puts there: 32 Base32 characters. The path of a name file is built from the first four characters of the name, so a listed name of any other shape (e.g., `..AB.lng`) could point to another directory than the one its name file belongs in.
-	private static func isDeflatedHash(_ hash: String) -> Bool {
-		let hash = hash.utf8
-		return hash.count == 32 && hash.allSatisfy { (UInt8(ascii: "A") ... UInt8(ascii: "Z")).contains($0) || (UInt8(ascii: "2") ... UInt8(ascii: "7")).contains($0) }
+	static func isDeflatedHash(_ hash: String) -> Bool {
+		return isBase32(hash, count: 32)
 	}
 
 	func deflatePath(_ originalPath: CloudPath, with shortenedName: String) -> CloudPath {

@@ -8,6 +8,15 @@
 
 import Foundation
 
+/// Wraps an error of a move's `onCommit`, so that no layer below converts it or takes it for a move that changed something. Its description names no detail of the underlying error, so that a provider's failure log doesn't print the caller's error.
+private struct CommitHookFailure: Error, CustomStringConvertible {
+	let underlying: Error
+
+	var description: String {
+		return "The move's commit hook failed"
+	}
+}
+
 /**
  Cloud provider decorator for Cryptomator vaults, in the vault format of its layout.
 
@@ -15,7 +24,11 @@ import Foundation
 
  Use `VaultProviderFactory` to create a new crypto decorator. It stacks the decorator onto the shortening decorator of its format, which is needed to be fully compatible with the format.
  */
-final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
+final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
+	private static var moveReceiptBindingInput: Data {
+		return Data("org.cryptomator.cloudaccess.move-receipt".utf8)
+	}
+
 	let layout: Layout
 	/// The provider that the decorator passes ciphertext paths to, the shortening decorator if there is one.
 	let delegate: CloudProvider
@@ -142,6 +155,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
 		try dirId.write(to: dirIdFileURL)
 		try await layout.prepareFolderCreation(dirIdFileURL: dirIdFileURL, preparedFileURL: preparedFileURL, in: self)
 		let dirPath = try dirPath(of: dirId)
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		let parentDirId = try await parentDirId(ofTarget: cleartextCloudPath)
 		try await layout.checkFolderCreationTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
 		let referencePath = try layout.folderReferencePath(cleartextCloudPath, parentDirId: parentDirId, in: self)
@@ -151,7 +165,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
 			try await self.delegate.createFolderIfMissing(at: dirPath.deletingLastPathComponent())
 			try await self.delegate.createFolder(at: dirPath)
 			try await self.layout.didCreateDirectory(at: dirPath, preparedFileURL: preparedFileURL, in: self)
-			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId)
+			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
 		}
 	}
 
@@ -202,6 +216,10 @@ final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
 		let ciphertextTargetCloudPath = try layout.fileCiphertextPath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
 		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
 		let ciphertextSourceCloudPath = try layout.fileCiphertextPath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
+		// A storage that can leave a moved item at its source must not copy a folder's reference through a file move, because no receipt covers it.
+		if physicalProvider is CommitPointMoving, try await layout.fileMoveCopiesDirReference(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath, in: self) {
+			throw CloudProviderError.itemTypeMismatch
+		}
 		try Task.checkCancellation()
 		try await delegate.moveFile(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath)
 	}
@@ -211,27 +229,112 @@ final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
 		try Task.checkCancellation()
 		try cleartextSourceCloudPath.checkAsSource()
 		try cleartextTargetCloudPath.checkAsTarget()
+		try checkTarget(cleartextTargetCloudPath, isOutside: cleartextSourceCloudPath)
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let targetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
 		let targetReferencePath = try layout.folderReferencePath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
 		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
 		let sourceReferencePath = try layout.folderReferencePath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
+		// Read before the move, because once the move took effect, a folder created at the source caches its own dir ID there, which the target must not get.
+		let cachedSourceDirId = try dirIdCache.get(cleartextSourceCloudPath)
 		try Task.checkCancellation()
 		try await completingMove {
-			do {
-				try await layout.moveReference(from: sourceReferencePath, to: targetReferencePath, in: self)
-			} catch let error where error as? CloudProviderError != .moveCompletedWithSourceRemaining {
-				// The provider may have applied the move although it threw, so neither path may keep a cached dir ID. A failed invalidation must not replace the move's error.
-				try? dirIdCache.invalidate(cleartextSourceCloudPath)
-				try? dirIdCache.invalidate(cleartextTargetCloudPath)
-				throw error
-			}
+			try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: nil, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 		} finalize: {
-			if let dirId = try dirIdCache.get(cleartextSourceCloudPath) {
-				try dirIdCache.addOrUpdate(cleartextTargetCloudPath, dirId: dirId)
-			}
-			try dirIdCache.invalidate(cleartextSourceCloudPath)
+			try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: cachedSourceDirId, unlessInvalidatedSince: invalidationGeneration)
 		}
+	}
+
+	// MARK: - VaultProvider API
+
+	@concurrent
+	func moveFolder(from cleartextSourceCloudPath: CloudPath, to cleartextTargetCloudPath: CloudPath, onCommit: @escaping @concurrent @Sendable (VaultMoveReceipt) async throws -> Void) async throws {
+		try Task.checkCancellation()
+		try cleartextSourceCloudPath.checkAsSource()
+		try cleartextTargetCloudPath.checkAsTarget()
+		try checkTarget(cleartextTargetCloudPath, isOutside: cleartextSourceCloudPath)
+		guard physicalProvider is CommitPointMoving else {
+			return try await moveFolder(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
+		}
+		let invalidationGeneration = dirIdCache.invalidationGeneration()
+		// The target's parent first, so that a missing source parent can't hide a missing target parent.
+		let cachedTargetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
+		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
+		let sourceReferencePath = try layout.folderReferencePath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
+		let physicalSourceReferencePath = layout.physicalReferencePath(sourceReferencePath, in: self)
+		// Without a readable, non-empty dir file, the move copies no reference to a directory, and the plain move reports what is at the source.
+		guard let dirId = try await physicalDirId(ofReference: physicalSourceReferencePath), !dirId.isEmpty else {
+			return try await moveFolder(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
+		}
+		// The cached target parent names the moved directory, e.g., a leftover of an earlier move or a stale entry after another device renamed folders. Dropping the parent's path and every path of the moved directory makes a later move resolve the parent again, and an operation that is still running caches no path below them.
+		guard cachedTargetParentDirId != dirId else {
+			try? dirIdCache.invalidate(cleartextTargetCloudPath.deletingLastPathComponent())
+			try? dirIdCache.invalidate(dirId: dirId)
+			throw CloudProviderError.invalidPath
+		}
+		let targetAncestors = try await verifiedAncestorLinks(ofTarget: cleartextTargetCloudPath, excluding: dirId)
+		let targetReferencePath = try layout.folderReferencePath(cleartextTargetCloudPath, parentDirId: targetAncestors.last?.dirId ?? Data(), in: self)
+		let physicalTargetReferencePath = layout.physicalReferencePath(targetReferencePath, in: self)
+		guard !physicalSourceReferencePath.path.utf8.elementsEqual(physicalTargetReferencePath.path.utf8) else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		let receipt = try VaultMoveReceipt(layout: layout.receiptLayout, vaultBinding: vaultBinding(), sourceReference: relativeReference(physicalSourceReferencePath), targetReference: relativeReference(physicalTargetReferencePath), dirId: dirId, targetAncestors: targetAncestors)
+		let beforeFirstChange: MoveCommitHook = {
+			do {
+				try await onCommit(receipt)
+			} catch {
+				throw CommitHookFailure(underlying: error)
+			}
+		}
+		try Task.checkCancellation()
+		do {
+			try await completingMove {
+				try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
+			} finalize: {
+				// The dir ID read from the source's dir file, because a cached one may be stale.
+				try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
+			}
+		} catch let failure as CommitHookFailure {
+			// The hook runs before the first remote change, so nothing was moved.
+			throw failure.underlying
+		}
+	}
+
+	@concurrent
+	func cleanupMoveSource(_ receipt: VaultMoveReceipt) async throws -> VaultMoveCleanupResult {
+		try Task.checkCancellation()
+		guard physicalProvider is CommitPointMoving, receipt.layout == layout.receiptLayout, try receipt.vaultBinding == vaultBinding() else {
+			return .unresolved
+		}
+		let sourceReferencePath = absoluteReference(receipt.sourceReference)
+		let targetReferencePath = absoluteReference(receipt.targetReference)
+		let isTargetReachable = try await isReachable(targetReferencePath, through: receipt.targetAncestors, excluding: receipt.dirId)
+		try Task.checkCancellation()
+		let targetDirId = try await physicalDirId(ofReference: targetReferencePath)
+		// A target that names the moved directory but isn't usable, e.g., after a partial copy, still refers to it, whatever the source names.
+		if targetDirId == receipt.dirId, try await !layout.isUsableReference(atPhysical: targetReferencePath, in: self) {
+			return .unresolved
+		}
+		try Task.checkCancellation()
+		// The source is read last, so that a source that still names the moved directory is deleted only after the target was confirmed.
+		let sourceDirId = try await physicalDirId(ofReference: sourceReferencePath)
+		try Task.checkCancellation()
+		switch sourceDirId {
+		case receipt.dirId:
+			// A target that names the moved directory is usable by now.
+			guard targetDirId == receipt.dirId, isTargetReachable else {
+				return .unresolved
+			}
+			return try await deleteSourceReference(at: sourceReferencePath, of: receipt.dirId)
+		case let otherDirId? where targetDirId == otherDirId:
+			// Two references to that directory remain, so folder deletes stay locked.
+			return .unresolved
+		default:
+			break
+		}
+		try dirIdCache.invalidate(dirId: receipt.dirId)
+		return .resolved
 	}
 
 	// MARK: - Encryption
@@ -311,6 +414,125 @@ final class VaultProviderDecorator<Layout: VaultLayout>: CloudProvider {
 			throw CloudProviderError.itemTypeMismatch
 		}
 		return CloudItemMetadata(name: CloudPath.root.lastPathComponent, cloudPath: .root, itemType: .folder, lastModifiedDate: metadata.lastModifiedDate, size: nil)
+	}
+
+	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source. `String` equality takes canonically equivalent spellings for equal, as the cryptor encrypts names in NFC.
+	private func checkTarget(_ cleartextTargetCloudPath: CloudPath, isOutside cleartextSourceCloudPath: CloudPath) throws {
+		let sourceComponents = cleartextSourceCloudPath.pathComponents
+		let targetComponents = cleartextTargetCloudPath.pathComponents
+		if targetComponents.count > sourceComponents.count, targetComponents.starts(with: sourceComponents) {
+			throw CloudProviderError.invalidPath
+		}
+	}
+
+	/// Moves a folder's reference. If the move throws, except where the hook threw or only leftovers remain at the source, neither cleartext path keeps a cached dir ID, because the provider may have applied the move although it threw. A failed invalidation doesn't replace the move's error.
+	private func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, beforeFirstChange: MoveCommitHook?, uncaching cleartextSourceCloudPath: CloudPath, and cleartextTargetCloudPath: CloudPath) async throws {
+		do {
+			try await layout.moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, in: self)
+		} catch let error where !(error is CommitHookFailure) && error as? CloudProviderError != .moveCompletedWithSourceRemaining {
+			try? dirIdCache.invalidate(cleartextSourceCloudPath)
+			try? dirIdCache.invalidate(cleartextTargetCloudPath)
+			throw error
+		}
+	}
+
+	// MARK: - Move Receipts
+
+	/// A keyed, deterministic value of the masterkey that tells a vault's receipts from another vault's. Its input is a constant that no dir ID (a UUID string) equals, so the binding never matches a directory's hash. It stays the same when the vault is moved or migrated from vault format 7 to 8.
+	private func vaultBinding() throws -> String {
+		return try cryptor.encryptDirId(VaultProviderDecorator.moveReceiptBindingInput)
+	}
+
+	/// Reads the dir ID of a reference below any shortening decorator, or `nil` if it has no readable dir file: none, a folder in its place, an oversized one, or one read through an alias.
+	private func physicalDirId(ofReference physicalReferencePath: CloudPath) async throws -> Data? {
+		do {
+			return try await physicalProvider.downloadDirFile(at: layout.physicalDirFilePath(ofPhysicalReference: physicalReferencePath), refusingAlias: true)
+		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch, VaultFormatError.invalidDirectoryReference {
+			return nil
+		}
+	}
+
+	/**
+	 Reads the dir IDs of the target's ancestors from their dir files, from the root down, and returns a link for each with its physical reference.
+
+	 - Throws: `CloudProviderError.invalidPath` if the moved directory is among them, because the target would lie in the moved folder. `CloudProviderError.parentFolderDoesNotExist` if an ancestor is missing, no folder, or no longer the directory that the cache held. `VaultFormatError.invalidDirectoryReference` if an ancestor's dir file names the root or another ancestor.
+	 */
+	private func verifiedAncestorLinks(ofTarget cleartextTargetCloudPath: CloudPath, excluding movedDirId: Data) async throws -> [VaultMoveReceipt.AncestorLink] {
+		let targetParentPath = cleartextTargetCloudPath.deletingLastPathComponent()
+		guard targetParentPath != .root else {
+			return []
+		}
+		let directory: DirectoryIdCache.VerifiedDirectory
+		do {
+			directory = try await dirIdCache.verifiedDirectory(targetParentPath, readDirId: { try await self.layout.readDirId($0, parentDirId: $1, refusingAlias: true, in: self) }, treatingAsMissing: { _ in false })
+		} catch let error as CloudProviderError where [.itemNotFound, .itemTypeMismatch].contains(error) {
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+		guard let targetParentDirId = directory.dirId else {
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+		let dirIds = directory.containingDirIdChain + [targetParentDirId]
+		guard !dirIds.contains(movedDirId) else {
+			throw CloudProviderError.invalidPath
+		}
+		var ancestorPath = CloudPath.root
+		var links = [VaultMoveReceipt.AncestorLink]()
+		for (index, component) in targetParentPath.pathComponents.dropFirst().enumerated() {
+			ancestorPath = ancestorPath.appendingPathComponent(component)
+			let referencePath = try layout.folderReferencePath(ancestorPath, parentDirId: dirIds[index], in: self)
+			try links.append(VaultMoveReceipt.AncestorLink(reference: relativeReference(layout.physicalReferencePath(referencePath, in: self)), dirId: dirIds[index + 1]))
+		}
+		return links
+	}
+
+	/// Whether the target's ancestors, read fresh from the root down, still name the dir IDs that the receipt recorded, lie in the directories of the ones above them, are usable, and lead to the directory that holds the target's reference, and none names the moved directory.
+	private func isReachable(_ targetReferencePath: CloudPath, through ancestors: [VaultMoveReceipt.AncestorLink], excluding movedDirId: Data) async throws -> Bool {
+		var parentDirId = Data()
+		for ancestor in ancestors {
+			let referencePath = absoluteReference(ancestor.reference)
+			guard try referencePath.deletingLastPathComponent() == dirPath(of: parentDirId) else {
+				return false
+			}
+			try Task.checkCancellation()
+			guard let dirId = try await physicalDirId(ofReference: referencePath), dirId == ancestor.dirId, dirId != movedDirId, try await layout.isUsableReference(atPhysical: referencePath, in: self) else {
+				return false
+			}
+			parentDirId = dirId
+		}
+		return try targetReferencePath.deletingLastPathComponent() == dirPath(of: parentDirId)
+	}
+
+	/// Deletes the leftover reference. Whatever the outcome, it drops every cached path of the moved directory, so no lookup reaches it through the old source from the cache, even after a delete that the provider applied and then threw.
+	private func deleteSourceReference(at sourceReferencePath: CloudPath, of dirId: Data) async throws -> VaultMoveCleanupResult {
+		let result: VaultMoveCleanupResult
+		do {
+			try await layout.deleteSourceReference(atPhysical: sourceReferencePath, in: self)
+			result = .resolved
+		} catch CloudProviderError.deletionIncomplete {
+			result = .unresolved
+		} catch CloudProviderError.itemNotFound {
+			result = .resolved
+		} catch {
+			// A failed invalidation must not replace the delete's error.
+			try? dirIdCache.invalidate(dirId: dirId)
+			throw error
+		}
+		try dirIdCache.invalidate(dirId: dirId)
+		return result
+	}
+
+	/// The physical path of a reference relative to the vault, as a receipt holds it.
+	private func relativeReference(_ physicalReferencePath: CloudPath) throws -> [String] {
+		let vaultComponents = vaultPath.pathComponents
+		let components = physicalReferencePath.pathComponents
+		guard components.starts(with: vaultComponents) else {
+			throw CloudProviderError.invalidPath
+		}
+		return Array(components.dropFirst(vaultComponents.count))
+	}
+
+	private func absoluteReference(_ reference: [String]) -> CloudPath {
+		return reference.reduce(vaultPath) { $0.appendingPathComponent($1) }
 	}
 
 	/// Must run inside `withoutCancellation`, because stopping halfway leaves folders whose directory is missing.

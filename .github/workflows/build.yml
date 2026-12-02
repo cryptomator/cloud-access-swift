@@ -20,7 +20,7 @@ jobs:
     runs-on: xcode-27
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17'
+      DEVICE: 'iPhone 18 Pro'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +78,7 @@ jobs:
         # SonarCloud counts code as new since the first analysis of the current version, so the version is the latest release tag.
         run: echo "version=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
       - name: SonarCloud Scan
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: -Dsonar.projectVersion=${{ steps.latest-release.outputs.version }}
         env:
@@ -96,7 +96,7 @@ jobs:
       actions: read # Required for downloading the still-failing tests of the previous attempt
     env:
       DERIVED_DATA_PATH: 'DerivedData'
-      DEVICE: 'iPhone 17'
+      DEVICE: 'iPhone 18 Pro'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

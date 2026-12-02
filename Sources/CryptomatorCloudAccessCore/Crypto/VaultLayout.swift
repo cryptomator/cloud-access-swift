@@ -98,7 +98,26 @@ protocol VaultLayout: Sendable {
 	/// Deletes the reference of a deleted folder after its directory.
 	func deleteReference(at referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws
 
-	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws
+	/// Moves a folder's reference. A hook reaches the provider below any shortening decorator, which calls it before its first remote change if it is `CommitPointMoving`. Without a hook, it's the plain move.
+	func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, beforeFirstChange: MoveCommitHook?, in decorator: VaultProviderDecorator<Self>) async throws
+
+	/// The kind of references that the move receipts of the layout hold. Vault formats 7 and 8 share theirs, so that a receipt stays valid across a migration.
+	var receiptLayout: VaultMoveReceipt.Layout { get }
+
+	/// The path of a reference below any shortening decorator.
+	func physicalReferencePath(_ referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) -> CloudPath
+
+	/// The path of the dir file of a reference, given the reference's path below any shortening decorator.
+	func physicalDirFilePath(ofPhysicalReference referencePath: CloudPath) -> CloudPath
+
+	/// Whether a file move between the given ciphertext paths would copy a reference to a directory, because the provider below the shortening decorator moves a shortened name's folder whole. A dir file that exists but names no directory (`invalidDirectoryReference`) counts as one. Any other failure but `itemNotFound` of the probe is thrown.
+	func fileMoveCopiesDirReference(from sourceCiphertextPath: CloudPath, to targetCiphertextPath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool
+
+	/// Whether a listing shows the reference at the physical path as a folder under its name: a shortened name's name file holds a valid name that shortens to it, and a VF7/VF8 `.c9s` holds no `contents.c9r` or `symlink.c9r`. A missing or oversized name file, a folder in its place, or a `.c9s` that can't be listed makes it unusable. Any other failure is thrown.
+	func isUsableReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> Bool
+
+	/// Deletes the dir file of a leftover reference at the physical path, and then, without cancellation and ignoring any failure, a folder that held it if nothing else but a name file remains in it. Throws the dir file delete's error.
+	func deleteSourceReference(atPhysical referencePath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws
 
 	/// Splits a listed ciphertext name into the encrypted name and the item type, given the type that the provider listed.
 	func ciphertextItem(named ciphertextName: String, itemType: CloudItemType) throws -> (baseName: String, itemType: CloudItemType)

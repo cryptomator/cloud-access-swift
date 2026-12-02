@@ -170,7 +170,7 @@ extension UnitTests {
 			let provider = makeNestedProvider(subdirectories: ["\(VaultTestFormat.directory1)/dir2\u{600}.c9r": "dir2-id", "\(VaultTestFormat.directory1)/dir3\u{600}.c9s": "dir3-id"])
 			let decorator = try VaultFormat7ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
 			try await decorator.deleteFolder(at: CloudPath("/Directory 1"))
-			#expect(provider.deleted.sorted() == ["\(VaultTestFormat.rootDirectory)/dir1.c9r", VaultTestFormat.directory1, VaultTestFormat.directory2, VaultTestFormat.directory3])
+			#expect(provider.deleted.sorted() == ["\(VaultTestFormat.rootDirectory)/dir1.c9r", VaultTestFormat.directory1, VaultTestFormat.directory2, VaultTestFormat.directory3].sorted())
 		}
 
 		/// Only a `.c9r` or `.c9s` folder is a Cryptomator item, so the directory of the `dir.c9r` in another folder isn't deleted.

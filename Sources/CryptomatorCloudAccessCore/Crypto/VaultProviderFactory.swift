@@ -15,7 +15,7 @@ public enum VaultProviderFactoryError: Error {
 }
 
 public enum VaultProviderFactory {
-	public static func createVaultProvider(from unverifiedVaultConfig: UnverifiedVaultConfig, masterkey: Masterkey, vaultPath: CloudPath, with provider: CloudProvider) throws -> CloudProvider {
+	public static func createVaultProvider(from unverifiedVaultConfig: UnverifiedVaultConfig, masterkey: Masterkey, vaultPath: CloudPath, with provider: CloudProvider) throws -> any VaultProvider {
 		guard isSupported(unverifiedVaultConfig: unverifiedVaultConfig) else {
 			throw VaultProviderFactoryError.unsupportedVaultConfig
 		}
@@ -25,7 +25,7 @@ public enum VaultProviderFactory {
 		return try VaultFormat8ProviderDecorator(shortening: shorteningDecorator, vaultPath: vaultPath, cryptor: cryptor)
 	}
 
-	public static func createLegacyVaultProvider(from masterkey: Masterkey, vaultVersion: Int, vaultPath: CloudPath, with provider: CloudProvider) throws -> CloudProvider {
+	public static func createLegacyVaultProvider(from masterkey: Masterkey, vaultVersion: Int, vaultPath: CloudPath, with provider: CloudProvider) throws -> any VaultProvider {
 		let cryptor = Cryptor(masterkey: masterkey, scheme: .sivCtrMac)
 		switch vaultVersion {
 		case 6:

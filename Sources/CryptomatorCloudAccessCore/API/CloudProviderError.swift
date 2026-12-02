@@ -13,7 +13,7 @@ public enum CloudProviderError: Error {
 	case itemAlreadyExists
 	case itemTypeMismatch
 	case parentFolderDoesNotExist
-	/// Thrown before any request for a cloud path that is relative or has an empty, `.` or `..` component below the root. The library resolves such a path to no item, so the caller has to correct it rather than retry. The local file system provider also throws it for a path that contains a NUL character, which no file name holds. It isn't `itemNotFound`, because `checkForItemExistence` and the `…IfExisting` helpers would take that for a missing item, although a file system or server would resolve the path to an item that may exist.
+	/// Thrown before any request for a cloud path that is relative or has an empty, `.` or `..` component below the root. The library resolves such a path to no item, so the caller has to correct it rather than retry. The local file system provider also throws it for a path that contains a NUL character, which no file name holds. The S3 provider and a vault provider also throw it for a folder move into the folder's own descendant. S3 would copy the folder's keys into the prefix that it is still listing, and a vault folder would become unreachable from the vault's root. `VaultProvider.moveFolder(from:to:onCommit:)` may find this only after reading the target's ancestors. It isn't `itemNotFound`, because `checkForItemExistence` and the `…IfExisting` helpers would take that for a missing item, although a file system or server would resolve the path to an item that may exist.
 	case invalidPath
 	case pageTokenInvalid
 	case quotaInsufficient
@@ -21,7 +21,7 @@ public enum CloudProviderError: Error {
 	case noInternetConnection
 	/// Thrown by `deleteFolder` or `deleteFile` when the cloud refused to delete the item, wholly or in part. The item may still exist, and a later delete can finish it.
 	case deletionIncomplete
-	/// Thrown by `moveFolder` or `moveFile` once the target is complete and usable, when leftovers remain at the source. Through a vault provider, a folder's leftovers can still refer to the moved folder's directory, so deleting the source, or a folder that contains it, deletes the moved folder's content.
+	/// Thrown by `moveFolder` or `moveFile` once the target is complete and usable, when leftovers remain at the source. Through a vault provider, a folder's leftovers can still refer to the moved folder's directory, so deleting the source, or a folder that contains it, deletes the moved folder's content. `VaultProvider.moveFolder(from:to:onCommit:)` hands out a receipt for such a move, and `VaultProvider.cleanupMoveSource(_:)` deletes that reference once the target is verified.
 	case moveCompletedWithSourceRemaining
 	/**
 	 Thrown by `uploadFile` when a chunk of the opened local file comes up short of the size that the provider measured when the upload started, or when the opened file's length no longer matches that size as it is checked after each chunk. The provider then creates or replaces no file at the cloud path, so retry once the file no longer changes.

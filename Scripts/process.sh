@@ -40,9 +40,24 @@ function lint_staged_swift() {
   rm -rf "$scratch"
 }
 
+# Parses the staged contents of the staged workflow files, because GitHub runs none of a workflow's jobs if its file isn't valid YAML and reports that only after the push.
+function parse_staged_workflows() {
+  git diff --cached --name-only --diff-filter=ACMR -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' | while IFS= read -r -d '' path; do
+    git show ":$path" | ruby -ryaml -e '
+      begin
+        YAML.parse_stream($stdin.read, filename: ARGV[0])
+      rescue Psych::SyntaxError => error
+        puts error.message
+        puts %q(Put a "run:" command that contains ": " in a "|" block scalar or quote it.) if error.problem == "mapping values are not allowed in this context"
+      end
+    ' "$path"
+  done
+}
+
 if [ "$staged_mode" = true ]; then
   process_output "SwiftFormat" "python3 ./Scripts/git-format-staged.py -f 'swiftformat stdin --stdinpath \"{}\" --quiet' '*.swift'"
   process_output "SwiftLint" "lint_staged_swift"
+  process_output "Workflow YAML parse" "parse_staged_workflows"
   if [[ "$final_status" -gt 0 ]]; then
     printf '\nChanges werde made or are required. Please review the output above for further details.\n'
   fi

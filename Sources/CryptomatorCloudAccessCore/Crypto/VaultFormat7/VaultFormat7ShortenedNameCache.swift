@@ -109,7 +109,7 @@ final class VaultFormat7ShortenedNameCache: Sendable {
 			let cutOff = shortenedPath.pathComponents.count - ciphertextNameCompIdx - 1
 			let c9sDirPath = shortenedPath.deletingLastPathComponents(cutOff)
 			// `getShortenedPath` maps the inflated path back to this `.c9s` only if the name is longer than the threshold and hashes to the `.c9s` name.
-			let originalName = try await originalNames.originalName(forShortenedName: shortenedName, loadingNameFile: { try await loadNameC9S(c9sDirPath) }, shortening: deflateName, accepting: { $0.count > threshold })
+			let originalName = try await originalNames.originalName(forShortenedName: shortenedName, loadingNameFile: { try await loadNameC9S(c9sDirPath) }, shortening: deflateName, accepting: isLongerThanThreshold)
 			return inflatePath(shortenedPath, with: originalName)
 		} else {
 			return shortenedPath
@@ -122,7 +122,16 @@ final class VaultFormat7ShortenedNameCache: Sendable {
 		return pathComponents.count == ciphertextNameCompIdx + 1 && pathComponents[ciphertextNameCompIdx].hasUTF8Suffix(VaultFormat7ShortenedNameCache.c9sSuffix)
 	}
 
+	/// Whether a listing restores the `.c9s` name from the contents of its `name.c9s`, as `getOriginalPath` checks them.
+	func restores(_ c9sName: String, fromNameFile data: Data) -> Bool {
+		return ShortenedNameMap.acceptedOriginalName(in: data, forShortenedName: c9sName, shortening: deflateName, accepting: isLongerThanThreshold) != nil
+	}
+
 	// MARK: - Internal
+
+	private func isLongerThanThreshold(_ originalName: String) -> Bool {
+		return originalName.count > threshold
+	}
 
 	private func deflateName(_ originalName: String) -> String {
 		return shortenedNameHash(of: originalName, encoding: .base64url) + VaultFormat7ShortenedNameCache.c9sSuffix

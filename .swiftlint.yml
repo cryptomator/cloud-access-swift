@@ -27,6 +27,16 @@ custom_rules:
     excluded: "Sources/CryptomatorCloudAccessCore/API/CloudProvider\\.swift"
     regex: '^(?<!@concurrent\n)\t(?:(?:public|package|internal|override|final|nonisolated) )*func (?:fetchItemMetadata|fetchItemList|downloadFile|uploadFile|createFolder|deleteFile|deleteFolder|moveFile|moveFolder)\('
     severity: error
+  # Sources only, because tests build NSURLErrorDomain errors to stand in for URLSession's.
+  ns_url_error_domain:
+    name: "NSURLErrorDomain"
+    message: "Cast to URLError and compare its code instead of using NSURLErrorDomain or an NSURLError code; every NSURLErrorDomain error bridges to URLError."
+    included: "Sources/.*\\.swift"
+    regex: '\b(?:NSURLErrorDomain|URLError\.errorDomain|NSURLError(?!\w*Key\b)[A-Z]\w*)\b'
+    match_kinds:
+      - identifier
+      - typeidentifier
+    severity: error
   # Covers Tests/ only until WebDAVClient.swift's appendingPathComponent("/") is settled. A heuristic: it tells URL calls from CloudPath.appendingPathComponent(_:) by the isDirectory: label or a receiver named …URL or temporaryDirectory.
   url_appending_path_component:
     name: "URL appendingPathComponent"

@@ -52,6 +52,16 @@ struct IntegrationTestContext: Sendable {
 		try await waitUntilVisible(cloudPath, through: provider, on: backend.kind)
 	}
 
+	/// The account's provider below any vault, and the vault's path in it, or `nil` for a plain backend.
+	var rawProviderAndVaultPath: (provider: CloudProvider, vaultPath: CloudPath?) {
+		return (fixture.account.provider, fixture.vault?.path)
+	}
+
+	/// A new provider of the backend, which starts with cold caches.
+	func makeProvider() throws -> CloudProvider {
+		return try fixture.makeProvider()
+	}
+
 	/// A provider that lists at most 3 items per page.
 	func makeLimitedProvider() throws -> CloudProvider {
 		return try fixture.makeLimitedProvider()

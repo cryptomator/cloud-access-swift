@@ -23,7 +23,6 @@ export MICROSOFT_GRAPH_SHAREPOINT_CLIENT_ID=...
 export MICROSOFT_GRAPH_SHAREPOINT_CLIENT_SECRET=...
 export MICROSOFT_GRAPH_SHAREPOINT_SITE_URL=...
 export MICROSOFT_GRAPH_SHAREPOINT_DRIVE_NAME=...
-export PCLOUD_APP_KEY=...
 export PCLOUD_ACCESS_TOKEN=...
 export PCLOUD_HTTP_API_HOST_NAME=...
 export S3_ACCESS_KEY=...
@@ -36,7 +35,9 @@ export WEBDAV_USERNAME=...
 export WEBDAV_PASSWORD=...
 ```
 
-The tests read this file when they run, so a build needs no secrets and a changed secret needs no rebuild. They don't run the file as a script but read only its `export KEY=value` lines, skipping empty lines and lines starting with `#`. A line whose value a shell would expand, unescape or split (a `$`, a backslash, an unquoted space or `~`) fails every test that needs a secret, and the error names the line's number. Put a value in single quotes if it holds anything but letters, digits and `_./:+=@%,-`. A value can't hold a single quote.
+The tests read this file when they run, so a build needs no secrets and a changed secret needs no rebuild. They don't run the file as a script but read only its `export KEY=value` lines, skipping empty lines and lines starting with `#`. A line whose value a shell would expand, unescape or split (a `$`, a backslash, an unquoted space or `~`) fails every test that needs a secret, and the error names the line's number. Put a value in single quotes if it holds anything but letters, digits and `_./:+=@%,-`.
+
+CI writes every value in single quotes, so a secret that CI passes can't hold a single quote.
 
 The tests find the file through the path of their own source, so they have to run on the machine that built them. CI writes the file from its secrets before it runs the tests.
 
@@ -130,18 +131,21 @@ To get the access token and API host name for pCloud, sign in once in a debug bu
 
 The tests are Swift Testing suites that run in parallel in one process, so the tests of a provider share its credentials and fixtures. A backend is a provider combined with a vault format (`plain`, `vf6`, `vf8`) and is named by a token like `pcloud-vf8`. The conformance tests in `CloudProviderConformanceTests.swift` run once per selected backend.
 
-A vault backend builds its providers through `VaultProviderFactory`, like the app does, so each is a crypto decorator over a shortening decorator. Vault format 7 has no backend, because its decorators differ from those of format 8 only in `createFolder`, which the unit tests cover. Its cipher combo, `sivCtrMac`, runs in the `vf6` backend, because the `vf8` vault uses `sivGcm` like a new vault of the app.
+A vault backend builds its providers through `VaultProviderFactory`, like the app does, so each is a crypto decorator over a shortening decorator. `IntegrationVaultFormat` says why vault format 7 has no backend.
 
-`INTEGRATION_BACKENDS` selects the backends: comma-separated provider tokens (`pcloud`) or backend tokens (`pcloud-vf8`). Unset or empty selects all backends, and `none` selects none, so only the tests that don't depend on the selection run. An unknown token fails `backendSelectionIsValid`, so a typo can't pass a run that tested nothing. The provider tokens are `box`, `dropbox`, `googledrive`, `microsoftgraph`, `sharepoint`, `pcloud`, `s3`, `webdav` and `localfilesystem`. `xcodebuild` passes a variable to the tests only with the prefix `TEST_RUNNER_`, which it strips, so set `TEST_RUNNER_INTEGRATION_BACKENDS` in its environment.
+`INTEGRATION_BACKENDS` selects the backends: comma-separated provider tokens (`pcloud`) or backend tokens (`pcloud-vf8`). Unset or empty selects all backends. `none` selects none, so only the tests that don't depend on the selection run. The provider tokens are the raw values of `IntegrationProvider`. An unknown token fails `backendSelectionIsValid`, which lists the valid ones, so a typo can't pass a run that tested nothing. `xcodebuild` passes a variable to the tests only with the prefix `TEST_RUNNER_`, which it strips, so set `TEST_RUNNER_INTEGRATION_BACKENDS` in its environment.
 
-The package's scheme, `CryptomatorCloudAccess-Package`, holds the unit tests too, so select the integration tests with `-only-testing`. To run the tests of one provider:
+The package's scheme, `CryptomatorCloudAccess-Package`, holds the unit tests too, so select the integration tests with `-only-testing`. It doesn't narrow the backends, so always set the backends as well. A selector that matches no test runs nothing and still succeeds. To run the tests of one provider, or one conformance test on one backend:
 
 ```sh
 xcodebuild build-for-testing -scheme CryptomatorCloudAccess-Package -destination 'name=<simulator>'
-TEST_RUNNER_INTEGRATION_BACKENDS=pcloud xcodebuild test-without-building -scheme CryptomatorCloudAccess-Package -destination 'name=<simulator>' -only-testing:CryptomatorCloudAccessIntegrationTests
+TEST_RUNNER_INTEGRATION_BACKENDS=pcloud xcodebuild test-without-building -scheme CryptomatorCloudAccess-Package -destination 'name=<simulator>' -only-testing:CryptomatorCloudAccessIntegrationTests -collect-test-diagnostics never
+TEST_RUNNER_INTEGRATION_BACKENDS=pcloud-plain xcodebuild test-without-building -scheme CryptomatorCloudAccess-Package -destination 'name=<simulator>' -only-testing:'CryptomatorCloudAccessIntegrationTests/IntegrationTests/Conformance/<method>(backend:)' -collect-test-diagnostics never
 ```
 
-To run the tests like CI does, build the same way and then run `DEVICE='<simulator>' BACKENDS=pcloud ./Scripts/run-integration-tests.sh`.
+The runner's own tests (`IntegrationTests/Runner`) need no secrets. Run them with `TEST_RUNNER_INTEGRATION_BACKENDS=localfilesystem`, because without a filter the start-of-run sweep contacts every account.
+
+To run the tests like CI does, build the same way and then run `DEVICE='<simulator>' BACKENDS=pcloud ./Scripts/run-integration-tests.sh`. Its [README](../../Scripts/integration-tests/README.md) describes the re-runs and how to repeat only the tests that still fail.
 
 ## Writing Tests
 
@@ -151,63 +155,22 @@ A conformance test takes `IntegrationBackend.selected` as its arguments, or a su
 - A test that changes anything works in a folder of its own from `context.makeSandbox()` and creates its items with `createPrerequisiteFolder(at:)` and `uploadPrerequisite(_:to:)`, which wait until the item is visible. `sandboxPath()` returns a unique path without creating anything.
 - Remote calls come before the expectations, because a retried test keeps the issues it recorded. For the same reason, expected errors go through `expectCloudProviderError(_:sourceLocation:_:)`, which rethrows a transient error instead of recording it. Use `eventually(on:_:)` to wait out the visibility lag after a change.
 
-A test that has to cross an upload threshold or a chunk boundary lowers that threshold or chunk length through the provider's internal init parameter, as far as the cloud allows, instead of transferring files of the default size. The 5-minute permit budget (see Retries) includes the transfer, which a slow uplink can't finish for files of several MiB.
+A test that has to cross an upload threshold or a chunk boundary lowers that threshold or chunk length through the provider's internal init parameter, as far as the cloud allows, instead of transferring files of the default size. The permit budget (see Retries) includes the transfer, which a slow uplink can't finish for files of several MiB.
 
-A provider-specific suite is nested in `IntegrationTests.ProviderSpecific`, so it runs within the sweep and cleanup of the run. It is gated with `.enabled(if: IntegrationBackend.isSelected(.<provider>))`. Its name is the provider token followed by `Tests`, in any case, e.g. `S3Tests` or `GoogleDriveTests`, because the CI script re-runs a failed test with the provider whose token it derives from the name. A test that needs no fixture runs its body through `withIntegrationRetries(on:_:)`, which retries and bounds it the same way.
+The conformance tests check only what `CloudProvider` promises. Behavior that they can't observe through it, such as an upload session or a download URL, needs a provider-specific suite. Such a suite is nested in `IntegrationTests.ProviderSpecific`, so it runs within the sweep and cleanup of the run. It is gated with `.enabled(if: IntegrationBackend.isSelected(.<provider>))`. Its name is the provider token followed by `Tests`, compared case-insensitively, e.g. `S3Tests` or `GoogleDriveTests`, because `Scripts/run-integration-tests.sh` re-runs a failed test with the provider whose token it derives from the name. A test that needs no fixture runs its body through `withIntegrationRetries(on:_:)`, which retries and bounds it the same way.
+
+Record issues only inside a test's body. An issue that the run's teardown or a shared fixture build records counts against no test or against the wrong one (see [Issues Outside a Test](../../Scripts/integration-tests/README.md#issues-outside-a-test)).
 
 To add a provider, add a case to `IntegrationProvider` and create its providers in `IntegrationProvider+Factory.swift`. Read its secrets through `IntegrationTestSecrets`, add them to the sample above, and add each to the `env` of the step in `.github/workflows/build.yml` that writes the secrets file, with the prefix `SECRET_`.
 
 ## Retries
 
-An attempt that fails with a transient error is retried in-process with a new context, at most twice. Transient errors are connection losses and timeouts and `CloudProviderError.noInternetConnection`. HTTP 408, 429 and 5xx are transient too, including on a failed OAuth token request. A Google Drive 403 for an exceeded rate limit and an eventually consistent provider that didn't catch up in time count as well. Each retry is logged as `[integration-retry]`. Any other error fails the test without a retry.
+An attempt that fails with a transient error is retried in-process with a new context, at most twice. An error is transient if a second attempt is expected to pass, e.g. a lost connection, an HTTP 429 or 5xx, or an eventually consistent provider that didn't catch up in time. `isTransientIntegrationError(_:)` decides. Each retry is logged as `[integration-retry]`. Any other error fails the test without a retry.
 
 An attempt runs while it holds one of its provider's few permits (`IntegrationProvider.concurrencyLimit`), so the account isn't overloaded. It fails once it has held the permit for 5 minutes, and it is left running, because a running request doesn't respond to cancellation.
 
-In CI, `Scripts/run-integration-tests.sh` re-runs the failed tests once against the same build. It runs every failed test on every backend that a test failed on, so a test can also run on a backend it didn't fail on. A failed provider-specific test adds all backends of its provider. The job is green only if each failed (test, backend) pair passed on the re-run, so the extra runs don't count. A re-run of the job via "Re-run failed jobs" selects the same way from the pairs still failing at the end of the previous attempt, and its main pass then counts all the pairs it runs. If that attempt didn't finish its main pass, it runs everything.
-
-The script reads a pass's results per test case, so an issue recorded outside a test's body counts against no test or against an unrelated one. An issue that the run's teardown records belongs to the root suite `IntegrationTests`, not to a test case. If no pair failed, the pass then counts as incomplete, and the job fails without naming a test. If another pair failed, the issue stays hidden. The teardown therefore prints its failures as `[integration-cleanup]` instead of recording them. Because it prints after the last test, its lines reach the console of `xcodebuild` but not the result bundle. The script pipes that console through `xcbeautify` when it is installed, as in CI, and `xcbeautify` drops them, so a CI log doesn't show a failed cleanup.
-
-An issue recorded in a shared fixture build, e.g. a failed removal of its temporary folder, lands on the test that triggered the build. In the re-run, a different test can trigger the build, so the failed pair can pass and the job can end green.
-
-The script's summary lists the pairs that passed only on the re-run, those still failing, the in-process retries, and why a pass didn't complete. It goes to the log as well as the job summary, because the job summary can't be read through the API. Both are public, and a failure message can contain request URLs with credentials, e.g., in the user info of a `URLError`. So the summary shows only the parts of a failure message that can't contain them, such as an error's domain and code. It also names the file and line of the failing check.
-
-The script's Python is in `Scripts/integration-tests/`. The script's tests run it with stubs for `xcodebuild` and `xcrun`, so they need no build. Run them from the repository root with `python3 -I -m unittest discover -s Scripts/integration-tests/tests`.
+`Scripts/run-integration-tests.sh` re-runs the failed tests once against the same build. See [its README](../../Scripts/integration-tests/README.md) for how it selects the re-runs and reports the results.
 
 ## Remote Folders
 
-Each run works in `/iOS-IntegrationTests-<timestamp>-<runID>` on each provider and deletes it at the end. A root of its own per run avoids the eventual consistency races on S3 and pCloud, where deleting a path and immediately recreating it can fail. A run that is killed can't delete its root, so each run starts by deleting such folders that are older than 24 hours. Folders named `iOS-IntegrationTests-{Plain|VaultFormat6|VaultFormat7}-<runID>` can belong to a running build of an older release, so they are only deleted when empty or when their newest file is older than 24 hours.
-
-## Important Notes
-
-The respective `CloudProvider` is tested here very generally for the specifications of the `CloudProvider` protocol. Special characteristics of the cloud provider must be tested separately.
-
-### Box
-
-- Correct use of the upload session (file size >= 50 MiB), tested with a lowered threshold in `BoxTests`.
-
-### Dropbox
-
-- Correct use of the upload session (file size >= 150 MiB), tested with lowered limits in `DropboxTests`.
-
-### Google Drive
-
-- Correct use of the cache for `resolvePath`.
-
-### Microsoft Graph
-
-- Correct use of the cache for `resolvePath`.
-- Downloads from an item's pre-authenticated download URL instead of `/content`, tested in `MicrosoftGraphTests`. The conformance tests can't tell the two apart, because a refused download URL falls back to `/content`.
-- Uploads of more than one upload-session chunk (5 MiB), tested with a lowered chunk length in `MicrosoftGraphTests`.
-
-### SharePoint
-
-- Fetching a drive by its identifier through `MicrosoftGraphDiscovery`, tested in `SharePointTests`. The conformance tests don't cover it, because the backend finds its drive among the site's drives.
-- Uploads of more than one upload-session chunk, tested with a lowered chunk length in `SharePointTests`.
-
-### pCloud
-
-- Correct use of the cache for `resolvePath`.
-
-### S3
-
-- Correct use of `multiPartCopy`.
+Each run works in `/iOS-IntegrationTests-<timestamp>-<runID>` on each provider and deletes it at the end. A root of its own per run avoids the eventual consistency races on S3 and pCloud, where deleting a path and immediately recreating it can fail. A run that is killed can't delete its root, so each run starts by deleting such folders that are older than 24 hours.

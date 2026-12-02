@@ -42,6 +42,7 @@ enum IntegrationProvider: String, CaseIterable, Codable, Sendable {
 	}
 }
 
+/// Vault format 7 has no backend, because its decorators differ from those of format 8 only in `createFolder`, which the unit tests cover. Its cipher combo, `sivCtrMac`, runs in the `vf6` backend, because the `vf8` vault uses `sivGcm` like a new vault of the app.
 enum IntegrationVaultFormat: String, CaseIterable, Codable, Sendable {
 	case plain
 	case vf6

@@ -13,6 +13,8 @@ public enum MicrosoftGraphCredentialError: Error {
 	case noUsername
 }
 
+/// The login of a Microsoft account, which the MSAL application of its `MicrosoftGraphSetup` keeps. Persist the identifier and the type to re-create the credential later.
+///
 /// `@unchecked Sendable`: all stored properties are immutable. `clientApplication` is only called by `getUsername()` and `deauthenticate()`, which are isolated to the main actor because MSAL doesn't document that it may be called from any thread.
 public final class MicrosoftGraphCredential: @unchecked Sendable {
 	public let identifier: String
@@ -32,6 +34,11 @@ public final class MicrosoftGraphCredential: @unchecked Sendable {
 		self.clientApplication = clientApplication
 	}
 
+	/**
+	 Returns the account's username from the MSAL application's cache, without a request.
+
+	 - Throws: `MicrosoftGraphCredentialError.noUsername` if the account has no username, and otherwise what MSAL's account lookup throws.
+	 */
 	@MainActor
 	public func getUsername() throws -> String {
 		let account = try clientApplication.account(forIdentifier: identifier)
@@ -41,6 +48,7 @@ public final class MicrosoftGraphCredential: @unchecked Sendable {
 		return username
 	}
 
+	/// Removes the account from the MSAL application's cache, without revoking its tokens.
 	@MainActor
 	public func deauthenticate() throws {
 		let account = try clientApplication.account(forIdentifier: identifier)

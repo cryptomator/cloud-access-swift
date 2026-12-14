@@ -176,7 +176,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func suspendedAccountIsNotRefreshed() async throws {
+		func suspendedAccountIsNotRefreshed() async {
 			for body in [#"{"error_summary":"user_suspended/..","error":{".tag":"user_suspended"}}"#, #"{"error_summary":"user_suspended/..","error":"user_suspended"}"#] {
 				URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 401, body: body)]
 

@@ -101,7 +101,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemMetadataWithCancelledRequest() async throws {
+		func fetchItemMetadataWithCancelledRequest() async {
 			URLProtocolMock.requestHandler.append({ _ in
 				throw URLError(.cancelled)
 			})
@@ -1014,7 +1014,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFileWithNoInternetConnectionError() async throws {
+		func moveFileWithNoInternetConnectionError() async {
 			URLProtocolMock.requestHandler.append({ _ in
 				throw URLError(.notConnectedToInternet)
 			})

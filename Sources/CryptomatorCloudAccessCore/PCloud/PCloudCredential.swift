@@ -120,7 +120,11 @@ public final class PCloudCredential: Sendable {
 		return try tokenSource.storedUsername()
 	}
 
-	/// Asks pCloud for the account's email, and stores it with the login if it changed.
+	/**
+	 Asks pCloud for the account's email, and stores it with the login if it changed.
+
+	 - Throws: `CloudProviderError.unauthorized` if no login is stored or pCloud rejects it, `CloudProviderError.noInternetConnection` without a connection, and otherwise what reading the stored login, the request or its response throws.
+	 */
 	@concurrent
 	public func getUsername() async throws -> String {
 		return try await getUsername(client: .foreground(tokenSource: tokenSource))
@@ -132,7 +136,7 @@ public final class PCloudCredential: Sendable {
 		return email
 	}
 
-	/// Deletes the stored token. It stays valid at pCloud, which offers no revocation of an OAuth token.
+	/// Deletes the stored token, after which the providers of the account throw `CloudProviderError.unauthorized` from their next request, in every process that shares the token storage. The token stays valid at pCloud, which offers no revocation of an OAuth token.
 	@concurrent
 	public func deauthenticate() async throws {
 		try await tokenSource.deauthenticate()

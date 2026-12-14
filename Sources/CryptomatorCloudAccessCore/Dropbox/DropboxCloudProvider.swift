@@ -34,6 +34,7 @@ public final class DropboxCloudProvider: CloudProvider {
 	 Creates a Dropbox provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on a foreground URL session.
 
 	 - Parameter maxPageSize: The number of items that a listing asks Dropbox for per page, capped at 2000. Dropbox treats it as approximate, so a page can hold slightly more items.
+	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
 	 - Parameter sharedContainerIdentifier: The container into which the background URL session downloads files, which an app extension must share with its app, or `nil` in the app.
 	 */
 	public static func withBackgroundSession(credential: DropboxCredential, maxPageSize: Int = .max, sessionIdentifier: String, sharedContainerIdentifier: String?) -> DropboxCloudProvider {
@@ -94,6 +95,8 @@ public final class DropboxCloudProvider: CloudProvider {
 	}
 
 	/**
+	 A file of 150 MiB or more is uploaded through an upload session, whose chunk tasks aren't passed to `onTaskCreation`.
+
 	 - Warning: This function is not atomic, because the existence of the parent folder is checked first, otherwise Dropbox creates the missing folders automatically.
 	 */
 	@concurrent

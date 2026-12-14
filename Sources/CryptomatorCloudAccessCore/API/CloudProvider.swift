@@ -69,7 +69,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the file to download.
 	 - Parameter localURL: The local URL of the desired download location.
 	 - Parameter progress: (Optional) A fresh `Progress` that the caller owns in order to observe the download. The provider is its exclusive writer and sets its unit counts. It completes only when this method returns, not already when all bytes are transferred. If this method throws, it stays incomplete.
-	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionDownloadTask`, if the provider downloads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionDownloadTask`.
+	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionDownloadTask`, if the provider downloads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionDownloadTask`. Every network provider calls it, also through a vault provider. The local file system provider never does.
 	 - Precondition: `localURL` must be a file URL.
 	 - Postcondition: The file is stored at `localURL`.
 	 - Postcondition: The returned metadata has the item type `.file`, and its `size` property is set to the size of the file stored at `localURL`.
@@ -94,7 +94,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the desired upload location.
 	 - Parameter replaceExisting: If true, overwrite the existing file at `cloudPath`.
 	 - Parameter progress: (Optional) A fresh `Progress` that the caller owns in order to observe the upload. The provider is its exclusive writer and sets its unit counts. It completes only when this method returns, not already when all bytes are transferred. If this method throws, it stays incomplete.
-	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionUploadTask`, if the provider uploads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionUploadTask`, unless the upload passed its commit point before it created the task.
+	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionUploadTask`, if the provider uploads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionUploadTask`, unless the upload passed its commit point before it created the task. Every network provider calls it, also through a vault provider, unless it uploads the file in chunks (see the provider's `uploadFile`). Through a vault provider, the encrypted file's size decides. The local file system provider never calls it.
 	 - Precondition: `localURL` must be a file URL.
 	 - Postcondition: The file is stored at `cloudPath`.
 	 - Postcondition: The `size` property of the returned metadata is set to the size of the uploaded file in the cloud and must not be `nil`.

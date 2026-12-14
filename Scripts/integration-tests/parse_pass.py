@@ -42,6 +42,8 @@ def runner_error_cause(node):
         return "the test process crashed before testing started" if crashed else "the test process exited before testing started"
     return "the test runner reported an error"
 
+# A provider-specific suite is named after its provider token, e.g. `GoogleDriveTests` for `googledrive`, so that a failed test of
+# it is re-run with that provider selected. Any other test without backend arguments gets `-` and is re-run with the main pass's filter.
 def token_for(node_identifier):
     match = re.search(r"(?:^|/)ProviderSpecific/([^/]+)Tests/", node_identifier)
     return match.group(1).lower() if match else "-"

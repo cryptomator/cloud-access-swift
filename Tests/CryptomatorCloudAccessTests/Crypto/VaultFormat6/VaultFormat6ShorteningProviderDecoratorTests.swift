@@ -78,7 +78,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemListWithCancelledNameLookup() async throws {
+		func fetchItemListWithCancelledNameLookup() async {
 			provider.transferHook = { cloudPath, _ in
 				if cloudPath.path == "pathToVault/m/2Q/OD/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng" {
 					throw CancellationError()

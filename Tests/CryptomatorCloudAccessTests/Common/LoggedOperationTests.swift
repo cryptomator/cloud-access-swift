@@ -30,7 +30,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func failureLogsErrorBeforeConversionAndThrowsConvertedError() async throws {
+		func failureLogsErrorBeforeConversionAndThrowsConvertedError() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()

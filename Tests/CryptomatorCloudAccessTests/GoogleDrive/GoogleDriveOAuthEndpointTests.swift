@@ -43,7 +43,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func tokenWithoutRefreshTokenThrowsUnauthorizedWithoutRequest() async throws {
+		func tokenWithoutRefreshTokenThrowsUnauthorizedWithoutRequest() async {
 			await #expect(throws: CloudProviderError.unauthorized) { try await GoogleDriveOAuthEndpoint.mocked().refresh(OAuthToken(accessToken: "OLD", refreshToken: nil, expiresAt: nil)) }
 		}
 	}

@@ -70,7 +70,11 @@ public final class GoogleDriveCredential: Sendable {
 		return try tokenSource.hasStoredToken()
 	}
 
-	/// Returns the account's email that was stored with the login, without a request.
+	/**
+	 Returns the account's email that was stored with the login, without a request.
+
+	 - Returns: `nil` if no email was stored yet, e.g., for a login whose ID token held no email, until `getUsername()` stores one.
+	 */
 	public func cachedUsername() throws -> String? {
 		return try tokenSource.storedUsername()
 	}

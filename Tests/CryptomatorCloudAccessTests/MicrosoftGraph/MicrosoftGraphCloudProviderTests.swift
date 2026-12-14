@@ -128,7 +128,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func pageTokenOutsideGraphIsInvalidWithoutRequest() async throws {
+		func pageTokenOutsideGraphIsInvalidWithoutRequest() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"value":[]}"#)]
 
 			for pageToken in ["https://evil.example/v1.0/me/drive/items/D/children?$skiptoken=X", "http://graph.microsoft.com/v1.0/me/drive/items/D/children", "https://graph.microsoft.com.evil.example/v1.0", "not a URL"] {
@@ -138,7 +138,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func badRequestForPageTokenIsPageTokenInvalid() async throws {
+		func badRequestForPageTokenIsPageTokenInvalid() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 400)]
 
 			await #expect(throws: CloudProviderError.pageTokenInvalid) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: "https://graph.microsoft.com/v1.0/me/drive/items/D/children?$skiptoken=STALE") }
@@ -225,7 +225,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func rootDownloadThrowsItemTypeMismatchWithoutRequest() async throws {
+		func rootDownloadThrowsItemTypeMismatchWithoutRequest() async {
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.downloadFile(from: .root, to: tmpDirURL.appending(component: "root", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil) }
 		}
 
@@ -282,7 +282,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func pathLookupEscapesNameAsOneComponent() async throws {
+		func pathLookupEscapesNameAsOneComponent() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404, onRequest: requests.record)]
 
@@ -706,7 +706,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func deletedFileThrowsItemNotFoundAfterFallback() async throws {
+		func deletedFileThrowsItemNotFoundAfterFallback() async {
 			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
 			URLProtocolMock.requestHandler = directDownloadPreparation() + [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 404)]
 
@@ -796,7 +796,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationBeforeFallbackStopsDownload() async throws {
+		func cancellationBeforeFallbackStopsDownload() async {
 			let provider = provider
 			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
 			let canceller = TaskCanceller<CloudItemMetadata>()
@@ -889,7 +889,7 @@ extension UnitTests {
 
 		/// Graph may have applied a delete whose response was lost, so the next read looks the path up instead of reaching the item by its old identifier.
 		@Test
-		func deleteWithLostResponseLeavesPathUncached() async throws {
+		func deleteWithLostResponseLeavesPathUncached() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem),

@@ -28,6 +28,7 @@ extension UnitTests {
 				(URL(string: "https://contoso.sharepoint.com/sites/A%2FB"), "/v1.0/sites/contoso.sharepoint.com:/sites/A%2FB"),
 				(URL(string: "https://contoso.sharepoint.com/sites/%FF"), "/v1.0/sites/contoso.sharepoint.com:/sites/%FF"),
 				(URL(string: "https://contoso.sharepoint.com/sites/Team?web=1"), "/v1.0/sites/contoso.sharepoint.com:/sites/Team"),
+				(URL(string: "https://contoso.sharepoint.de/sites/Team"), "/v1.0/sites/contoso.sharepoint.de:/sites/Team"),
 				(URL(string: "Team", relativeTo: URL(string: "https://contoso.sharepoint.com/sites/")), "/v1.0/sites/contoso.sharepoint.com:/sites/Team")
 			]
 			for testCase in cases {
@@ -120,7 +121,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func malformedBodyIsPassedThrough() async throws {
+		func malformedBodyIsPassedThrough() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"name":"Documents"}"#)]
 
 			await #expect(throws: DecodingError.self) { try await discovery.fetchDrive(for: "DRIVE") }

@@ -24,7 +24,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationCancelsWebAuthSession() async throws {
+		func cancellationCancelsWebAuthSession() async {
 			let started = TestSignal("started")
 			let cancelled = TestSignal("cancelled")
 			let login = Task { @MainActor in

@@ -61,7 +61,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancelledTaskStoresNothing() async throws {
+		func cancelledTaskStoresNothing() async {
 			let idToken = GoogleDriveCredentialTests.idToken(claims: #"{"iss":"https://accounts.google.com","aud":"CLIENT-ID","iat":1792000000,"exp":1792003600,"sub":"112233","email":"user@example.com"}"#)
 			let oauth: OAuthPersistence = oauth
 			let authentication = cancelledTask {

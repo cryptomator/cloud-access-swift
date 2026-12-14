@@ -55,7 +55,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationCancelsSession() async throws {
+		func cancellationCancelsSession() async {
 			let session = WebLoginSessionMock()
 			let login = Task {
 				try await WebAuthenticationSessionTests.run(session)
@@ -69,7 +69,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func completionAfterCancellationIsIgnored() async throws {
+		func completionAfterCancellationIsIgnored() async {
 			let session = WebLoginSessionMock()
 			let login = Task {
 				try await WebAuthenticationSessionTests.run(session)
@@ -85,7 +85,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancelledTaskStartsNoSession() async throws {
+		func cancelledTaskStartsNoSession() async {
 			let session = WebLoginSessionMock()
 
 			await #expect(throws: CancellationError.self) {

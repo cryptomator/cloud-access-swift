@@ -233,7 +233,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func bodiesOfDownloadsAreNotLogged() async throws {
+		func bodiesOfDownloadsAreNotLogged() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -250,7 +250,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func errorMessageFromAnotherOriginIsDropped() async throws {
+		func errorMessageFromAnotherOriginIsDropped() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(statusCode: 302, headerFields: ["Location": "https://drive.usercontent.google.com/download?id=F&token=TOKEN"]),
 				URLProtocolMock.handler(statusCode: 404, body: #"{"error":{"code":404,"message":"https://drive.usercontent.google.com/download?id=F&token=SECRET-TOKEN","errors":[{"reason":"notFound"}]}}"#)

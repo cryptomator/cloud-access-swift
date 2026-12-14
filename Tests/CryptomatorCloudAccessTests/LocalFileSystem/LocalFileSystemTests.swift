@@ -107,7 +107,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemListWithTypeMismatchError() async throws {
+		func fetchItemListWithTypeMismatchError() async {
 			let dirURL = tmpDirURL.appending(component: "dir", directoryHint: .isDirectory)
 			FileManager.default.createFile(atPath: dirURL.path, contents: nil, attributes: nil)
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
@@ -236,7 +236,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func uploadFileWithAlreadyExistsError() async throws {
+		func uploadFileWithAlreadyExistsError() async {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: localURL.path, contents: nil, attributes: nil)
 			let fileURL = tmpDirURL.appending(component: "file", directoryHint: .notDirectory)
@@ -261,7 +261,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func uploadFileWithParentFolderDoesNotExistError() async throws {
+		func uploadFileWithParentFolderDoesNotExistError() async {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: localURL.path, contents: nil, attributes: nil)
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), replaceExisting: false) }

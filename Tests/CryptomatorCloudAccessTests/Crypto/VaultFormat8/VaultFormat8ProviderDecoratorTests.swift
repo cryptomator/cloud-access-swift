@@ -79,7 +79,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func createFolderWithCancellationBeforeFirstRemoteChange() async throws {
+		func createFolderWithCancellationBeforeFirstRemoteChange() async {
 			let decorator: VaultFormat8ProviderDecorator = decorator
 			cryptor.encryptContentHook = { _, _ in
 				withUnsafeCurrentTask { $0?.cancel() }

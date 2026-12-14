@@ -33,7 +33,7 @@ extension IntegrationTests {
 		}
 
 		@Test
-		func transientErrorIsRetriedTwiceInNewContexts() async throws {
+		func transientErrorIsRetriedTwiceInNewContexts() async {
 			let tmpDirURLs = OSAllocatedUnfairLock(initialState: [URL]())
 			await #expect(throws: URLError(.timedOut)) {
 				try await withIntegrationFixture(Runner.backend, budget: .seconds(60), backoffs: [.zero, .zero], semaphore: AsyncSemaphore(permits: 1)) { context in

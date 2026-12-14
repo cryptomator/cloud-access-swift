@@ -76,7 +76,7 @@ extension UnitTests {
 
 		/// The user request finishes even though the task was cancelled meanwhile, so the cancellation is checked before the token is stored.
 		@Test
-		func cancellationDuringUserRequestStoresNothing() async throws {
+		func cancellationDuringUserRequestStoresNothing() async {
 			let userRequested = TestSignal("user requested")
 			let release = DispatchSemaphore(value: 0)
 			URLProtocolMock.requestHandler = [

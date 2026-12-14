@@ -21,7 +21,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func rejectedGrantIsUnauthorized() async throws {
+		func rejectedGrantIsUnauthorized() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 400, body: #"{"error":"invalid_grant","error_description":"Refresh token has expired"}"#)]
 
 			await #expect(throws: CloudProviderError.unauthorized) { try await post() }
@@ -29,7 +29,7 @@ extension UnitTests {
 
 		/// Only a rejected grant, a 400 with `invalid_grant`, means that the user must log in again, so only it maps to `CloudProviderError.unauthorized`.
 		@Test
-		func otherUnsuccessfulResponsesAreNotUnauthorized() async throws {
+		func otherUnsuccessfulResponsesAreNotUnauthorized() async {
 			let cases = [
 				TokenErrorCase(statusCode: 500, body: #"{"error":"invalid_grant","error_description":"Try again"}"#, expectedError: .unsuccessfulResponse(statusCode: 500, error: "invalid_grant", errorDescription: "Try again")),
 				TokenErrorCase(statusCode: 400, body: #"{"error":"invalid_client","error_description":"The client credentials are invalid"}"#, expectedError: .unsuccessfulResponse(statusCode: 400, error: "invalid_client", errorDescription: "The client credentials are invalid")),
@@ -43,7 +43,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func offlineRequestThrowsNoInternetConnection() async throws {
+		func offlineRequestThrowsNoInternetConnection() async {
 			URLProtocolMock.requestHandler = [{ _ in throw URLError(.notConnectedToInternet) }]
 
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await post() }
@@ -81,7 +81,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancelledRequestThrowsCancellationError() async throws {
+		func cancelledRequestThrowsCancellationError() async {
 			URLProtocolMock.requestHandler = [{ _ in throw URLError(.cancelled) }]
 
 			await #expect(throws: CancellationError.self) { try await post() }

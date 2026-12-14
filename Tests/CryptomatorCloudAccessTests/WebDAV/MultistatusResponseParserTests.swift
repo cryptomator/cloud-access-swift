@@ -71,7 +71,7 @@ extension UnitTests {
 
 		/// A cap breach fails the body, even after a member that failed.
 		@Test
-		func oversizedStatusAfterFailedMemberThrowsUnexpectedResponse() throws {
+		func oversizedStatusAfterFailedMemberThrowsUnexpectedResponse() {
 			let oversized = String(repeating: "a", count: WebDAVXMLLimits.maxTextLength)
 			let data = getMultistatusData(forContent: "<d:response><d:href>/folder/a.txt</d:href><d:status>HTTP/1.1 423 Locked</d:status></d:response><d:response><d:href>/folder/b.txt</d:href><d:status>HTTP/1.1 423 \(oversized)</d:status></d:response>")
 			#expect(throws: WebDAVError.unexpectedResponse) { try MultistatusResponseParser.statusCodes(in: data) }
@@ -79,7 +79,7 @@ extension UnitTests {
 
 		/// The line names the cap that aborted the parsing, so that it tells the delegate's abort from the guard's refusal of the same error.
 		@Test
-		func abortLogsExceededCap() throws {
+		func abortLogsExceededCap() {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -99,18 +99,18 @@ extension UnitTests {
 
 		/// `XMLParser` parses this body, so `unexpectedResponse` shows that the guard refused it.
 		@Test
-		func tooManyAttributesThrowsUnexpectedResponse() throws {
+		func tooManyAttributesThrowsUnexpectedResponse() {
 			#expect(throws: WebDAVError.unexpectedResponse) { try MultistatusResponseParser.statusCodes(in: responseWithTooManyAttributes(value: "v")) }
 		}
 
 		@Test
-		func doctypeThrowsUnexpectedResponse() throws {
+		func doctypeThrowsUnexpectedResponse() {
 			let data = Data("<!DOCTYPE d:multistatus>".utf8) + response(status: "HTTP/1.1 423 Locked")
 			#expect(throws: WebDAVError.unexpectedResponse) { try MultistatusResponseParser.statusCodes(in: data) }
 		}
 
 		@Test
-		func refusalLogsConstructWithoutContent() throws {
+		func refusalLogsConstructWithoutContent() {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()

@@ -63,7 +63,7 @@ extension UnitTests {
 		}
 
 		@Test(arguments: ["/..", "one/two"])
-		func getOfPathThatNeverReachesRootThrowsInvalidPathWithoutLookup(path: String) async throws {
+		func getOfPathThatNeverReachesRootThrowsInvalidPathWithoutLookup(path: String) async {
 			let lookups = OSAllocatedUnfairLock(initialState: 0)
 			await #expect(throws: CloudProviderError.invalidPath) {
 				_ = try await cache.get(CloudPath(path), onMiss: { _, _ in
@@ -347,7 +347,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func verifiedDirectoryWithAncestorRepeatingDirIdReadsNoFurtherDirFile() async throws {
+		func verifiedDirectoryWithAncestorRepeatingDirIdReadsNoFurtherDirFile() async {
 			let reads = OSAllocatedUnfairLock(initialState: [String]())
 			await #expect(throws: VaultFormatError.invalidDirectoryReference) {
 				_ = try await cache.verifiedDirectory(CloudPath("/one/two/three"), readDirId: { cleartextPath, _ in
@@ -359,7 +359,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func verifiedDirectoryWithMissingAncestorDirFileThrowsItemNotFound() async throws {
+		func verifiedDirectoryWithMissingAncestorDirFileThrowsItemNotFound() async {
 			await #expect(throws: CloudProviderError.itemNotFound) {
 				_ = try await cache.verifiedDirectory(CloudPath("/one/two"), readDirId: { _, _ in
 					throw CloudProviderError.itemNotFound
@@ -382,7 +382,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func verifiedDirectoryRejectsRoot() async throws {
+		func verifiedDirectoryRejectsRoot() async {
 			let reads = OSAllocatedUnfairLock(initialState: 0)
 			await #expect(throws: VaultFormatError.invalidDirectoryReference) {
 				_ = try await cache.verifiedDirectory(.root, readDirId: { _, _ in
@@ -394,7 +394,7 @@ extension UnitTests {
 		}
 
 		@Test(arguments: ["/..", "one/two"])
-		func verifiedDirectoryRejectsUnresolvablePath(path: String) async throws {
+		func verifiedDirectoryRejectsUnresolvablePath(path: String) async {
 			let reads = OSAllocatedUnfairLock(initialState: 0)
 			await #expect(throws: CloudProviderError.invalidPath) {
 				_ = try await cache.verifiedDirectory(CloudPath(path), readDirId: { _, _ in

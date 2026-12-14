@@ -47,7 +47,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func finalServerErrorKeepsCodeAndMessage() async throws {
+		func finalServerErrorKeepsCodeAndMessage() async {
 			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 503, body: #"{"code":"unavailable","message":"Unavailable"}"#), count: 6)
 
 			await #expect(throws: BoxError.apiError(statusCode: 503, code: "unavailable", message: "Unavailable")) { try await client.user() }
@@ -98,7 +98,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func commitThatStaysNotReadyThrowsFileNotReady() async throws {
+		func commitThatStaysNotReadyThrowsFileNotReady() async {
 			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 202, headerFields: ["Retry-After": "1"]), count: 5)
 
 			await #expect(throws: BoxError.fileNotReady) { try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=") }
@@ -245,7 +245,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func bodiesOfDownloadsAreNotLogged() async throws {
+		func bodiesOfDownloadsAreNotLogged() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -262,7 +262,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func errorMessageFromAnotherOriginIsDropped() async throws {
+		func errorMessageFromAnotherOriginIsDropped() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(statusCode: 302, headerFields: ["Location": "https://dl.boxcloud.com/d/1/PATH/file.txt"]),
 				URLProtocolMock.handler(statusCode: 404, body: #"{"type":"error","status":404,"code":"not_found","message":"https://dl.boxcloud.com/d/1/SECRET-PATH/file.txt"}"#)

@@ -50,12 +50,12 @@ extension UnitTests {
 		}
 
 		@Test
-		func missingLocalFileThrowsItemNotFoundBeforeRootTarget() async throws {
+		func missingLocalFileThrowsItemNotFoundBeforeRootTarget() async {
 			await #expect(throws: CloudProviderError.itemNotFound) { try await makePreflight().prepareUpload(from: tmpDirURL.appending(component: "missing", directoryHint: .notDirectory), to: .root, replaceExisting: true) }
 		}
 
 		@Test
-		func pathsThatNeverReachRootThrowWithoutLookup() async throws {
+		func pathsThatNeverReachRootThrowWithoutLookup() async {
 			let preflight = makePreflight()
 
 			for path in ["/../x", "a/b", "x"] {
@@ -98,7 +98,7 @@ extension UnitTests {
 		// MARK: - Sources
 
 		@Test
-		func sourceOfOtherTypeThrowsItemTypeMismatchAndLogsOnce() async throws {
+		func sourceOfOtherTypeThrowsItemTypeMismatchAndLogsOnce() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -143,7 +143,7 @@ extension UnitTests {
 
 		/// The folder at the path was replaced after the target's folder was resolved, while the source was looked up, so the move would enter or leave a folder that is no longer at the path.
 		@Test
-		func moveWithinReplacedFolderThrowsInconsistentCacheBeforeTargetLookup() async throws {
+		func moveWithinReplacedFolderThrowsInconsistentCacheBeforeTargetLookup() async {
 			let cache = cache
 			let preflight = makePreflight { name, folderItem in
 				if folderItem.identifier == "D" {
@@ -310,13 +310,13 @@ extension UnitTests {
 		// MARK: - Moves
 
 		@Test
-		func missingTargetParentThrowsBeforeSourceIsResolved() async throws {
+		func missingTargetParentThrowsBeforeSourceIsResolved() async {
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await makePreflight().prepareMove(from: CloudPath("/a"), to: CloudPath("/missing/b"), type: .file, operation: "moveFile") }
 			#expect(lookups.calls == ["0/missing"])
 		}
 
 		@Test
-		func missingSourceThrowsItemNotFoundWithoutTargetLookup() async throws {
+		func missingSourceThrowsItemNotFoundWithoutTargetLookup() async {
 			await #expect(throws: CloudProviderError.itemNotFound) { try await makePreflight().prepareMove(from: CloudPath("/a"), to: CloudPath("/folder/b"), type: .file, operation: "moveFile") }
 			#expect(lookups.calls == ["0/a"])
 		}

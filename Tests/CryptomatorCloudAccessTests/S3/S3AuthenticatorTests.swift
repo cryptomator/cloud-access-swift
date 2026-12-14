@@ -88,7 +88,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func wrongSecretBehindWrongRegionThrowsUnauthorized() async throws {
+		func wrongSecretBehindWrongRegionThrowsUnauthorized() async {
 			URLProtocolMock.requestHandler = [
 				S3AuthenticatorTests.authorizationHeaderMalformed(region: "eu-west-1"),
 				S3AuthenticatorTests.signatureDoesNotMatch()
@@ -180,7 +180,7 @@ extension UnitTests {
 
 		/// A wrong-region error to the path-style request shows that the server took it, so the failure of the listing in the corrected region counts.
 		@Test
-		func correctsRegionAfterPathStyleFallback() async throws {
+		func correctsRegionAfterPathStyleFallback() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				S3MockResponse.failure(.serverCertificateUntrusted, requests),
@@ -218,7 +218,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func doesNotFallBackAfterUnauthorized() async throws {
+		func doesNotFallBackAfterUnauthorized() async {
 			URLProtocolMock.requestHandler = [
 				S3AuthenticatorTests.signatureDoesNotMatch(),
 				S3AuthenticatorTests.listing()
@@ -244,7 +244,7 @@ extension UnitTests {
 		// MARK: - Cancellation
 
 		@Test
-		func throwsCancellationErrorInCancelledTaskWithoutRequest() async throws {
+		func throwsCancellationErrorInCancelledTaskWithoutRequest() async {
 			URLProtocolMock.requestHandler = [S3AuthenticatorTests.listing()]
 
 			await #expect(throws: CancellationError.self) {
@@ -257,7 +257,7 @@ extension UnitTests {
 
 		/// The client doesn't check for cancellation before it throws a failure that it doesn't retry, so only the check before a further listing stops the correction.
 		@Test
-		func doesNotCorrectAfterCancellationDuringFirstListing() async throws {
+		func doesNotCorrectAfterCancellationDuringFirstListing() async {
 			let triggers: [(name: String, response: Handler)] = [
 				("TLS failure", S3MockResponse.failure(.serverCertificateUntrusted)),
 				("wrong region", S3AuthenticatorTests.permanentRedirect(toRegion: "eu-central-1"))
@@ -282,7 +282,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func throwsCancellationErrorAfterCancellationDuringPathStyleListing() async throws {
+		func throwsCancellationErrorAfterCancellationDuringPathStyleListing() async {
 			let canceller = TaskCanceller<S3Credential>()
 			let signatureDoesNotMatch = S3AuthenticatorTests.signatureDoesNotMatch()
 			URLProtocolMock.requestHandler = [

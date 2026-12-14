@@ -27,6 +27,8 @@ private extension FileManager {
  Cloud provider for local file system.
 
  Since the local file system is not actually a cloud, the naming might be confusing. However, iCloud Drive can be accessed via the local file system and this provider contains code to handle offloaded items.
+
+ Cloud paths are absolute and resolve against the root URL, so `CloudPath("/")` names the root URL itself and `CloudPath("/Documents/file.txt")` names `Documents/file.txt` below it. Every operation coordinates its access to the item at its cloud path with `NSFileCoordinator`. A move coordinates only its source.
  */
 public final class LocalFileSystemProvider: CloudProvider {
 	private let rootURL: URL
@@ -37,6 +39,11 @@ public final class LocalFileSystemProvider: CloudProvider {
 	private let tmpDirURL: URL
 	private let securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)
 
+	/**
+	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. The first page of a listing reads the whole folder, whose items the provider saves on disk and returns page by page.
+	 - Precondition: `rootURL` must be a file URL.
+	 - Throws: An error of the file system or of SQLite if the provider can't create its cache in the temporary folder, e.g., when the disk is full.
+	 */
 	public convenience init(rootURL: URL, maxPageSize: Int = .max) throws {
 		try self.init(rootURL: rootURL, maxPageSize: maxPageSize, securityScopedAccess: (start: { $0.startAccessingSecurityScopedResource() }, stop: { $0.stopAccessingSecurityScopedResource() }))
 	}

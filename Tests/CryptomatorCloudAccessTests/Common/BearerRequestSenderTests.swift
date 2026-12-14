@@ -73,7 +73,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func failedRefreshIsThrown() async throws {
+		func failedRefreshIsThrown() async {
 			let sender = BearerRequestSender(tokenSource: FailingRefreshTokenSource(), logLabel: "BearerRequestSenderTests", sleep: { [sleeps] in sleeps.sleep(for: $0) })
 			let attempts = ScriptedAttempts([.status(401), .status(200)])
 
@@ -124,7 +124,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func nonTransientTransportErrorIsNotRetried() async throws {
+		func nonTransientTransportErrorIsNotRetried() async {
 			let attempts = ScriptedAttempts([.failure(URLError(.notConnectedToInternet)), .status(200)])
 
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await self.sender.send(self.request, urlLogging: .redacted, policy: .serverErrors(retriesTransportErrors: true), attempt: attempts.attempt) }
@@ -132,7 +132,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func transportErrorAfterLastAttemptIsMapped() async throws {
+		func transportErrorAfterLastAttemptIsMapped() async {
 			let attempts = ScriptedAttempts(Array(repeating: .failure(URLError(.networkConnectionLost)), count: 6))
 
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await self.sender.send(self.request, urlLogging: .redacted, policy: .serverErrors(retriesTransportErrors: true), attempt: attempts.attempt) }
@@ -166,7 +166,7 @@ extension UnitTests {
 		// MARK: - Cancellation
 
 		@Test
-		func cancelledTaskGetsNoToken() async throws {
+		func cancelledTaskGetsNoToken() async {
 			let accessTokenCount = OSAllocatedUnfairLock(initialState: 0)
 			let sender = BearerRequestSender(tokenSource: OAuthTokenSourceStub(onAccessToken: { accessTokenCount.withLock { $0 += 1 } }), logLabel: "BearerRequestSenderTests", sleep: { _ in })
 			let attempts = ScriptedAttempts([.status(200)])
@@ -177,7 +177,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationWhileGettingTokenStopsFirstAttempt() async throws {
+		func cancellationWhileGettingTokenStopsFirstAttempt() async {
 			let sender = BearerRequestSender(tokenSource: OAuthTokenSourceStub(onAccessToken: { withUnsafeCurrentTask { $0?.cancel() } }), logLabel: "BearerRequestSenderTests", sleep: { _ in })
 			let attempts = ScriptedAttempts([.status(200)])
 
@@ -186,7 +186,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationDuringRefreshStopsRetry() async throws {
+		func cancellationDuringRefreshStopsRetry() async {
 			let tokenSource = OAuthTokenSourceStub(onRefresh: { withUnsafeCurrentTask { $0?.cancel() } })
 			let sender = BearerRequestSender(tokenSource: tokenSource, logLabel: "BearerRequestSenderTests", sleep: { _ in })
 			let attempts = ScriptedAttempts([.status(401), .status(200)])
@@ -197,7 +197,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationDuringAttemptSendsNoRefresh() async throws {
+		func cancellationDuringAttemptSendsNoRefresh() async {
 			for refreshesUnauthorized in [true, false] {
 				let tokenSource = OAuthTokenSourceStub()
 				let sender = BearerRequestSender(tokenSource: tokenSource, logLabel: "BearerRequestSenderTests", sleep: { _ in })
@@ -210,7 +210,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationDuringRetryWaitSendsNoFurtherAttempt() async throws {
+		func cancellationDuringRetryWaitSendsNoFurtherAttempt() async {
 			let sender = BearerRequestSender(tokenSource: tokenSource, logLabel: "BearerRequestSenderTests", sleep: { _ in withUnsafeCurrentTask { $0?.cancel() } })
 			let attempts = ScriptedAttempts([.status(503), .status(200)])
 

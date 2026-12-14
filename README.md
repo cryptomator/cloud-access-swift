@@ -12,7 +12,7 @@ Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft
 ## Requirements
 
 - iOS 17.0 or higher
-- Swift 6.2 or higher
+- Swift 6.2.3 or higher
 
 ## Installation
 

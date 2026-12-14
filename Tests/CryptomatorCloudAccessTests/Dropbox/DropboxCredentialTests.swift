@@ -62,7 +62,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func failedAccountRequestStoresNothing() async throws {
+		func failedAccountRequestStoresNothing() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: DropboxCredentialTests.exchangeResponse),
 				URLProtocolMock.handler(statusCode: 400, body: "Error in call to API function")
@@ -76,7 +76,7 @@ extension UnitTests {
 
 		/// The account request finishes even though the task was cancelled meanwhile, so the cancellation is checked before the token is stored.
 		@Test
-		func cancellationDuringAccountRequestStoresNothing() async throws {
+		func cancellationDuringAccountRequestStoresNothing() async {
 			let accountRequested = TestSignal("account requested")
 			let release = DispatchSemaphore(value: 0)
 			URLProtocolMock.requestHandler = [
@@ -104,7 +104,7 @@ extension UnitTests {
 
 		/// The sender returns a 401 on its last attempt before it could refresh, so the login maps it itself.
 		@Test
-		func unauthorizedLastAccountRequestThrowsUnauthorizedAndStoresNothing() async throws {
+		func unauthorizedLastAccountRequestThrowsUnauthorizedAndStoresNothing() async {
 			let accountRequests = RequestRecorder()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxCredentialTests.exchangeResponse)]
 				+ Array(repeating: URLProtocolMock.handler(statusCode: 503, onRequest: accountRequests.record), count: 4)
@@ -119,7 +119,7 @@ extension UnitTests {
 
 		/// Signing in again can't lift a suspension, so the login neither refreshes nor maps it to `unauthorized`.
 		@Test
-		func suspendedAccountLoginThrowsRawErrorAndStoresNothing() async throws {
+		func suspendedAccountLoginThrowsRawErrorAndStoresNothing() async {
 			let accountRequests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: DropboxCredentialTests.exchangeResponse),
@@ -135,7 +135,7 @@ extension UnitTests {
 
 		/// The account request has no route errors, so a 409 isn't mapped like a provider operation's, whose `reset` would be `pageTokenInvalid`.
 		@Test
-		func conflictingAccountRequestStoresNothingAndThrowsRawError() async throws {
+		func conflictingAccountRequestStoresNothingAndThrowsRawError() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: DropboxCredentialTests.exchangeResponse),
 				URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("reset/.."))

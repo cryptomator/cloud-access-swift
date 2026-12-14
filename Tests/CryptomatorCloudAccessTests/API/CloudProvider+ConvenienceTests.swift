@@ -40,7 +40,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func createFolderIfMissingRejectsWithErrorOtherThanItemNotFound() async throws {
+		func createFolderIfMissingRejectsWithErrorOtherThanItemNotFound() async {
 			let itemPath = CloudPath("/AAAAA/BBBB")
 			let provider = ConvenienceCloudProviderMock()
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.createFolderIfMissing(at: itemPath) }
@@ -61,14 +61,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func deleteFolderIfExistingRejectsForUnlistableExistingItem() async throws {
+		func deleteFolderIfExistingRejectsForUnlistableExistingItem() async {
 			let unlistableItemPath = CloudPath("/unlistableFolder")
 			let provider = ConvenienceCloudProviderMock()
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFolderIfExisting(at: unlistableItemPath) }
 		}
 
 		@Test
-		func deleteFolderIfExistingRejectsWithErrorOtherThanItemNotFound() async throws {
+		func deleteFolderIfExistingRejectsWithErrorOtherThanItemNotFound() async {
 			let itemPath = CloudPath("/AAAAA/BBBB")
 			let provider = ConvenienceCloudProviderMock()
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.deleteFolderIfExisting(at: itemPath) }
@@ -91,7 +91,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func checkForItemExistenceRejectsWithErrorOtherThanItemNotFound() async throws {
+		func checkForItemExistenceRejectsWithErrorOtherThanItemNotFound() async {
 			let provider = ConvenienceCloudProviderMock()
 			let itemPath = CloudPath("/AAAAA/BBBB")
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.checkForItemExistence(at: itemPath) }

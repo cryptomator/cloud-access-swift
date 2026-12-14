@@ -61,7 +61,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemListWithCancelledNameLookup() async throws {
+		func fetchItemListWithCancelledNameLookup() async {
 			let nameFilePath = "\(file4C9SDirPath)/name.c9s"
 			provider.transferHook = { cloudPath, _ in
 				if cloudPath.path == nameFilePath {
@@ -373,14 +373,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func deleteFileWithLongNameWithDeletionIncompleteRestoresNameFile() async throws {
+		func deleteFileWithLongNameWithDeletionIncompleteRestoresNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete)
 			await #expect(throws: CloudProviderError.deletionIncomplete) { try await decorator.deleteFile(at: CloudPath("/Directory 3 (Long)/File 6 (Long)")) }
 			#expect(Data("\(String(repeating: "file6", count: 44)).c9r".utf8) == provider.createdFiles["\(VaultTestFormat.directory3)/\(VaultTestFormat.file6C9SName)/name.c9s"])
 		}
 
 		@Test
-		func deleteFolderWithLongNameWithDeletionIncompleteRestoresNameFile() async throws {
+		func deleteFolderWithLongNameWithDeletionIncompleteRestoresNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete, at: [dir3C9SDirPath])
 			await #expect(throws: CloudProviderError.deletionIncomplete) { try await decorator.deleteFolder(at: CloudPath("/Directory 3 (Long)")) }
 			#expect(Data("\(String(repeating: "dir3", count: 55)).c9r".utf8) == provider.createdFiles["\(dir3C9SDirPath)/name.c9s"])
@@ -434,14 +434,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderFromShortToLongNameWithMoveCompletedUploadsNameFileAndRethrows() async throws {
+		func moveFolderFromShortToLongNameWithMoveCompletedUploadsNameFileAndRethrows() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 4 (Long)")) }
 			#expect(Data("\(String(repeating: "dir4", count: 55)).c9r".utf8) == provider.createdFiles["\(rootDir4C9SDirPath)/name.c9s"])
 		}
 
 		@Test
-		func moveFolderWithMoveCompletedAndFailedNameFileUploadThrowsUploadError() async throws {
+		func moveFolderWithMoveCompletedAndFailedNameFileUploadThrowsUploadError() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			provider.transferHook = { cloudPath, _ in
 				if cloudPath.lastPathComponent == "name.c9s" {
@@ -452,7 +452,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderFromLongToShortNameWithMoveCompletedDeletesNameFileAndRethrows() async throws {
+		func moveFolderFromLongToShortNameWithMoveCompletedDeletesNameFileAndRethrows() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFolder(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/Directory 2")) }
 			#expect(provider.deleted == ["\(VaultTestFormat.rootDirectory)/dir2.c9r/name.c9s"])
@@ -460,7 +460,7 @@ extension UnitTests {
 
 		/// The stale name file is never read, so failing to delete it doesn't replace the move's outcome.
 		@Test
-		func moveFolderFromLongToShortNameWithMoveCompletedAndFailedNameFileDeleteRethrowsMoveCompleted() async throws {
+		func moveFolderFromLongToShortNameWithMoveCompletedAndFailedNameFileDeleteRethrowsMoveCompleted() async {
 			provider.mutationFailure = { call, _ in
 				switch call {
 				case "moveFolder": return CloudProviderError.moveCompletedWithSourceRemaining
@@ -472,7 +472,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderFromLongToShortNameWithMoveCompletedAndCancelledNameFileDeleteThrowsCancellationError() async throws {
+		func moveFolderFromLongToShortNameWithMoveCompletedAndCancelledNameFileDeleteThrowsCancellationError() async {
 			provider.mutationFailure = { call, _ in
 				switch call {
 				case "moveFolder": return CloudProviderError.moveCompletedWithSourceRemaining
@@ -492,48 +492,48 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFileFromLongToShortNameWithRefusedSourceDeleteThrowsMoveCompleted() async throws {
+		func moveFileFromLongToShortNameWithRefusedSourceDeleteThrowsMoveCompleted() async {
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFile(from: CloudPath("/File 4 (Long)"), to: CloudPath("/File 3")) }
 		}
 
 		@Test
-		func moveFileFromLongToShortNameWithMoveCompletedKeepsSource() async throws {
+		func moveFileFromLongToShortNameWithMoveCompletedKeepsSource() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFile", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFile(from: CloudPath("/File 4 (Long)"), to: CloudPath("/File 3")) }
 			#expect(provider.deleted == [])
 		}
 
 		@Test
-		func moveFileFromLongToLongNameWithMoveCompletedUploadsNameFileAndRethrows() async throws {
+		func moveFileFromLongToLongNameWithMoveCompletedUploadsNameFileAndRethrows() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFile(from: CloudPath("/File 4 (Long)"), to: CloudPath("/File 6 (Long)")) }
 			#expect(Data("\(String(repeating: "file6", count: 44)).c9r".utf8) == provider.createdFiles["\(rootFile6C9SDirPath)/name.c9s"])
 		}
 
 		@Test
-		func moveFileFromLongToLongNameWithMoveCompletedRestoresSourceNameFile() async throws {
+		func moveFileFromLongToLongNameWithMoveCompletedRestoresSourceNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFile(from: CloudPath("/File 4 (Long)"), to: CloudPath("/File 6 (Long)")) }
 			#expect(Data("\(String(repeating: "file4", count: 44)).c9r".utf8) == provider.createdFiles["\(file4C9SDirPath)/name.c9s"])
 		}
 
 		@Test
-		func moveFolderFromLongToShortNameWithMoveCompletedRestoresSourceNameFile() async throws {
+		func moveFolderFromLongToShortNameWithMoveCompletedRestoresSourceNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFolder(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/Directory 2")) }
 			#expect(Data("\(String(repeating: "dir3", count: 55)).c9r".utf8) == provider.createdFiles["\(dir3C9SDirPath)/name.c9s"])
 		}
 
 		@Test
-		func moveFolderFromLongToLongNameWithMoveCompletedRestoresSourceNameFile() async throws {
+		func moveFolderFromLongToLongNameWithMoveCompletedRestoresSourceNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFolder(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/Directory 1/Directory 4 (Long)")) }
 			#expect(Data("\(String(repeating: "dir3", count: 55)).c9r".utf8) == provider.createdFiles["\(dir3C9SDirPath)/name.c9s"])
 		}
 
 		@Test
-		func moveFileFromLongToLongNameWithMoveCompletedAndFailedTargetNameFileUploadRestoresSourceNameFile() async throws {
+		func moveFileFromLongToLongNameWithMoveCompletedAndFailedTargetNameFileUploadRestoresSourceNameFile() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			let targetNameFilePath = "\(rootFile6C9SDirPath)/name.c9s"
 			provider.transferHook = { cloudPath, _ in
@@ -547,7 +547,7 @@ extension UnitTests {
 
 		/// The target is complete, so failing to restore the source's name file doesn't replace the move's outcome.
 		@Test
-		func moveFileFromLongToLongNameWithMoveCompletedAndFailedSourceNameFileUploadRethrowsMoveCompleted() async throws {
+		func moveFileFromLongToLongNameWithMoveCompletedAndFailedSourceNameFileUploadRethrowsMoveCompleted() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			let failedSourceNameFileUploads = OSAllocatedUnfairLock(initialState: 0)
 			let sourceNameFilePath = "\(file4C9SDirPath)/name.c9s"
@@ -562,7 +562,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFileFromLongToLongNameWithMoveCompletedAndCancelledSourceNameFileUploadThrowsCancellationError() async throws {
+		func moveFileFromLongToLongNameWithMoveCompletedAndCancelledSourceNameFileUploadThrowsCancellationError() async {
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			let sourceNameFilePath = "\(file4C9SDirPath)/name.c9s"
 			provider.transferHook = { cloudPath, _ in

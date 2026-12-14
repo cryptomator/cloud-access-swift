@@ -46,7 +46,7 @@ extension UnitTests {
 
 		@MainActor
 		@Test
-		func cancellationCancelsLoginFlow() async throws {
+		func cancellationCancelsLoginFlow() async {
 			let started = TestSignal("started")
 			let cancelled = TestSignal("cancelled")
 			let login = Task { @MainActor in

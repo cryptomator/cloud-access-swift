@@ -380,7 +380,7 @@ extension UnitTests {
 
 		/// A caller validates a body that answers a completed remote change, so a cancelled task must not stop it.
 		@Test
-		func validatingDataInCancelledTaskValidates() async throws {
+		func validatingDataInCancelledTaskValidates() async {
 			let task = cancelledTask { try WebDAVXMLGuard.validate(Data("<!DOCTYPE r><r/>".utf8)) }
 			await #expect(throws: WebDAVXMLGuardError.unsupported(.doctype)) { try await task.value }
 		}

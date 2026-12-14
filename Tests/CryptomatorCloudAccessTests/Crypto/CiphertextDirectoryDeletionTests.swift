@@ -85,7 +85,7 @@ extension UnitTests {
 
 		/// The refusal of `dirs/y1` outranks the `unauthorized` of the second page of `dirs/x` in the failure of `dirs/x`, which still keeps `dirs/top` from fetching its second page.
 		@Test
-		func stoppingFailureBehindRefusalFetchesNoFurtherPage() async throws {
+		func stoppingFailureBehindRefusalFetchesNoFurtherPage() async {
 			let provider = CloudProviderMock(folders: ["dirs", "dirs/top", "dirs/x", "dirs/y1"], files: ["dirs/top/a": Data(), "dirs/top/b": Data(), "dirs/x/p": Data(), "dirs/x/q": Data()], maxPageSize: 1)
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete, at: ["dirs/y1"])
 			let listedPages = OSAllocatedUnfairLock(initialState: [String]())
@@ -120,7 +120,7 @@ extension UnitTests {
 		// MARK: - Precedence
 
 		@Test
-		func refusalOutranksOtherFailureOfSamePage() async throws {
+		func refusalOutranksOtherFailureOfSamePage() async {
 			let provider = makeProvider(directories: ["x", "y", "z"], files: ["dirs/top/a", "dirs/top/b", "dirs/top/c"])
 			provider.mutationFailure = { call, cloudPath in
 				guard call == "deleteFolder" else {
@@ -139,7 +139,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func refusalOutranksLaterPageListingFailure() async throws {
+		func refusalOutranksLaterPageListingFailure() async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a", "dirs/top/b"], maxPageSize: 1)
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete, at: ["dirs/x"])
 			provider.listingHook = failingListing(of: "dirs/top", with: CloudProviderError.unauthorized, laterPagesOnly: true)
@@ -150,7 +150,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func unlistableSubdirectoryOutranksLaterPageListingFailure() async throws {
+		func unlistableSubdirectoryOutranksLaterPageListingFailure() async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a", "dirs/top/b"], maxPageSize: 1)
 			provider.listingHook = { cloudPath, pageToken in
 				switch (cloudPath.path, pageToken) {
@@ -167,7 +167,7 @@ extension UnitTests {
 
 		/// The failure of `x` on the first page doesn't stop the delete, and the unlistable `y` on the second page outranks it.
 		@Test
-		func unlistableSubdirectoryOnLaterPageOutranksEarlierFailure() async throws {
+		func unlistableSubdirectoryOnLaterPageOutranksEarlierFailure() async {
 			let provider = makeProvider(directories: ["x", "y"], files: ["dirs/top/a", "dirs/top/b"], maxPageSize: 1)
 			provider.listingHook = { cloudPath, _ in
 				switch cloudPath.path {
@@ -183,7 +183,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func laterPageListingItemNotFoundOutranksEarlierFailure() async throws {
+		func laterPageListingItemNotFoundOutranksEarlierFailure() async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a", "dirs/top/b"], maxPageSize: 1)
 			provider.listingHook = { cloudPath, pageToken in
 				switch (cloudPath.path, pageToken) {
@@ -200,7 +200,7 @@ extension UnitTests {
 
 		/// Of two failures of the same rank, the first item's wins, on one page as on two.
 		@Test(arguments: [1, Int.max])
-		func firstFailureWinsOnTie(maxPageSize: Int) async throws {
+		func firstFailureWinsOnTie(maxPageSize: Int) async {
 			let provider = makeProvider(directories: ["x", "y"], files: ["dirs/top/a", "dirs/top/b"], maxPageSize: maxPageSize)
 			provider.listingHook = { cloudPath, _ in
 				switch cloudPath.path {
@@ -217,7 +217,7 @@ extension UnitTests {
 		// MARK: - Kept Parents
 
 		@Test(arguments: [false, true])
-		func failedSubdirectoryKeepsParentBesideDeletedSibling(failsResolving: Bool) async throws {
+		func failedSubdirectoryKeepsParentBesideDeletedSibling(failsResolving: Bool) async {
 			let provider = makeProvider(directories: ["x", "y"], files: ["dirs/top/a", "dirs/top/b"])
 			provider.listingHook = failsResolving ? nil : failingListing(of: "dirs/x", with: CloudProviderError.quotaInsufficient)
 			let resolve = subdirectories(["a": "x", "b": "y"])
@@ -234,7 +234,7 @@ extension UnitTests {
 
 		/// The refusal of `z` keeps its ancestors although its parent's sibling `y` is deleted.
 		@Test
-		func refusedNestedSubdirectoryKeepsAncestors() async throws {
+		func refusedNestedSubdirectoryKeepsAncestors() async {
 			let provider = makeProvider(directories: ["x", "y", "z"], files: ["dirs/top/a", "dirs/top/b", "dirs/x/c"])
 			provider.mutationFailure = CloudProviderMock.failing("deleteFolder", with: CloudProviderError.deletionIncomplete, at: ["dirs/z"])
 			await #expect(throws: CloudProviderError.deletionIncomplete) {
@@ -260,7 +260,7 @@ extension UnitTests {
 
 		/// A listing can throw `itemNotFound` while the directory still exists, so the delete counts it as deleted only if the directory is gone.
 		@Test
-		func existingSubdirectoryWhoseListingThrowsItemNotFoundKeepsParent() async throws {
+		func existingSubdirectoryWhoseListingThrowsItemNotFoundKeepsParent() async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a"])
 			provider.listingHook = failingListing(of: "dirs/x", with: CloudProviderError.itemNotFound)
 			await #expect(throws: CloudProviderError.itemNotFound) {
@@ -289,7 +289,7 @@ extension UnitTests {
 
 		/// The caller of the folder delete would take a descendant's `itemTypeMismatch` for the deleted folder itself being no folder.
 		@Test
-		func resolvingItemTypeMismatchThrowsItemNotFound() async throws {
+		func resolvingItemTypeMismatchThrowsItemNotFound() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a"])
 			await #expect(throws: CloudProviderError.itemNotFound) {
 				try await deleteDirectory(of: provider) { _ in
@@ -301,7 +301,7 @@ extension UnitTests {
 
 		/// Only a first page tells a file at the path from a directory, so a later page's `itemTypeMismatch` deletes nothing. A subdirectory's is thrown as `itemNotFound`, the directory's own unchanged.
 		@Test(arguments: [false, true])
-		func laterPageItemTypeMismatchKeepsDirectory(inSubdirectory: Bool) async throws {
+		func laterPageItemTypeMismatchKeepsDirectory(inSubdirectory: Bool) async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a", "dirs/top/b", "dirs/x/p", "dirs/x/q"], maxPageSize: 1)
 			provider.listingHook = failingListing(of: inSubdirectory ? "dirs/x" : "dirs/top", with: CloudProviderError.itemTypeMismatch, laterPagesOnly: true)
 			await #expect(throws: inSubdirectory ? CloudProviderError.itemNotFound : .itemTypeMismatch) {
@@ -322,7 +322,7 @@ extension UnitTests {
 		}
 
 		@Test(arguments: [CloudItemType.folder, .symlink, .unknown])
-		func otherItemAtDirectoryPathKeepsParent(itemType: CloudItemType) async throws {
+		func otherItemAtDirectoryPathKeepsParent(itemType: CloudItemType) async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a", "dirs/x"])
 			provider.metadataOverride = CloudProviderMock.reading([itemType], at: "dirs/x")
 			await #expect(throws: CloudProviderError.itemNotFound) {
@@ -334,7 +334,7 @@ extension UnitTests {
 
 		/// On S3, a prefix holding objects can appear beside an object of the same name.
 		@Test
-		func directoryPathRemainingAfterFileDeleteKeepsParent() async throws {
+		func directoryPathRemainingAfterFileDeleteKeepsParent() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a", "dirs/x"])
 			provider.metadataOverride = CloudProviderMock.reading([.file, .folder], at: "dirs/x")
 			await #expect(throws: CloudProviderError.itemNotFound) {
@@ -355,7 +355,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func refusedStrayFileDeleteKeepsParent() async throws {
+		func refusedStrayFileDeleteKeepsParent() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a", "dirs/x"])
 			provider.mutationFailure = CloudProviderMock.failing("deleteFile", with: CloudProviderError.deletionIncomplete)
 			await #expect(throws: CloudProviderError.deletionIncomplete) {
@@ -366,7 +366,7 @@ extension UnitTests {
 
 		/// A folder that another writer created at the path after the metadata read makes the provider refuse the file delete. At the deleted folder's own directory, a raw `itemTypeMismatch` would reach the caller, which would take it for the folder being no folder.
 		@Test
-		func strayFileReplacedByFolderAtTopLevelThrowsItemNotFound() async throws {
+		func strayFileReplacedByFolderAtTopLevelThrowsItemNotFound() async {
 			let provider = makeProvider(directories: [])
 			provider.listingHook = failingListing(of: "dirs/top", with: CloudProviderError.itemTypeMismatch)
 			provider.metadataOverride = CloudProviderMock.reading([.file], at: "dirs/top")
@@ -378,7 +378,7 @@ extension UnitTests {
 
 		/// A file that another writer put at the path after the listing makes the provider refuse the directory's delete, which the caller would take for the deleted folder being no folder.
 		@Test
-		func directoryReplacedByFileBeforeItsDeleteThrowsItemNotFound() async throws {
+		func directoryReplacedByFileBeforeItsDeleteThrowsItemNotFound() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a", "dirs/file"])
 			await #expect(throws: CloudProviderError.itemNotFound) {
 				try await deleteDirectory(of: provider) { _ in
@@ -391,7 +391,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func failedMetadataReadAtDirectoryPathKeepsParent() async throws {
+		func failedMetadataReadAtDirectoryPathKeepsParent() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a", "dirs/x"])
 			provider.metadataHook = { _ in
 				throw CloudProviderError.unauthorized
@@ -405,7 +405,7 @@ extension UnitTests {
 		// MARK: - Directory References
 
 		@Test
-		func dirIdOfDirectoryItselfThrowsInvalidDirectoryReference() async throws {
+		func dirIdOfDirectoryItselfThrowsInvalidDirectoryReference() async {
 			let provider = makeProvider(directories: [], files: ["dirs/top/a"])
 			let listedFolders = OSAllocatedUnfairLock(initialState: [String]())
 			provider.listingHook = CloudProviderMock.listingEachFolderOnce(recordingInto: listedFolders)
@@ -417,7 +417,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func containingDirIdThrowsInvalidDirectoryReference() async throws {
+		func containingDirIdThrowsInvalidDirectoryReference() async {
 			let provider = makeProvider(directories: ["root"], files: ["dirs/top/a"])
 			await #expect(throws: VaultFormatError.invalidDirectoryReference) {
 				try await deleteDirectory(of: provider, containingDirIds: [Data("root".utf8)], subdirectoryIds: subdirectories(["a": "root"]))
@@ -427,7 +427,7 @@ extension UnitTests {
 
 		/// `b` inside `x` refers to `top`, which contains both.
 		@Test
-		func dirIdCycleBelowDirectoryThrowsInvalidDirectoryReference() async throws {
+		func dirIdCycleBelowDirectoryThrowsInvalidDirectoryReference() async {
 			let provider = makeProvider(directories: ["x"], files: ["dirs/top/a", "dirs/x/b"])
 			let listedFolders = OSAllocatedUnfairLock(initialState: [String]())
 			provider.listingHook = CloudProviderMock.listingEachFolderOnce(recordingInto: listedFolders)

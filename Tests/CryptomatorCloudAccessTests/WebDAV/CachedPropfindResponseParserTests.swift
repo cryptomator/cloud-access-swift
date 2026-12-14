@@ -91,7 +91,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func responseStopsAtTheNextElementOnceCancelled() async throws {
+		func responseStopsAtTheNextElementOnceCancelled() async {
 			let cacheMock = cacheMock
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			cacheMock.saveInIndexClosure = { _, _, _ in withUnsafeCurrentTask { $0?.cancel() } }

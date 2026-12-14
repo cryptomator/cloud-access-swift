@@ -55,7 +55,7 @@ extension UnitTests {
 
 		/// Only the listing's response is queued, so a probe of the folder below the root would fail with another error.
 		@Test
-		func fetchItemListWithPageTokenAndRejectedCredentialsThrowsUnauthorized() async throws {
+		func fetchItemListWithPageTokenAndRejectedCredentialsThrowsUnauthorized() async {
 			let provider: S3CloudProvider = provider
 			for folderPath in [CloudPath.root, CloudPath("/foo")] {
 				URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 400, body: "<Error><Code>ExpiredToken</Code></Error>")]
@@ -209,7 +209,7 @@ extension UnitTests {
 
 		/// The error body of a download may be missing, so any 404 means that the file is gone.
 		@Test
-		func downloadFileOfMissingFileThrowsItemNotFound() async throws {
+		func downloadFileOfMissingFileThrowsItemNotFound() async {
 			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"]),
@@ -657,7 +657,7 @@ extension UnitTests {
 
 		/// A page without keys below the prefix may be the listing of a missing folder, so the listing checks the folder even if it left out keys outside the prefix.
 		@Test
-		func listingOfMissingFolderThrowsItemNotFound() async throws {
+		func listingOfMissingFolderThrowsItemNotFound() async {
 			for keys in [[], ["g/other.txt"]] {
 				URLProtocolMock.requestHandler = [
 					S3CloudProviderTests.listing(of: "f/", keys: keys),
@@ -670,7 +670,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func listingOfFileThrowsItemTypeMismatch() async throws {
+		func listingOfFileThrowsItemTypeMismatch() async {
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "f/"),
 				S3CloudProviderTests.listing(of: "f", keys: ["f"])
@@ -705,7 +705,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemMetadataOfRootIgnoresKeyThatStandardizesToRoot() async throws {
+		func fetchItemMetadataOfRootIgnoresKeyThatStandardizesToRoot() async {
 			URLProtocolMock.requestHandler = [S3CloudProviderTests.listing(of: "", keys: [".", ""])]
 
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/")) }
@@ -730,7 +730,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemMetadataDoesNotListFolderAfterSiblingInCancelledTask() async throws {
+		func fetchItemMetadataDoesNotListFolderAfterSiblingInCancelledTask() async {
 			let provider: S3CloudProvider = provider
 			let canceller = TaskCanceller<CloudItemMetadata>()
 			URLProtocolMock.requestHandler = [
@@ -749,7 +749,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemMetadataThrowsItemNotFoundIfOnlySiblingExists() async throws {
+		func fetchItemMetadataThrowsItemNotFoundIfOnlySiblingExists() async {
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder", keys: ["folder.txt"], nextContinuationToken: "next"),
 				S3CloudProviderTests.listing(of: "folder/")
@@ -858,7 +858,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderWithFailedCopyDeletesNothing() async throws {
+		func moveFolderWithFailedCopyDeletesNothing() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"], onRequest: requests.record) + [
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>AccessDenied</Code></Error>", onRequest: requests.record)
@@ -891,7 +891,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveOntoExistingTargetDoesNotCallHook() async throws {
+		func moveOntoExistingTargetDoesNotCallHook() async {
 			let hookCalls = OSAllocatedUnfairLock(initialState: 0)
 			URLProtocolMock.requestHandler = [S3CloudProviderTests.listing(of: "a.txt", keys: ["a.txt"]), S3CloudProviderTests.listing(of: "b.txt", keys: ["b.txt"])]
 			await #expect(throws: CloudProviderError.itemAlreadyExists) {
@@ -902,7 +902,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func throwingHookSendsNoCopy() async throws {
+		func throwingHookSendsNoCopy() async {
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"]) + [URLProtocolMock.handler(body: S3MockResponse.copyObjectResult)]
 			await #expect(throws: HookError()) {
 				try await provider.moveFolder(from: CloudPath("/folder"), to: CloudPath("/target"), beforeFirstChange: { throw HookError() })
@@ -1233,7 +1233,7 @@ extension UnitTests {
 		// MARK: - Refused Deletions
 
 		@Test
-		func deleteFolderWithRefusedKeysDeletesEveryPageAndThrowsDeletionIncomplete() async throws {
+		func deleteFolderWithRefusedKeysDeletesEveryPageAndThrowsDeletionIncomplete() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder/", recursive: true, keys: ["folder/", "folder/a.txt"], nextContinuationToken: "next"),
@@ -1249,7 +1249,7 @@ extension UnitTests {
 
 		/// A 403 for the whole request is a refusal rather than a sign of wrong credentials, because the listings before it succeeded.
 		@Test
-		func deleteFolderWithFailedDeleteRequestOnFirstPageDeletesEveryPage() async throws {
+		func deleteFolderWithFailedDeleteRequestOnFirstPageDeletesEveryPage() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder/", recursive: true, keys: ["folder/a.txt"], nextContinuationToken: "next"),
@@ -1265,7 +1265,7 @@ extension UnitTests {
 
 		/// A later failure must not replace the refusal, because a vault could then skip the error and delete the folder's reference.
 		@Test
-		func deleteFolderWithRefusalThenListingFailureThrowsDeletionIncomplete() async throws {
+		func deleteFolderWithRefusalThenListingFailureThrowsDeletionIncomplete() async {
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder/", recursive: true, keys: ["folder/a.txt"], nextContinuationToken: "next"),
 				URLProtocolMock.handler(body: S3MockResponse.deleteResult(errors: [("folder/a.txt", "AccessDenied")])),
@@ -1277,7 +1277,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func deleteFolderWithTransportFailureDuringBatchResendThrowsDeletionIncomplete() async throws {
+		func deleteFolderWithTransportFailureDuringBatchResendThrowsDeletionIncomplete() async {
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder/", recursive: true, keys: ["folder/a.txt"]),
 				URLProtocolMock.handler(body: S3MockResponse.deleteResult(errors: [("folder/a.txt", "SlowDown")]))
@@ -1289,7 +1289,7 @@ extension UnitTests {
 
 		/// S3 answered, although with a result that can't be read, so the batch counts as refused and the next page is still deleted.
 		@Test
-		func deleteFolderWithUnreadableDeleteResultOnFirstPageDeletesEveryPage() async throws {
+		func deleteFolderWithUnreadableDeleteResultOnFirstPageDeletesEveryPage() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "folder/", recursive: true, keys: ["folder/a.txt"], nextContinuationToken: "next")
@@ -1305,7 +1305,7 @@ extension UnitTests {
 
 		/// The task is cancelled while page 2 is listed, so the check before its deletion stops the delete.
 		@Test
-		func deleteFolderCancelledAfterRefusalThrowsCancellationError() async throws {
+		func deleteFolderCancelledAfterRefusalThrowsCancellationError() async {
 			let provider: S3CloudProvider = provider
 			let canceller = TaskCanceller<Void>()
 			URLProtocolMock.requestHandler = [
@@ -1326,7 +1326,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderWithRefusedKeysCopiesEveryPageAndThrowsMoveCompleted() async throws {
+		func moveFolderWithRefusedKeysCopiesEveryPageAndThrowsMoveCompleted() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"], nextContinuationToken: "next", onRequest: requests.record) + [
 				S3CloudProviderTests.copyObject(requests),
@@ -1344,7 +1344,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderWithFailedDeleteRequestCopiesEveryPageAndThrowsMoveCompleted() async throws {
+		func moveFolderWithFailedDeleteRequestCopiesEveryPageAndThrowsMoveCompleted() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"], nextContinuationToken: "next", onRequest: requests.record) + [
 				S3CloudProviderTests.copyObject(requests),
@@ -1378,7 +1378,7 @@ extension UnitTests {
 
 		/// Whether the batch was deleted is unknown after a transport failure, so the move stops before the next page.
 		@Test
-		func moveFolderWithTransportFailureDuringBatchResendThrowsAtOnce() async throws {
+		func moveFolderWithTransportFailureDuringBatchResendThrowsAtOnce() async {
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"], nextContinuationToken: "next") + [
 				URLProtocolMock.handler(body: S3MockResponse.copyObjectResult),
 				URLProtocolMock.handler(body: S3MockResponse.deleteResult(errors: [("folder/a.txt", "SlowDown")]))
@@ -1391,7 +1391,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderWithTransportFailureOnDeleteRequestThrowsAtOnce() async throws {
+		func moveFolderWithTransportFailureOnDeleteRequestThrowsAtOnce() async {
 			URLProtocolMock.requestHandler = S3CloudProviderTests.folderMoveChecks(keys: ["folder/a.txt"], nextContinuationToken: "next") + [
 				URLProtocolMock.handler(body: S3MockResponse.copyObjectResult),
 				URLProtocolMock.handler(body: S3MockResponse.deleteResult(errors: [("folder/a.txt", "AccessDenied")])),
@@ -1406,7 +1406,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFileWithRefusedSourceDeleteThrowsMoveCompleted() async throws {
+		func moveFileWithRefusedSourceDeleteThrowsMoveCompleted() async {
 			URLProtocolMock.requestHandler = S3CloudProviderTests.fileMoveChecksAndCopy() + [
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>AccessDenied</Code></Error>")
 			]
@@ -1431,7 +1431,7 @@ extension UnitTests {
 
 		/// The listing before the DELETE succeeded with the same credentials, so a 403 refuses this object rather than the login.
 		@Test
-		func deleteFileWithRefusedDeleteThrowsDeletionIncomplete() async throws {
+		func deleteFileWithRefusedDeleteThrowsDeletionIncomplete() async {
 			URLProtocolMock.requestHandler = [
 				S3CloudProviderTests.listing(of: "a.txt", keys: ["a.txt"]),
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>AccessDenied</Code></Error>")
@@ -1443,7 +1443,7 @@ extension UnitTests {
 
 		/// Whether the source was deleted is unknown after a transport failure, so it doesn't count as a refusal.
 		@Test
-		func moveFileWithTransportFailureOnSourceDeleteKeepsError() async throws {
+		func moveFileWithTransportFailureOnSourceDeleteKeepsError() async {
 			URLProtocolMock.requestHandler = S3CloudProviderTests.fileMoveChecksAndCopy() + [
 				S3MockResponse.failure(.notConnectedToInternet)
 			]

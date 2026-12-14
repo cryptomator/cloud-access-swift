@@ -113,7 +113,7 @@ extension UnitTests {
 
 		/// A 400 on the first page is a bad request, which a restart of the listing wouldn't heal.
 		@Test
-		func firstPageBadRequestIsNotPageTokenInvalid() async throws {
+		func firstPageBadRequestIsNotPageTokenInvalid() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 400)]
 
 			await #expect(throws: BoxError.apiError(statusCode: 400, code: nil, message: nil)) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
@@ -138,7 +138,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func deleteMissingFileThrowsItemNotFound() async throws {
+		func deleteMissingFileThrowsItemNotFound() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
 				URLProtocolMock.handler(statusCode: 404, body: BoxMockResponse.error(status: 404, code: "not_found"))
@@ -417,7 +417,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func downloadThatStaysNotReadyThrowsAndLeavesNoFile() async throws {
+		func downloadThatStaysNotReadyThrowsAndLeavesNoFile() async {
 			let localURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
 			URLProtocolMock.requestHandler = downloadPreparation() + Array(repeating: URLProtocolMock.handler(statusCode: 202, body: "PENDING", headerFields: ["Retry-After": "0"]), count: 5)
 
@@ -763,7 +763,7 @@ extension UnitTests {
 
 		/// Box may have applied a delete whose response was lost, so the next read looks the path up instead of reaching the item by its old identifier.
 		@Test(arguments: [false, true])
-		func deleteWithLostResponseLeavesPathUncached(isFolder: Bool) async throws {
+		func deleteWithLostResponseLeavesPathUncached(isFolder: Bool) async {
 			let cloudPath = CloudPath(isFolder ? "/folder" : "/file.txt")
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
@@ -787,7 +787,7 @@ extension UnitTests {
 
 		/// Box may have applied a move whose response was lost, so the next read at the source looks the path up instead of reaching the moved item by its old identifier.
 		@Test
-		func moveWithLostResponseLeavesSourceUncached() async throws {
+		func moveWithLostResponseLeavesSourceUncached() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),

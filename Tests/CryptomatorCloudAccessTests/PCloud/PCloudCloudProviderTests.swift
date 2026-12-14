@@ -37,7 +37,7 @@ extension UnitTests {
 
 		/// An unmapped code, e.g., a connection that broke during an upload, doesn't ask for a new login.
 		@Test
-		func uploadFileWithUnmappedCodeThrowsAPIError() async throws {
+		func uploadFileWithUnmappedCodeThrowsAPIError() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
 				URLProtocolMock.handler(body: PCloudMockResponse.result(2041))
@@ -84,7 +84,7 @@ extension UnitTests {
 
 		/// The content host's message could name the file link's path, so the failure logs show only the code, while the thrown error keeps the message.
 		@Test
-		func failedDownloadThrowsErrorOfResultAndLeavesNoFileOrMessageInLog() async throws {
+		func failedDownloadThrowsErrorOfResultAndLeavesNoFileOrMessageInLog() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -102,7 +102,7 @@ extension UnitTests {
 
 		/// The client's failure log keeps the code of a rejected login, which the provider throws as `unauthorized`.
 		@Test
-		func downloadRejectedForLoginThrowsUnauthorizedAndLogsCode() async throws {
+		func downloadRejectedForLoginThrowsUnauthorizedAndLogsCode() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -115,7 +115,7 @@ extension UnitTests {
 
 		/// Only `deletefolderrecursive` documents 2028 (active shares), so `deletefile` passes it through.
 		@Test
-		func deleteFileWithActiveSharesCodeThrowsAPIError() async throws {
+		func deleteFileWithActiveSharesCodeThrowsAPIError() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile), URLProtocolMock.handler(body: PCloudMockResponse.result(2028))]
 
 			await #expect(throws: PCloudError.apiError(code: 2028, message: "Error 2028.")) { try await provider.deleteFile(at: CloudPath("/file.txt")) }
@@ -264,7 +264,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func createFolderFindsCollidingFolder() async throws {
+		func createFolderFindsCollidingFolder() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 1, name: "a.txt"), PCloudMockResponse.folderEntry(id: 2, name: "b"), PCloudMockResponse.fileEntry(id: 3, name: "c.txt")])),
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 4, name: "b"))
@@ -468,7 +468,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fetchItemListOfFileThrowsItemTypeMismatchWithoutListing() async throws {
+		func fetchItemListOfFileThrowsItemTypeMismatchWithoutListing() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 5))
@@ -498,7 +498,7 @@ extension UnitTests {
 
 		/// The failure is logged once, with pCloud's code before it is mapped.
 		@Test
-		func refusedDeleteFileLogsRawCodeOnce() async throws {
+		func refusedDeleteFileLogsRawCodeOnce() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()
@@ -513,7 +513,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func deleteFileOfFolderLogsTypeMismatchOnce() async throws {
+		func deleteFileOfFolderLogsTypeMismatchOnce() async {
 			let logCapture = LogCapture.start()
 			defer {
 				logCapture.stop()

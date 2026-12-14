@@ -187,7 +187,7 @@ extension UnitTests {
 
 		/// The cancellation stops the resend of a transiently refused batch, and it stays a cancellation rather than an unknown outcome.
 		@Test
-		func deleteObjectsCancelledAfterTransientRefusalThrowsCancellationError() async throws {
+		func deleteObjectsCancelledAfterTransientRefusalThrowsCancellationError() async {
 			let client: S3Client = client
 			let canceller = TaskCanceller<S3DeletionOutcome>()
 			URLProtocolMock.requestHandler = [
@@ -409,7 +409,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func doesNotRetryAfterClockSkewInCancelledTask() async throws {
+		func doesNotRetryAfterClockSkewInCancelledTask() async {
 			let client: S3Client = client
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>RequestTimeTooSkewed</Code></Error>", headerFields: ["Date": Date.rfc822String(from: Date().addingTimeInterval(3600))]),

@@ -32,7 +32,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func cancellationStartsNoFurtherOperations() async throws {
+		func cancellationStartsNoFurtherOperations() async {
 			let startedCount = OSAllocatedUnfairLock(initialState: 0)
 			let gate = Gate()
 			let limitStarted = TestSignal("two operations started", expectedCount: 2, allowsOverFulfillment: true)

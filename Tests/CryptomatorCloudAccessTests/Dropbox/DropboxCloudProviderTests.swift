@@ -81,14 +81,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func untaggedListingEntryThrows() async throws {
+		func untaggedListingEntryThrows() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxMockResponse.listing([DropboxMockResponse.file(name: "file.txt", tagged: false)]))]
 
 			await #expect(throws: DropboxError.unexpectedContent) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 		}
 
 		@Test
-		func malformedCursorIsPageTokenInvalid() async throws {
+		func malformedCursorIsPageTokenInvalid() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 400, body: "Error in call to API function \"files/list_folder/continue\": Invalid \"cursor\" parameter")]
 
 			await #expect(throws: CloudProviderError.pageTokenInvalid) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: "invalidPageToken") }
@@ -130,14 +130,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func rejectedTokenIsUnauthorized() async throws {
+		func rejectedTokenIsUnauthorized() async {
 			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 401, body: DropboxMockResponse.error("invalid_access_token/..")), count: 2)
 
 			await #expect(throws: CloudProviderError.unauthorized) { try await provider.fetchItemMetadata(at: CloudPath("/file.txt")) }
 		}
 
 		@Test
-		func suspendedAccountIsNotUnauthorized() async throws {
+		func suspendedAccountIsNotUnauthorized() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 401, body: DropboxMockResponse.error("user_suspended/.."))]
 
 			await #expect(throws: DropboxError.apiError(statusCode: 401, summary: "user_suspended/..")) { try await provider.fetchItemMetadata(at: CloudPath("/file.txt")) }
@@ -449,7 +449,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func correctOffsetOutsideFileThrows() async throws {
+		func correctOffsetOutsideFileThrows() async {
 			for correctOffset in [-1, 17] {
 				let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: 10, uploadSessionChunkLength: 4)
 				URLProtocolMock.requestHandler = [

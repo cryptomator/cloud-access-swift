@@ -75,7 +75,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func fullDriveThrowsQuotaInsufficient() async throws {
+		func fullDriveThrowsQuotaInsufficient() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder),
 				URLProtocolMock.handler(statusCode: 403, body: GoogleDriveMockResponse.error(status: 403, reason: "storageQuotaExceeded"))
@@ -86,7 +86,7 @@ extension UnitTests {
 
 		/// A folder shared view-only refuses the upload, which signing in again wouldn't fix.
 		@Test
-		func uploadWithoutFilePermissionThrowsRawError() async throws {
+		func uploadWithoutFilePermissionThrowsRawError() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder),
 				URLProtocolMock.handler(statusCode: 403, body: GoogleDriveMockResponse.error(status: 403, reason: "insufficientFilePermissions"))
@@ -189,7 +189,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func rootDownloadThrowsItemTypeMismatchWithoutRequest() async throws {
+		func rootDownloadThrowsItemTypeMismatchWithoutRequest() async {
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.downloadFile(from: .root, to: tmpDirURL.appending(component: "root", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil) }
 		}
 
@@ -237,7 +237,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func listingOfItemWithoutNameThrowsMissingItemName() async throws {
+		func listingOfItemWithoutNameThrowsMissingItemName() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: GoogleDriveMockResponse.files([#"{"id":"F","mimeType":"text/plain"}"#]))]
 
 			await #expect(throws: GoogleDriveError.missingItemName) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
@@ -245,7 +245,7 @@ extension UnitTests {
 
 		/// A 400 on the first page is a bad request, which a restart of the listing wouldn't heal.
 		@Test
-		func badRequestIsPageTokenInvalidOnlyWithPageToken() async throws {
+		func badRequestIsPageTokenInvalidOnlyWithPageToken() async {
 			let badRequest = URLProtocolMock.handler(statusCode: 400, body: GoogleDriveMockResponse.error(status: 400, reason: "invalid"))
 			URLProtocolMock.requestHandler = [badRequest, badRequest]
 
@@ -347,7 +347,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func replacingShortcutToFolderThrowsItemAlreadyExists() async throws {
+		func replacingShortcutToFolderThrowsItemAlreadyExists() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: GoogleDriveMockResponse.files([GoogleDriveMockResponse.shortcut(id: "S", name: "folder", targetID: "T", targetMimeType: GoogleDriveJSON.folderMimeType)]))
 			]
@@ -505,7 +505,7 @@ extension UnitTests {
 
 		/// An item without a MIME type is neither a file nor a folder, even with shortcut details.
 		@Test
-		func itemWithoutMIMETypeIsDeletedAsNeither() async throws {
+		func itemWithoutMIMETypeIsDeletedAsNeither() async {
 			let items = [#"{"id":"X","name":"x"}"#, #"{"id":"Y","name":"y","shortcutDetails":{"targetId":"T","targetMimeType":"application/vnd.google-apps.folder"}}"#, #"{"id":"Z","name":"z","shortcutDetails":{"targetId":"U","targetMimeType":"text/plain"}}"#]
 			URLProtocolMock.requestHandler = items.map { URLProtocolMock.handler(body: GoogleDriveMockResponse.files([$0])) }
 
@@ -628,7 +628,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func failedDownloadThrowsItsErrorAndLeavesNoFile() async throws {
+		func failedDownloadThrowsItsErrorAndLeavesNoFile() async {
 			let localURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
 			URLProtocolMock.requestHandler = downloadPreparation() + [URLProtocolMock.handler(statusCode: 404, body: GoogleDriveMockResponse.error(status: 404, reason: "notFound"))]
 
@@ -747,7 +747,7 @@ extension UnitTests {
 
 		/// A cancellation while a shortcut's target request is retried ends the listing.
 		@Test
-		func cancellationDuringShortcutResolutionEndsListing() async throws {
+		func cancellationDuringShortcutResolutionEndsListing() async {
 			let provider: GoogleDriveCloudProvider = provider
 			let canceller = TaskCanceller<CloudItemList>()
 			URLProtocolMock.requestHandler = [
@@ -933,7 +933,7 @@ extension UnitTests {
 
 		/// Drive may have applied a delete whose response was lost, so the next read looks the path up instead of reaching the item by its old identifier.
 		@Test
-		func deleteWithLostResponseLeavesPathUncached() async throws {
+		func deleteWithLostResponseLeavesPathUncached() async {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile),

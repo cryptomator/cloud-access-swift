@@ -133,28 +133,28 @@ extension UnitTests {
 		// MARK: - Errors
 
 		@Test(arguments: [1000, 2000, 2094])
-		func authenticationCodeIsUnauthorized(code: Int) async throws {
+		func authenticationCodeIsUnauthorized(code: Int) async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.result(code))]
 
 			await #expect(throws: CloudProviderError.unauthorized) { try await client.listFolder(0, to: listingURL()) }
 		}
 
 		@Test
-		func unexpectedStatusWithoutResult() async throws {
+		func unexpectedStatusWithoutResult() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 502, body: "<html>Bad Gateway</html>")]
 
 			await #expect(throws: PCloudError.unexpectedHTTPStatusCode(code: 502)) { try await client.createFolder(name: "folder", parentID: 0) }
 		}
 
 		@Test
-		func successfulStatusWithoutResultIsUnexpectedContent() async throws {
+		func successfulStatusWithoutResultIsUnexpectedContent() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: "<html>Login</html>")]
 
 			await #expect(throws: PCloudError.unexpectedContent) { try await client.createFolder(name: "folder", parentID: 0) }
 		}
 
 		@Test
-		func doesNotRetryWithoutInternetConnection() async throws {
+		func doesNotRetryWithoutInternetConnection() async {
 			URLProtocolMock.requestHandler = [
 				{ _ in throw URLError(.notConnectedToInternet) },
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0))
@@ -196,14 +196,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func fileLinkWithoutHostThrowsFileLinkNotFound() async throws {
+		func fileLinkWithoutHostThrowsFileLinkNotFound() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"result":0,"hosts":[],"path":"/SECRETPATH/file.txt","dwltag":"SECRETTAG"}"#)]
 
 			await #expect(throws: PCloudError.fileLinkNotFound) { try await client.getFileLink(fileID: 5) }
 		}
 
 		@Test
-		func failedDownloadThrowsErrorOfResultAndLeavesNoFile() async throws {
+		func failedDownloadThrowsErrorOfResultAndLeavesNoFile() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 410, body: PCloudMockResponse.result(2009))]
 			let stagingURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
 
@@ -329,7 +329,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func doesNotRetryTooManyLoginAttempts() async throws {
+		func doesNotRetryTooManyLoginAttempts() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudMockResponse.result(4000)),
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0))
@@ -373,7 +373,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func doesNotRetryInCancelledTask() async throws {
+		func doesNotRetryInCancelledTask() async {
 			let client = client
 			let listingURL = listingURL()
 			URLProtocolMock.requestHandler = [

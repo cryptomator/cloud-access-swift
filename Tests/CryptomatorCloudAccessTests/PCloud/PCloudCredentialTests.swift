@@ -72,7 +72,7 @@ extension UnitTests {
 
 		/// The account request finishes even though the task was cancelled meanwhile, so the cancellation is checked before the token is stored.
 		@Test
-		func cancellationDuringAccountRequestStoresNothing() async throws {
+		func cancellationDuringAccountRequestStoresNothing() async {
 			let accountRequested = TestSignal("account requested")
 			let release = DispatchSemaphore(value: 0)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudCredentialTests.userInfo, onRequest: { _ in
@@ -116,7 +116,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func storedTokenWithoutHostIsUnauthorized() throws {
+		func storedTokenWithoutHostIsUnauthorized() {
 			let buffer = TokenBuffer()
 			buffer.store(OAuthToken(accessToken: "ACCESS", refreshToken: nil, expiresAt: nil))
 
@@ -155,7 +155,7 @@ extension UnitTests {
 		}
 
 		@Test
-		func getUsernameThrowsAPIError() async throws {
+		func getUsernameThrowsAPIError() async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.result(2009))]
 			let credential = PCloudCredential(userID: "7", tokenSource: PCloudCredential.stubTokenSource)
 

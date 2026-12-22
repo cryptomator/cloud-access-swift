@@ -18,6 +18,7 @@ final class WebDAVClient: Sendable {
 	private let webDAVSession: WebDAVSession
 
 	init(credential: WebDAVCredential, session: WebDAVSession) {
+		// A slash that ends only the query or fragment counts as well and makes the parent folder the root. Don't check the path instead: apps store vault paths relative to the root that this rule gives, so another root would break them.
 		if credential.baseURL.absoluteString.hasSuffix("/") {
 			self.baseURL = credential.baseURL
 		} else {

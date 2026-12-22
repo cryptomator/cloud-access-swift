@@ -10,7 +10,7 @@ import Foundation
 
 /// The access to a WebDAV server. It holds the password, so persist it in the keychain.
 public struct WebDAVCredential: Codable, Sendable {
-	/// The URL of the WebDAV folder that the provider's root path names.
+	/// The URL of the WebDAV folder that the provider's root path names. Pass it without a query or fragment, because the provider's requests drop both. If only the query or fragment ends in a slash, e.g., `https://example.com/dav/user?x=/`, the root is the parent folder (`/dav/`).
 	public let baseURL: URL
 	public let username: String
 	public let password: String

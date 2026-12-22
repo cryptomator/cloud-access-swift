@@ -75,14 +75,20 @@ public final class BoxCloudProvider: CloudProvider {
 		return metadata
 	}
 
-	/// A file of 50 MiB or more is uploaded in chunks, whose tasks aren't passed to `onTaskCreation`.
+	/**
+	 A file of 50 MiB or more is uploaded in chunks, whose tasks aren't passed to `onTaskCreation`.
+
+	 If the upload starts at a free name that is then taken, an upload with `replaceExisting` doesn't replace the item there. It throws Box's 409 as an error other than a `CloudProviderError`, because the system can send a file twice on its own, so the file there may be the uploaded one. A new call of this method replaces a file of exactly that name.
+
+	 If Box answered an earlier attempt with a 5xx, that attempt may have taken the free name itself. The upload then throws the error of that 5xx instead of reporting the name as taken, also without `replaceExisting`.
+	 */
 	@concurrent
 	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: replaceExisting, fastPath: confirmCachedFile(_:in:))
 		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await uploadFile(upload, to: cloudPath, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await uploadFile(upload, to: cloudPath, replaceExisting: replaceExisting, progress: phases[0], onTaskCreation: onTaskCreation)
 		phases.completeTransfer()
 		return metadata
 	}
@@ -177,19 +183,25 @@ public final class BoxCloudProvider: CloudProvider {
 		})
 	}
 
-	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		let parentItem = upload.parent
 		let localFile = upload.file
 		CloudAccessDDLogDebug("BoxCloudProvider: uploadFile(for: \(parentItem.identifier), replacing: \(upload.existing?.identifier ?? "nil"), from: \(localFile.url), to: \(cloudPath)) called")
-		let file: BoxEntry = switch (upload.existing, localFile.size >= chunkedUploadThreshold) {
-		case let (item?, true):
-			try await uploadLargeExistingFile(for: item, from: localFile, progress: progress)
-		case let (item?, false):
-			try await uploadSmallExistingFile(for: item, from: localFile.url, progress: progress, onTaskCreation: onTaskCreation)
-		case (nil, true):
-			try await uploadLargeNewFile(for: parentItem, from: localFile, to: cloudPath, progress: progress)
-		case (nil, false):
-			try await uploadSmallNewFile(for: parentItem, from: localFile.url, to: cloudPath, progress: progress, onTaskCreation: onTaskCreation)
+		let file: BoxEntry
+		do {
+			file = switch (upload.existing, localFile.size >= chunkedUploadThreshold) {
+			case let (item?, true):
+				try await uploadLargeExistingFile(for: item, from: localFile, progress: progress)
+			case let (item?, false):
+				try await uploadSmallExistingFile(for: item, from: localFile.url, progress: progress, onTaskCreation: onTaskCreation)
+			case (nil, true):
+				try await uploadLargeNewFile(for: parentItem, from: localFile, to: cloudPath, progress: progress)
+			case (nil, false):
+				try await uploadSmallNewFile(for: parentItem, from: localFile.url, to: cloudPath, progress: progress, onTaskCreation: onTaskCreation)
+			}
+		} catch CloudProviderError.itemAlreadyExists where replaceExisting {
+			// With `replaceExisting`, `itemAlreadyExists` means that a folder holds the name. Here a file can hold it too, e.g., one that another client created since the lookup, or this upload's own file if the system sent the request twice.
+			throw BoxError.apiError(statusCode: 409, code: nil, message: nil)
 		}
 		let item = try BoxItem(cloudPath: cloudPath, entry: file)
 		guard upload.existing != nil else {
@@ -445,6 +457,8 @@ public final class BoxCloudProvider: CloudProvider {
 			return CloudProviderError.unauthorized
 		case BoxError.apiError(statusCode: 404, _, _):
 			return CloudProviderError.itemNotFound
+		case let error as BoxError where error.isNameTaken:
+			return CloudProviderError.itemAlreadyExists
 		default:
 			return error
 		}

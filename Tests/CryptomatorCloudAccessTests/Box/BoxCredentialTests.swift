@@ -153,7 +153,7 @@ extension UnitTests {
 
 			let credential = try await completeAuthentication(storage: MemoryTokenStorage(buffer: buffer))
 
-			#expect(buffer.token?.username == "User")
+			#expect(buffer.token?.accountInfo?.username == "User")
 			#expect(try credential.cachedUsername() == "User")
 		}
 

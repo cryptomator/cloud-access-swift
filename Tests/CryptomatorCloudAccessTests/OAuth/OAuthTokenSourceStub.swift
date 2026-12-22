@@ -10,13 +10,13 @@ import Foundation
 import os
 @testable import CryptomatorCloudAccessCore
 
-/// Hands out `TOKEN` until a refresh rejects it, and `REFRESHED` afterwards. Keeps the username in memory.
+/// Hands out `TOKEN` until a refresh rejects it, and `REFRESHED` afterwards. Keeps the account info in memory.
 final class OAuthTokenSourceStub: OAuthTokenSource {
 	private struct State {
 		var token = "TOKEN"
 		var rejectedTokens = [String]()
-		var username: String?
-		var failsUsernameUpdates = false
+		var accountInfo: OAuthAccountInfo?
+		var failsAccountInfoUpdates = false
 		var accessTokenError: (any Error)?
 		var deauthenticationCount = 0
 	}
@@ -25,10 +25,10 @@ final class OAuthTokenSourceStub: OAuthTokenSource {
 	private let onAccessToken: @Sendable () async -> Void
 	private let onRefresh: @Sendable () async -> Void
 
-	init(username: String? = nil, onAccessToken: @escaping @Sendable () async -> Void = {}, onRefresh: @escaping @Sendable () async -> Void = {}) {
+	init(accountInfo: OAuthAccountInfo? = nil, onAccessToken: @escaping @Sendable () async -> Void = {}, onRefresh: @escaping @Sendable () async -> Void = {}) {
 		self.onAccessToken = onAccessToken
 		self.onRefresh = onRefresh
-		state.withLock { $0.username = username }
+		state.withLock { $0.accountInfo = accountInfo }
 	}
 
 	var rejectedTokens: [String] {
@@ -39,9 +39,9 @@ final class OAuthTokenSourceStub: OAuthTokenSource {
 		return state.withLock { $0.deauthenticationCount }
 	}
 
-	var failsUsernameUpdates: Bool {
-		get { state.withLock { $0.failsUsernameUpdates } }
-		set { state.withLock { $0.failsUsernameUpdates = newValue } }
+	var failsAccountInfoUpdates: Bool {
+		get { state.withLock { $0.failsAccountInfoUpdates } }
+		set { state.withLock { $0.failsAccountInfoUpdates = newValue } }
 	}
 
 	/// The error that `accessToken()` throws instead of handing out a token, e.g., a failed read of the token's storage.
@@ -69,20 +69,20 @@ final class OAuthTokenSourceStub: OAuthTokenSource {
 		}
 	}
 
-	func storedUsername() throws -> String? {
-		return state.withLock { $0.username }
+	func storedAccountInfo() throws -> OAuthAccountInfo? {
+		return state.withLock { $0.accountInfo }
 	}
 
 	func hasStoredToken() throws -> Bool {
 		return true
 	}
 
-	func updateUsername(_ username: String) async throws {
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {
 		try state.withLock { state in
-			guard !state.failsUsernameUpdates else {
+			guard !state.failsAccountInfoUpdates else {
 				throw CocoaError(.fileWriteUnknown)
 			}
-			state.username = username
+			state.accountInfo = accountInfo
 		}
 	}
 

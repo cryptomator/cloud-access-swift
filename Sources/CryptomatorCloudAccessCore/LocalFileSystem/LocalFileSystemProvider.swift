@@ -36,7 +36,6 @@ public final class LocalFileSystemProvider: CloudProvider {
 	private let shouldStopAccessingRootURL: Bool
 	private let maxPageSize: Int
 	let cache: DirectoryContentCache
-	private let tmpDirURL: URL
 	private let securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)
 
 	/**
@@ -54,13 +53,10 @@ public final class LocalFileSystemProvider: CloudProvider {
 		self.securityScopedAccess = securityScopedAccess
 		self.shouldStopAccessingRootURL = securityScopedAccess.start(rootURL)
 		self.maxPageSize = maxPageSize
-		self.tmpDirURL = try ProcessTemporaryDirectory.shared.makeDirectory()
-		let dbURL = tmpDirURL.appending(component: "db.sqlite", directoryHint: .notDirectory)
-		self.cache = try DirectoryContentDBCache(fileAt: dbURL, maxPageSize: maxPageSize)
+		self.cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize)
 	}
 
 	deinit {
-		try? FileManager.default.removeItem(at: tmpDirURL)
 		if shouldStopAccessingRootURL {
 			securityScopedAccess.stop(rootURL)
 		}

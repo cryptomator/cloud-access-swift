@@ -65,6 +65,8 @@ extension DirectoryContentCache {
 
 struct DirectoryContentDBCache: DirectoryContentCache {
 	let dbWriter: any DatabaseWriter
+	/// Declared after the database, so that the database is closed before the folder is deleted.
+	let temporaryDirectory: TemporaryDirectory
 	let maxPageSize: Int
 
 	/// How many published snapshots of a folder that didn't fit on their first page stay readable. A snapshot that fits on its first page is deleted when it is published.
@@ -74,7 +76,7 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 
 	private static var migrator: DatabaseMigrator {
 		var migrator = DatabaseMigrator()
-		// Each provider instance creates its own database and deletes it with the instance, so a database never meets a changed schema.
+		// Each provider instance creates its own database, which is deleted with the instance, so a database never meets a changed schema.
 		migrator.registerMigration("initial") { db in
 			try db.create(table: "snapshots", body: { table in
 				table.column("sequence", .integer).primaryKey(autoincrement: true)
@@ -96,13 +98,9 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 		return migrator
 	}
 
-	/// Opens the database file at `url` without durability, so the provider must delete the file with itself and never reopen it.
-	init(fileAt url: URL, maxPageSize: Int) throws {
-		try self.init(dbWriter: DatabaseQueue.withoutDurability(path: url.path(percentEncoded: false)), maxPageSize: maxPageSize)
-	}
-
-	init(dbWriter: any DatabaseWriter, maxPageSize: Int) throws {
-		self.dbWriter = dbWriter
+	init(in temporaryDirectory: TemporaryDirectory, maxPageSize: Int) throws {
+		self.dbWriter = try DatabaseQueue.withoutDurability(in: temporaryDirectory, named: "db.sqlite")
+		self.temporaryDirectory = temporaryDirectory
 		self.maxPageSize = max(1, maxPageSize)
 		try DirectoryContentDBCache.migrator.migrate(dbWriter)
 	}

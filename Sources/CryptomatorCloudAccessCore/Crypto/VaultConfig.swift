@@ -40,9 +40,10 @@ public struct HubConfig: Equatable, Codable, Sendable {
 	public let authSuccessUrl: String
 	public let authErrorUrl: String
 	public let apiBaseUrl: String?
-	public let devicesResourceUrl: String
+	/// Deprecated by Hub in favor of `apiBaseUrl`. It is `nil` for a vault whose config names only `apiBaseUrl`, e.g., one created with hub-cli.
+	public let devicesResourceUrl: String?
 
-	public init(clientId: String, authEndpoint: String, tokenEndpoint: String, authSuccessUrl: String, authErrorUrl: String, apiBaseUrl: String?, devicesResourceUrl: String) {
+	public init(clientId: String, authEndpoint: String, tokenEndpoint: String, authSuccessUrl: String, authErrorUrl: String, apiBaseUrl: String?, devicesResourceUrl: String?) {
 		self.clientId = clientId
 		self.authEndpoint = authEndpoint
 		self.tokenEndpoint = tokenEndpoint
@@ -60,6 +61,7 @@ public final class UnverifiedVaultConfig {
 
 	let allegedFormat: Int
 	let allegedCipherCombo: String
+	/// `nil` if the header holds no valid Hub config, e.g., one that names neither `apiBaseUrl` nor `devicesResourceUrl`.
 	public var allegedHubConfig: HubConfig? {
 		return jws.header.hubConfig
 	}
@@ -165,9 +167,9 @@ public final class VaultConfig: Sendable {
 
 extension JWSHeader {
 	var hubConfig: HubConfig? {
-		guard let hub = parameters["hub"] as? [String: Any], let json = try? JSONSerialization.data(withJSONObject: hub) else {
+		guard let hub = parameters["hub"] as? [String: Any], let json = try? JSONSerialization.data(withJSONObject: hub), let config = try? JSONDecoder().decode(HubConfig.self, from: json), config.apiBaseUrl != nil || config.devicesResourceUrl != nil else {
 			return nil
 		}
-		return try? JSONDecoder().decode(HubConfig.self, from: json)
+		return config
 	}
 }

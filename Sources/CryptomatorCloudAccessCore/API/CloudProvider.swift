@@ -102,7 +102,7 @@ public protocol CloudProvider: Sendable {
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if no file exists at `localURL`, or if a symbolic link there points to a missing target.
 	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character. No request is sent.
-	   - `CloudProviderError.itemAlreadyExists` if the file already exists at the `cloudPath` with `!replaceExisting` or the cloud provider finds a folder instead of a file at `cloudPath` with `replaceExisting`.
+	   - `CloudProviderError.itemAlreadyExists` if the file already exists at the `cloudPath` with `!replaceExisting` or the cloud provider finds a folder instead of a file at `cloudPath` with `replaceExisting`. Even with `!replaceExisting`, the Microsoft Graph provider replaces an empty file at `cloudPath` if the uploaded file has more than 5 MiB, because an interrupted upload can leave such an empty file behind (see its `uploadFile`).
 	   - `CloudProviderError.itemTypeMismatch` if the local file system finds a folder instead of a file at `localURL` or as the target of a symbolic link there.
 	   - `CloudProviderError.quotaInsufficient` if the quota of the cloud provider is insufficient to fulfill the request.
 	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist.

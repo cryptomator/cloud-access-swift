@@ -19,7 +19,7 @@ struct InvalidOAuthTokenSource: OAuthTokenSource {
 		return "invalid"
 	}
 
-	func storedUsername() throws -> String? {
+	func storedAccountInfo() throws -> OAuthAccountInfo? {
 		return nil
 	}
 
@@ -27,7 +27,7 @@ struct InvalidOAuthTokenSource: OAuthTokenSource {
 		return false
 	}
 
-	func updateUsername(_ username: String) async throws {}
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {}
 
 	func deauthenticate() async throws {}
 }

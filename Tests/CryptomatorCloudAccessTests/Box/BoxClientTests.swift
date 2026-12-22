@@ -14,6 +14,8 @@ import Testing
 
 extension UnitTests {
 	final class BoxClientTests {
+		private static let nameTaken = URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: "item_name_in_use"))
+
 		private let tokenSource: OAuthTokenSourceStub
 		private let sleeps: SleepRecorder
 		private let client: BoxClient
@@ -95,6 +97,26 @@ extension UnitTests {
 			URLProtocolMock.requestHandler = [{ _ in throw URLError(.notConnectedToInternet) }]
 
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await client.user() }
+		}
+
+		/// An attempt that Box answered with a 5xx may have taken the name itself. An empty queue shows that the 409 was received, because the 5xx alone would throw the same status.
+		@Test(arguments: BoxWriteRequest.allCases, [[500], [503, 429]])
+		func nameTakenAfterServerErrorThrowsThatError(writeRequest: BoxWriteRequest, earlierStatusCodes: [Int]) async {
+			URLProtocolMock.requestHandler = earlierStatusCodes.map { URLProtocolMock.handler(statusCode: $0) } + [BoxClientTests.nameTaken]
+
+			await #expect(throws: BoxError.apiError(statusCode: earlierStatusCodes[0], code: nil, message: nil)) { try await send(writeRequest) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Box didn't apply a throttled or an unauthorized attempt.
+		@Test(arguments: BoxWriteRequest.allCases, [429, 401])
+		func nameTakenAfterUnappliedAttemptIsReported(writeRequest: BoxWriteRequest, earlierStatusCode: Int) async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: earlierStatusCode), BoxClientTests.nameTaken]
+
+			let error = try await #require(throws: BoxError.self) { try await send(writeRequest) }
+
+			#expect(error.isNameTaken)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		@Test
@@ -270,7 +292,30 @@ extension UnitTests {
 
 			await #expect(throws: BoxError.apiError(statusCode: 404, code: "not_found", message: nil)) { try await client.download(fileID: "5", to: tmpDirURL.appending(component: "download", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil) }
 		}
+
+		// MARK: - Helpers
+
+		private func send(_ writeRequest: BoxWriteRequest) async throws {
+			switch writeRequest {
+			case .createFolder:
+				_ = try await client.createFolder(name: "a", parentID: "0")
+			case .move:
+				_ = try await client.moveFile(id: "5", name: "a", parentID: "0")
+			case .upload:
+				_ = try await client.uploadNewFile(from: makeLocalFile(in: tmpDirURL, named: "upload"), name: "a", parentID: "0", progress: nil, onTaskCreation: nil)
+			case .commit:
+				_ = try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=")
+			}
+		}
 	}
+}
+
+/// A request that Box can refuse because of the item at the name.
+enum BoxWriteRequest: CaseIterable, Sendable {
+	case createFolder
+	case move
+	case upload
+	case commit
 }
 
 extension BoxClient {

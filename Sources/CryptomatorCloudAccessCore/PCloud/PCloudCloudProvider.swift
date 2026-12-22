@@ -25,7 +25,7 @@ public final class PCloudCloudProvider: CloudProvider {
 	private let client: PCloudClient
 	private let identifierCache: IdentifierCache<PCloudItem>
 	let directoryContentCache: DirectoryContentCache
-	let tmpDirURL: URL
+	let temporaryDirectory: TemporaryDirectory
 
 	/**
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. pCloud lists a folder in one response, whose items the provider saves on disk and returns page by page.
@@ -48,25 +48,15 @@ public final class PCloudCloudProvider: CloudProvider {
 	}
 
 	convenience init(client: PCloudClient, maxPageSize: Int = .max) throws {
-		try self.init(client: client) { tmpDirURL in
-			try DirectoryContentDBCache(fileAt: tmpDirURL.appending(component: "db.sqlite", directoryHint: .notDirectory), maxPageSize: maxPageSize)
-		}
+		let temporaryDirectory = try TemporaryDirectory()
+		try self.init(client: client, temporaryDirectory: temporaryDirectory, directoryContentCache: DirectoryContentDBCache(in: temporaryDirectory, maxPageSize: maxPageSize))
 	}
 
-	convenience init(client: PCloudClient, directoryContentCache: DirectoryContentCache) throws {
-		try self.init(client: client) { _ in directoryContentCache }
-	}
-
-	/// - Parameter makeDirectoryContentCache: Creates the cache of the listings' snapshots, given the provider's temporary directory.
-	private init(client: PCloudClient, makeDirectoryContentCache: (URL) throws -> DirectoryContentCache) throws {
+	init(client: PCloudClient, temporaryDirectory: TemporaryDirectory, directoryContentCache: DirectoryContentCache) throws {
 		self.client = client
 		self.identifierCache = try IdentifierCache<PCloudItem>()
-		self.tmpDirURL = try ProcessTemporaryDirectory.shared.makeDirectory()
-		self.directoryContentCache = try makeDirectoryContentCache(tmpDirURL)
-	}
-
-	deinit {
-		try? FileManager.default.removeItem(at: tmpDirURL)
+		self.temporaryDirectory = temporaryDirectory
+		self.directoryContentCache = directoryContentCache
 	}
 
 	@concurrent
@@ -333,7 +323,7 @@ public final class PCloudCloudProvider: CloudProvider {
 
 	/// Downloads the folder's listing to a temporary file, which `body` reads and which is deleted afterwards.
 	private func withListing<T>(of folderItem: PCloudItem, _ body: (PCloudFolderListing) async throws -> T) async throws -> T {
-		let listingURL = ProcessTemporaryDirectory.makeFileURL(in: tmpDirURL)
+		let listingURL = ProcessTemporaryDirectory.makeFileURL(in: temporaryDirectory.url)
 		defer {
 			try? FileManager.default.removeItem(at: listingURL)
 		}

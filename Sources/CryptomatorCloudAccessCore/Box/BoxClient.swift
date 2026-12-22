@@ -11,7 +11,7 @@ import Foundation
 /**
  Sends Box API requests for one account on a `SplitURLSession`.
 
- Requests are sent by a `BearerRequestSender`. A 429, a server error and a 202 with `Retry-After` are retried, mutations included. Such a 202 means that a download or an upload isn't processed yet. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
+ Requests are sent by a `BearerRequestSender`. A 429, a server error and a 202 with `Retry-After` are retried, mutations included. Such a 202 means that a download or an upload isn't processed yet. Because Box may have applied a mutation that it answered with a server error, a taken name after such an attempt is reported as that server error. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
 
  The bodies of metadata responses and of single-request uploads aren't logged, because they name the account, e.g., by its login email. Downloads redirect to a pre-authenticated URL on another host, which the log shows only as its origin. Thrown errors never contain a request URL.
  */
@@ -155,12 +155,13 @@ final class BoxClient: SplitSessionClient, Sendable {
 
 	/// Sends a request on the metadata session and returns the body of its successful response.
 	private func data(_ request: URLRequest) async throws -> Data {
-		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: BoxClient.policy(for: request))
-		return try BoxClient.successfulBody(of: response, outcome, for: request)
+		return try await BoxClient.successfulBody(of: request) { policy in
+			try await transport.data(request, bodyLogging: .omitted, policy: policy)
+		}
 	}
 
-	private static func policy(for request: URLRequest) -> RetryPolicy {
-		return RetryPolicy(retriesTransportErrors: request.httpMethod == "GET", isRetryable: { response, _ in BoxClient.isRetryable(response) }, failure: { response, outcome in BoxClient.apiError(of: response, outcome, for: request) })
+	private static func policy(for request: URLRequest, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) -> RetryPolicy {
+		return RetryPolicy(retriesTransportErrors: request.httpMethod == "GET", isRetryable: { response, _ in BoxClient.isRetryable(response) }, failure: { response, outcome in BoxClient.apiError(of: response, outcome, for: request) }, onAmbiguousRetry: onAmbiguousRetry)
 	}
 
 	private static func isRetryable(_ response: HTTPURLResponse) -> Bool {
@@ -215,8 +216,9 @@ final class BoxClient: SplitSessionClient, Sendable {
 		var request = HTTPClientSupport.request("POST", url)
 		request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 		request.setValue("application/json", forHTTPHeaderField: "Accept")
-		let (response, outcome) = try await transport.upload(request, fromFile: bodyFileURL, bodyLogging: .omitted, policy: BoxClient.policy(for: request), progress: progress, onTaskCreation: onTaskCreation)
-		return try BoxJSON.decode(BoxFiles.self, from: BoxClient.successfulBody(of: response, outcome, for: request))
+		return try await BoxJSON.decode(BoxFiles.self, from: BoxClient.successfulBody(of: request) { policy in
+			try await transport.upload(request, fromFile: bodyFileURL, bodyLogging: .omitted, policy: policy, progress: progress, onTaskCreation: onTaskCreation)
+		})
 	}
 
 	// MARK: - Outcomes
@@ -229,6 +231,26 @@ final class BoxClient: SplitSessionClient, Sendable {
 				return .none
 			}
 			return try handler(location, response)
+		}
+	}
+
+	/**
+	 Sends a request and returns the body of its successful response.
+
+	 - Parameter send: Sends the request with the retry policy.
+	 - Throws: The errors of `successfulBody(of:_:for:)`. If the name is taken and Box answered an earlier attempt with a 5xx, after which that attempt's own result may hold the name, the error has the status of that 5xx.
+	 */
+	private static func successfulBody(of request: URLRequest, send: (RetryPolicy) async throws -> (HTTPURLResponse, SplitURLSession.Outcome)) async throws -> Data {
+		var ambiguousStatusCode: Int?
+		let (response, outcome) = try await send(policy(for: request, onAmbiguousRetry: { ambiguousStatusCode = $0 }))
+		do {
+			return try successfulBody(of: response, outcome, for: request)
+		} catch let error as BoxError where error.isNameTaken {
+			// Replaced only here, so that the failure log keeps the 409.
+			guard let ambiguousStatusCode else {
+				throw error
+			}
+			throw BoxError.apiError(statusCode: ambiguousStatusCode, code: nil, message: nil)
 		}
 	}
 

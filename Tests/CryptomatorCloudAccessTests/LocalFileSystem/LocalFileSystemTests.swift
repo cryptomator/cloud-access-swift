@@ -76,9 +76,9 @@ extension UnitTests {
 			let fileURL = tmpDirURL.appending(component: "file", directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil)
 			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
-			#expect(itemList.items.count == 2)
-			#expect(itemList.items.contains(where: { $0.name == "dir" && $0.cloudPath.path == "/dir" }))
-			#expect(itemList.items.contains(where: { $0.name == "file" && $0.cloudPath.path == "/file" }))
+			let items = itemList.items.sorted { $0.name < $1.name }
+			#expect(items.map(\.name) == ["dir", "file"])
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir"), CloudPath("/file")])
 			#expect(itemList.nextPageToken == nil)
 			try assertDirectoryContentCacheIsEmpty(provider.cache)
 		}
@@ -130,9 +130,9 @@ extension UnitTests {
 			let hiddenFileURL = tmpDirURL.appending(component: ".hiddenFile", directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: hiddenFileURL.path, contents: nil, attributes: nil)
 			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
-			#expect(itemList.items.count == 2)
-			#expect(itemList.items.contains(where: { $0.name == "dir" && $0.cloudPath.path == "/dir" }))
-			#expect(itemList.items.contains(where: { $0.name == "file" && $0.cloudPath.path == "/file" }))
+			let items = itemList.items.sorted { $0.name < $1.name }
+			#expect(items.map(\.name) == ["dir", "file"])
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir"), CloudPath("/file")])
 		}
 
 		@Test

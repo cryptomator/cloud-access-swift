@@ -30,7 +30,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 
 	private let client: WebDAVClient
 	let directoryContentCache: DirectoryContentCache
-	private let tmpDirURL: URL
+	private let temporaryDirectory: TemporaryDirectory
 
 	/**
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. WebDAV lists a folder in one response, whose items the provider saves on disk and returns page by page.
@@ -55,13 +55,8 @@ public final class WebDAVCloudProvider: CloudProvider {
 
 	init(client: WebDAVClient, maxPageSize: Int = .max) throws {
 		self.client = client
-		self.tmpDirURL = try ProcessTemporaryDirectory.shared.makeDirectory()
-		let dbURL = tmpDirURL.appending(component: "db.sqlite", directoryHint: .notDirectory)
-		self.directoryContentCache = try DirectoryContentDBCache(fileAt: dbURL, maxPageSize: maxPageSize)
-	}
-
-	deinit {
-		try? FileManager.default.removeItem(at: tmpDirURL)
+		self.temporaryDirectory = try TemporaryDirectory()
+		self.directoryContentCache = try DirectoryContentDBCache(in: temporaryDirectory, maxPageSize: maxPageSize)
 	}
 
 	// MARK: - CloudProvider API
@@ -114,7 +109,7 @@ public final class WebDAVCloudProvider: CloudProvider {
 
 	private func publishPropfindResponseSnapshot(forFolderAt cloudPath: CloudPath) async throws -> CloudItemList {
 		let url = try resolvedURL(for: cloudPath)
-		let tmpFileURL = ProcessTemporaryDirectory.makeFileURL(in: tmpDirURL)
+		let tmpFileURL = ProcessTemporaryDirectory.makeFileURL(in: temporaryDirectory.url)
 		defer {
 			try? FileManager.default.removeItem(at: tmpFileURL)
 		}

@@ -25,14 +25,27 @@ function process_output() {
   printf 'Execution time was %s seconds.\n' "$((end - start))"
 }
 
-# Lints the staged contents of the staged Swift files from a scratch tree that keeps their repository paths, because SwiftLint can't be told the path of standard input, which the path-scoped custom rules need.
-function lint_staged_swift() {
+# Exports the staged contents of the staged Swift files that match the pathspecs to a scratch tree, so that a tool starts once for all of them. The tree keeps the files' repository paths. Prints the tree's path.
+function export_staged_swift() {
   local scratch
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/process-staged.XXXXXX") || return 1
+  git diff --cached --name-only --diff-filter=ACMR -z -- "$@" | git checkout-index -z --stdin --prefix="$scratch/"
+  echo "$scratch"
+}
+
+# Formats the staged files one by one only if the scratch tree doesn't pass as a whole, because git-format-staged.py starts several processes per file.
+function format_staged_swift() {
+  local scratch
+  scratch=$(export_staged_swift '*.swift') || return 1
+  swiftformat --lint --quiet --cache ignore --config .swiftformat "$scratch" > /dev/null 2>&1 || python3 ./Scripts/git-format-staged.py -f 'swiftformat stdin --stdinpath "{}" --quiet' '*.swift'
+  rm -rf "$scratch"
+}
+
+# Lints from a scratch tree, because SwiftLint can't be told the path of standard input, which the path-scoped custom rules need.
+function lint_staged_swift() {
+  local scratch
   # Only the paths of .swiftlint.yml's `included`, because SwiftLint fails with "No lintable files found" when every copied file lies outside them (e.g. Package.swift alone).
-  git diff --cached --name-only --diff-filter=ACMR -z -- 'Sources/*.swift' 'Tests/*.swift' | while IFS= read -r -d '' path; do
-    mkdir -p "$scratch/$(dirname "$path")" && git show ":$path" > "$scratch/$path"
-  done
+  scratch=$(export_staged_swift 'Sources/*.swift' 'Tests/*.swift') || return 1
   if [ -n "$(find "$scratch" -name '*.swift' -print -quit)" ]; then
     # Run from the scratch tree with the configuration copied there, because SwiftLint lints the configuration's own `included` paths instead of a path outside its directory.
     cp .swiftlint.yml "$scratch/" && (cd "$scratch" && swiftlint lint --quiet) | sed "s|^.*/$(basename "$scratch")/||"
@@ -55,14 +68,15 @@ function parse_staged_workflows() {
 }
 
 if [ "$staged_mode" = true ]; then
-  process_output "SwiftFormat" "python3 ./Scripts/git-format-staged.py -f 'swiftformat stdin --stdinpath \"{}\" --quiet' '*.swift'"
+  process_output "SwiftFormat" "format_staged_swift"
   process_output "SwiftLint" "lint_staged_swift"
   process_output "Workflow YAML parse" "parse_staged_workflows"
   if [[ "$final_status" -gt 0 ]]; then
     printf '\nChanges werde made or are required. Please review the output above for further details.\n'
   fi
 else
-  process_output "SwiftFormat" "swiftformat --lint --quiet ."
+  # With --quiet alone, SwiftFormat names neither the file nor the rule, and without it, even a clean run prints output, which counts as a failure.
+  process_output "SwiftFormat" "swiftformat --lint --quiet --reporter github-actions-log ."
   process_output "SwiftLint" "swiftlint --quiet ."
   if [[ "$final_status" -gt 0 ]]; then
     printf '\nChanges are required. Please review the output above for further details.\n'

@@ -55,7 +55,8 @@ extension UnitTests {
 		func versionedTokenKeepsItsStoredFormat() throws {
 			let cases = [
 				(#"{"version":1,"accessToken":"A","refreshToken":"RA","expiresAt":1800000000}"#, OAuthToken(accessToken: "A", refreshToken: "RA", expiresAt: Date(timeIntervalSince1970: 1_800_000_000))),
-				(#"{"version":1,"accessToken":"A","apiHost":"eapi.pcloud.com"}"#, OAuthToken(accessToken: "A", refreshToken: nil, expiresAt: nil, apiHost: "eapi.pcloud.com"))
+				(#"{"version":1,"accessToken":"A","apiHost":"eapi.pcloud.com"}"#, OAuthToken(accessToken: "A", refreshToken: nil, expiresAt: nil, apiHost: "eapi.pcloud.com")),
+				(#"{"version":1,"accessToken":"A","username":"Name","teamName":"Team"}"#, OAuthToken(accessToken: "A", refreshToken: nil, expiresAt: nil, username: "Name", teamName: "Team"))
 			]
 			for (storedJSON, token) in cases {
 				let decodedToken = try OAuthTokenEncoding.decode(Data(storedJSON.utf8), legacyDecoder: { _ in throw CocoaError(.coderReadCorrupt) })
@@ -64,6 +65,16 @@ extension UnitTests {
 				#expect(token == decodedToken, "\(storedJSON)")
 				#expect(try (JSONSerialization.jsonObject(with: Data(storedJSON.utf8)) as? NSDictionary) == encodedJSON, "\(storedJSON)")
 			}
+		}
+
+		/// A later library version may add an optional field without raising the version, because this version can't read a login with a higher one.
+		@Test
+		func unknownFieldOfVersionedTokenIsIgnored() throws {
+			let storedData = Data(#"{"version":1,"accessToken":"A","addedLater":"value"}"#.utf8)
+
+			let token = try OAuthTokenEncoding.decode(storedData, legacyDecoder: { _ in throw CocoaError(.coderReadCorrupt) })
+
+			#expect(OAuthToken(accessToken: "A", refreshToken: nil, expiresAt: nil) == token)
 		}
 
 		@Test
@@ -649,26 +660,26 @@ extension UnitTests {
 			}
 		}
 
-		// MARK: - Username
+		// MARK: - Account Info
 
 		@Test
-		func refreshKeepsStoredUsername() async throws {
-			buffer.store(OAuthToken(accessToken: "A", refreshToken: "RA", expiresAt: nil, username: "Name"))
+		func refreshKeepsStoredAccountInfo() async throws {
+			buffer.store(OAuthToken(accessToken: "A", refreshToken: "RA", expiresAt: nil, username: "Name", teamName: "Team"))
 			let store = try makeStore(refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenB })
 
 			_ = try await store.refresh(rejecting: "A")
 
-			#expect(OAuthToken(accessToken: "B", refreshToken: "RB", expiresAt: nil, username: "Name") == buffer.token)
-			#expect(try store.storedUsername() == "Name")
+			#expect(OAuthToken(accessToken: "B", refreshToken: "RB", expiresAt: nil, username: "Name", teamName: "Team") == buffer.token)
+			#expect(try store.storedAccountInfo() == OAuthAccountInfo(username: "Name", teamName: "Team"))
 		}
 
 		@Test
-		func updateUsernameWritesUnderLockAndIsRefusedAfterExpiry() async throws {
+		func updateAccountInfoWritesUnderLockAndIsRefusedAfterExpiry() async throws {
 			buffer.store(OAuthTokenStoreTests.tokenA)
 			let acquisitions = OSAllocatedUnfairLock(initialState: 0)
 			let store = try makeStore(refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenB }, lockEvents: CrossProcessFileLock.Events(acquired: { acquisitions.withLock { $0 += 1 } }))
 
-			try await store.updateUsername("Name")
+			try await store.updateAccountInfo(OAuthAccountInfo(username: "Name"))
 
 			#expect(OAuthToken(accessToken: "A", refreshToken: "RA", expiresAt: nil, username: "Name") == buffer.token)
 			#expect(acquisitions.withLock { $0 } == 1)
@@ -676,21 +687,21 @@ extension UnitTests {
 			let script = ActivityScript()
 			let expiringStore = try makeStore(storage: MemoryTokenStorage(buffer: buffer, onLoad: { script.expireRunningAssertion() }), refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenB }, script: script)
 
-			await #expect(throws: OAuthTokenStoreError.executionTimeUnavailable) { try await expiringStore.updateUsername("Other") }
-			#expect(buffer.token?.username == "Name")
+			await #expect(throws: OAuthTokenStoreError.executionTimeUnavailable) { try await expiringStore.updateAccountInfo(OAuthAccountInfo(username: "Other")) }
+			#expect(buffer.token?.accountInfo?.username == "Name")
 		}
 
 		@Test
-		func updateUsernameWithoutStoredLoginThrowsUnauthorized() async throws {
+		func updateAccountInfoWithoutStoredLoginThrowsUnauthorized() async throws {
 			let store = try makeStore(refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenB })
 
-			await #expect(throws: CloudProviderError.unauthorized) { try await store.updateUsername("Name") }
+			await #expect(throws: CloudProviderError.unauthorized) { try await store.updateAccountInfo(OAuthAccountInfo(username: "Name")) }
 			#expect(buffer.data == nil)
 		}
 
-		/// The username is stored with the tokens that the rotated token replaces, so the next refresh still saves the rotated token before sending its refresh token.
+		/// The account info is stored with the tokens that the rotated token replaces, so the next refresh still saves the rotated token before sending its refresh token.
 		@Test
-		func updateUsernameKeepsUnsavedToken() async throws {
+		func updateAccountInfoKeepsUnsavedToken() async throws {
 			buffer.store(OAuthTokenStoreTests.tokenA)
 			let refresher = RefresherMock { callCount in callCount == 1 ? OAuthTokenStoreTests.tokenB : OAuthTokenStoreTests.tokenC }
 			let storage = MemoryTokenStorage(buffer: buffer)
@@ -699,7 +710,7 @@ extension UnitTests {
 			_ = try await store.refresh(rejecting: "A")
 			storage.failsSaves = false
 
-			try await store.updateUsername("Name")
+			try await store.updateAccountInfo(OAuthAccountInfo(username: "Name"))
 			let accessToken = try await store.refresh(rejecting: "B")
 
 			#expect(accessToken == "C")
@@ -708,14 +719,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func tokensSavedLaterKeepUsernameStoredMeanwhile() async throws {
+		func tokensSavedLaterKeepAccountInfoStoredMeanwhile() async throws {
 			let otherProcessStore = try makeStore(refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenC }, coordinator: OAuthTokenCoordinator())
 
 			buffer.store(OAuthTokenStoreTests.tokenA)
 			let lateRefresh = try await startLateRefresh(storage: MemoryTokenStorage(buffer: buffer), script: ActivityScript())
 			lateRefresh.otherHolder.release()
 			try await releasingOnError(lateRefresh.refresh, by: lateRefresh.refreshReleased) {
-				try await otherProcessStore.updateUsername("Late")
+				try await otherProcessStore.updateAccountInfo(OAuthAccountInfo(username: "Late"))
 			}
 			lateRefresh.refreshReleased.fulfill()
 			_ = try await cancellingValue(of: lateRefresh.refresh)
@@ -728,7 +739,7 @@ extension UnitTests {
 			let store = try makeStore(storage: storage, refresher: RefresherMock { _ in OAuthTokenStoreTests.tokenB }, coordinator: OAuthTokenCoordinator())
 			_ = try await store.refresh(rejecting: "A")
 			storage.failsSaves = false
-			try await otherProcessStore.updateUsername("Unsaved")
+			try await otherProcessStore.updateAccountInfo(OAuthAccountInfo(username: "Unsaved"))
 			_ = try await store.refresh(rejecting: "A")
 
 			#expect(OAuthToken(accessToken: "B", refreshToken: "RB", expiresAt: nil, username: "Unsaved") == buffer.token)

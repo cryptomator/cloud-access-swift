@@ -11,19 +11,31 @@ import Foundation
 /**
  Sends Microsoft Graph requests for one account on a `SplitURLSession`.
 
- Requests are sent by a `BearerRequestSender`. A 429, 503 and 504 are retried. A 500 and 502 are retried only for a `GET` and the `PUT` of an upload session, because Graph may have applied a mutation that it answered with one. An upload session discards a chunk that failed, so its `PUT` is safe to repeat. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
+ Requests are sent by a `BearerRequestSender`. A 429, 503 and 504 are retried. A 500 and 502 are retried only for requests that are safe to repeat, because Graph may have applied a mutation that it answered with a 5xx. These are a `GET`, the `PUT` of an upload session, which discards a chunk that failed, and a content upload to a free name, which Graph refuses once the name is taken. Because such a mutation may have taken the name itself, a write that needs a free name reports the 5xx of an earlier attempt instead of a taken name. The `DELETE` of an upload session is sent once. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
 
- The upload URL of an upload session is pre-authenticated, possibly by a token in its path, and often on another host. Its `PUT`s therefore carry no `Authorization` header, a 401 of theirs is final, and their URLs are logged only as origins. The same holds for downloads from an item's pre-authenticated download URL, on a content host whose path names the account. Downloads through Graph redirect to such a URL, which the log shows only as its origin, because it is on another host than the request.
+ The upload URL of an upload session is pre-authenticated, possibly by a token in its path, and often on another host. Its `PUT`s and its `DELETE` therefore carry no `Authorization` header, a 401 of theirs is final, and their URLs are logged only as origins. The same holds for downloads from an item's pre-authenticated download URL, on a content host whose path names the account. Downloads through Graph redirect to such a URL, which the log shows only as its origin, because it is on another host than the request.
 
  The bodies of downloads aren't logged, because a content host's error body may echo the URL. Neither are those of metadata responses and uploads, because their items carry pre-authenticated download URLs and the accounts' emails. Thrown errors never contain a request URL.
  */
 final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	typealias TokenSource = any BearerTokenSource
 
+	/// What has to hold at the name of an upload for Graph to create the upload session.
+	enum WriteCondition: Equatable {
+		/// Nothing. The upload creates the file or replaces the one that holds the name.
+		case none
+		/// The name is free.
+		case free
+		/// The file that holds the name still has the `eTag`.
+		case unchanged(eTag: String)
+	}
+
 	private static let logLabel = "MicrosoftGraphHTTPClient"
 	private static let retriedStatusCodes: Set<Int> = [429, 503, 504]
-	/// Statuses after which Graph may have applied the request.
+	/// Statuses that are retried only for a request that is safe to repeat.
 	private static let retriedServerErrorStatusCodes: Set<Int> = [500, 502]
+	/// How long the cancellation of an upload session waits for data, so that a dead connection doesn't hold back the error of the failed upload for a minute.
+	private static let cancellationTimeout: TimeInterval = 10
 
 	private let transport: BearerHTTPTransport
 
@@ -63,13 +75,15 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataExpectingOK(HTTPClientSupport.request("GET", url)))
 	}
 
+	func uploadOccupant(named name: String, in address: MicrosoftGraphAPI.ItemAddress) async throws -> MicrosoftGraphAPI.UploadOccupant {
+		let url = try MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath):/\(HTTPClientSupport.pathComponent(name)):", parameters: [("$select", MicrosoftGraphAPI.UploadOccupant.selectedFields)])
+		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadOccupant.self, from: dataExpectingOK(HTTPClientSupport.request("GET", url)))
+	}
+
+	/// - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the name. If Graph answered an earlier attempt with a 5xx, after which it may have created the folder, the error of that status is thrown instead.
 	func createFolder(named name: String, in address: MicrosoftGraphAPI.ItemAddress) async throws -> MicrosoftGraphAPI.DriveItem {
 		let request = try HTTPClientSupport.request("POST", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath)/children"), json: MicrosoftGraphAPI.DriveItemRequestBody(name: name, folder: MicrosoftGraphAPI.Folder()))
-		let (response, data) = try await data(request)
-		guard response.statusCode == 201 || response.statusCode == 200 else {
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
-		}
-		return try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: data)
+		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataOfWrite(request, successStatusCodes: [200, 201]))
 	}
 
 	func delete(_ address: MicrosoftGraphAPI.ItemAddress) async throws {
@@ -79,11 +93,11 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		}
 	}
 
-	/// A `DecodingError` means that Graph accepted the move.
+	/// - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the name. If Graph answered an earlier attempt with a 5xx, after which it may have moved the item, the error of that status is thrown instead. A `DecodingError` means that Graph accepted the move.
 	func move(_ address: MicrosoftGraphAPI.ItemAddress, named name: String, toParentID parentID: String, parentDriveID: String?) async throws -> MicrosoftGraphAPI.DriveItem {
 		let body = MicrosoftGraphAPI.DriveItemRequestBody(name: name, parentReference: MicrosoftGraphAPI.ItemReference(id: parentID, driveId: parentDriveID))
 		let request = try HTTPClientSupport.request("PATCH", MicrosoftGraphHTTPClient.apiURL(address.percentEncodedPath), json: body)
-		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataExpectingOK(request))
+		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataOfWrite(request, successStatusCodes: [200]))
 	}
 
 	// MARK: - Transfers
@@ -103,27 +117,68 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	}
 
 	/**
-	 Creates an upload session for the file of the name in the folder, which the upload creates or replaces.
+	 Creates an upload session for the file of the name in the folder, which the upload creates or replaces. Until the session finishes or is cancelled, Graph keeps an empty file at a name that was free.
 
 	 - Returns: The upload URL of the session.
-	 - Throws: `MicrosoftGraphError.unexpectedContent` if the response carries no HTTPS upload URL with a host, because that URL is a credential and receives the file's content.
+	 - Throws:
+	   - `CloudProviderError.itemAlreadyExists` if an item holds the name and Graph refuses to replace it, or if the file that holds it no longer has the `eTag`. If the name had to be free and Graph answered an earlier attempt with a 5xx, after which that attempt's own placeholder may hold the name, the error of that status is thrown instead.
+	   - `MicrosoftGraphError.unexpectedContent` if the response carries no HTTPS upload URL with a host, because that URL is a credential and receives the file's content.
 	 */
-	func createUploadSession(named name: String, in address: MicrosoftGraphAPI.ItemAddress) async throws -> URL {
+	func createUploadSession(named name: String, in address: MicrosoftGraphAPI.ItemAddress, condition: WriteCondition) async throws -> URL {
 		let url = try MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath):/\(HTTPClientSupport.pathComponent(name)):/createUploadSession")
-		let uploadSession = try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadSession.self, from: dataExpectingOK(HTTPClientSupport.request("POST", url)))
+		var request: URLRequest
+		switch condition {
+		case .none:
+			request = HTTPClientSupport.request("POST", url)
+		case .free:
+			request = try HTTPClientSupport.request("POST", url, json: MicrosoftGraphAPI.UploadSessionRequestBody())
+		case let .unchanged(eTag):
+			request = HTTPClientSupport.request("POST", url)
+			request.setValue(eTag, forHTTPHeaderField: "If-Match")
+		}
+		let data: Data
+		do {
+			data = try await dataOfWrite(request, needsFreeName: condition == .free, successStatusCodes: [200])
+		} catch MicrosoftGraphError.unexpectedHTTPStatusCode(code: 412) where request.value(forHTTPHeaderField: "If-Match") != nil {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		let uploadSession = try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadSession.self, from: data)
 		guard let uploadURL = MicrosoftGraphAPI.preAuthenticatedURL(uploadSession.uploadUrl) else {
 			throw MicrosoftGraphError.unexpectedContent
 		}
 		return uploadURL
 	}
 
-	/// Creates or replaces the file of the name in the folder with one request. Graph accepts at most 250 MB this way, and it requires the `Content-Type` `text/plain` whatever the content.
-	func uploadContent(named name: String, in address: MicrosoftGraphAPI.ItemAddress, fromFile fileURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
-		var request = try HTTPClientSupport.request("PUT", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath):/\(HTTPClientSupport.pathComponent(name)):/content"))
+	/**
+	 Asks Graph once to cancel an upload session. A transport failure is only logged, and a refusal shows only as the response in the debug log. If it succeeds, Graph drops the empty file that it kept at a name that was free, and leaves a file that held the name before unchanged. A finished session isn't affected.
+
+	 The request is also sent in a cancelled task, because `SplitURLSession.data` doesn't check for cancellation.
+	 */
+	func cancelUploadSession(_ uploadURL: URL) async {
+		var request = HTTPClientSupport.request("DELETE", uploadURL)
+		request.timeoutInterval = MicrosoftGraphHTTPClient.cancellationTimeout
+		do {
+			_ = try await HTTPClientSupport.httpResponse(of: transport.session.data(request, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .originOnly))
+		} catch {
+			HTTPClientSupport.logFailure(of: request, urlLogging: .originOnly, with: error, label: MicrosoftGraphHTTPClient.logLabel)
+		}
+	}
+
+	/**
+	 Uploads the file of the name into the folder with one request, which leaves nothing behind if it breaks off. Graph accepts at most 250 MB this way, and it requires the `Content-Type` `text/plain` whatever the content.
+
+	 - Parameter onlyIfFree: Whether Graph refuses the upload if an item holds the name. Otherwise it replaces a file that holds it. Such an upload isn't repeated after a 500 or 502, because it could overwrite a version that another client saved after the first attempt. It is repeated after a 503 or 504, which accepts that risk.
+	 - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the name and Graph refuses to replace it. If the name had to be free and Graph answered an earlier attempt with a 5xx, after which it may have created the file, the error of that status is thrown instead. If the system sent the file again on its own, e.g., in a background session after a timeout, the item at the name can also be this upload's own file.
+	 */
+	// swiftlint:disable:next function_parameter_count
+	func uploadContent(named name: String, in address: MicrosoftGraphAPI.ItemAddress, fromFile fileURL: URL, onlyIfFree: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		var request = try HTTPClientSupport.request("PUT", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath):/\(HTTPClientSupport.pathComponent(name)):/content", parameters: onlyIfFree ? [(MicrosoftGraphAPI.conflictBehaviorKey, "fail")] : []))
 		request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
-		let (response, outcome) = try await transport.upload(request, fromFile: fileURL, bodyLogging: .omitted, policy: MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer), progress: progress, onTaskCreation: onTaskCreation)
+		var ambiguousStatusCode: Int?
+		let policy = MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer, retriesServerErrors: onlyIfFree, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let (response, outcome) = try await transport.upload(request, fromFile: fileURL, bodyLogging: .omitted, policy: policy, progress: progress, onTaskCreation: onTaskCreation)
 		guard response.statusCode == 201 || response.statusCode == 200 else {
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
+			throw MicrosoftGraphHTTPClient.writeError(of: response, outcome, ambiguousStatusCode: onlyIfFree ? ambiguousStatusCode : nil)
 		}
 		return try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: outcome.data ?? Data())
 	}
@@ -133,7 +188,9 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 
 	 - Parameter offset: The offset of the chunk's first byte in the file.
 	 - Returns: The uploaded item once the last chunk arrived, or `nil` if the upload continues.
-	 - Throws: `MicrosoftGraphError.unexpectedHTTPStatusCode` for a 401 or a 404, rather than `unauthorized` or `itemNotFound`. The upload URL is pre-authenticated, so signing in again can't fix its 401. Its 404 concerns the upload session, e.g., an expired one, not the item.
+	 - Throws:
+	   - `CloudProviderError.itemAlreadyExists` if another item took the name since the session was created and Graph refuses to replace it. It can't be the result of an earlier attempt, because a finished session accepts no further chunk.
+	   - `MicrosoftGraphError.unexpectedHTTPStatusCode` for a 401 or a 404, rather than `unauthorized` or `itemNotFound`. The upload URL is pre-authenticated, so signing in again can't fix its 401. Its 404 concerns the upload session, e.g., an expired one or one whose file another client replaced, not the item.
 	 */
 	// swiftlint:disable:next function_parameter_count
 	func uploadChunk(to uploadURL: URL, fromFile chunkFileURL: URL, offset: Int64, length: Int64, totalLength: Int64, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem? {
@@ -149,7 +206,7 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		case 401, 404:
 			throw MicrosoftGraphError.unexpectedHTTPStatusCode(code: response.statusCode)
 		default:
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
+			throw MicrosoftGraphHTTPClient.writeError(of: response, outcome)
 		}
 	}
 
@@ -186,6 +243,22 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return data
 	}
 
+	/**
+	 Sends a mutation that takes a name on the metadata session and returns the body of its successful response.
+
+	 - Parameter needsFreeName: Whether Graph refuses the mutation if any item holds the name, also one that an earlier attempt created or moved there.
+	 - Throws: `CloudProviderError.itemAlreadyExists` if Graph refuses the mutation because an item holds the name. If the name had to be free and Graph answered an earlier attempt with a 5xx, after which that attempt's own result may hold the name, the error of that status is thrown instead. Any other unsuccessful status throws the error of `error(forStatusCode:)`.
+	 */
+	private func dataOfWrite(_ request: URLRequest, needsFreeName: Bool = true, successStatusCodes: Set<Int>) async throws -> Data {
+		var ambiguousStatusCode: Int?
+		let policy = MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: policy)
+		guard successStatusCodes.contains(response.statusCode) else {
+			throw MicrosoftGraphHTTPClient.writeError(of: response, outcome, ambiguousStatusCode: needsFreeName ? ambiguousStatusCode : nil)
+		}
+		return outcome.data ?? Data()
+	}
+
 	/// Sends a request on the metadata session and returns its response, whatever its status.
 	private func data(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
 		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer))
@@ -203,14 +276,18 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return response
 	}
 
-	private static func policy(for request: URLRequest, authorization: BearerRequestSender.Authorization) -> RetryPolicy {
+	/**
+	 - Parameter retriesServerErrors: Whether a 500 and 502 are retried also for a mutation that carries the token.
+	 - Parameter onAmbiguousRetry: Gets the status of each 5xx after which the request is repeated, because Graph may have applied that attempt. It doesn't apply one that it throttles.
+	 */
+	private static func policy(for request: URLRequest, authorization: BearerRequestSender.Authorization, retriesServerErrors: Bool = false, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) -> RetryPolicy {
 		let isGET = (request.httpMethod ?? "GET") == "GET"
-		let retriesServerErrors = isGET || authorization == .none
+		let retriesServerErrors = retriesServerErrors || isGET || authorization == .none
 		return RetryPolicy(retriesTransportErrors: isGET, isRetryable: { response, _ in
 			MicrosoftGraphHTTPClient.retriedStatusCodes.contains(response.statusCode) || retriesServerErrors && MicrosoftGraphHTTPClient.retriedServerErrorStatusCodes.contains(response.statusCode)
 		}, failure: { response, _ in
 			MicrosoftGraphError.unexpectedHTTPStatusCode(code: response.statusCode)
-		})
+		}, onAmbiguousRetry: onAmbiguousRetry)
 	}
 
 	private static func apiURL(_ path: String, parameters: [(String, String)] = []) throws -> URL {
@@ -218,6 +295,18 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	}
 
 	// MARK: - Errors
+
+	/**
+	 Returns the error of the unsuccessful response to an upload, a folder creation or a move. Only a 409 with the code `nameAlreadyExists` is a taken name, because Microsoft also documents a 409 for an exceeded quota.
+
+	 - Parameter ambiguousStatusCode: The status of an earlier attempt that may have taken the name itself, or `nil`.
+	 */
+	private static func writeError(of response: HTTPURLResponse, _ outcome: SplitURLSession.Outcome, ambiguousStatusCode: Int? = nil) -> Error {
+		guard response.statusCode == 409, let data = outcome.data, let errorResponse = try? MicrosoftGraphAPI.decode(MicrosoftGraphAPI.ErrorResponse.self, from: data), errorResponse.error?.code == "nameAlreadyExists" else {
+			return error(forStatusCode: response.statusCode)
+		}
+		return ambiguousStatusCode.map(error(forStatusCode:)) ?? CloudProviderError.itemAlreadyExists
+	}
 
 	static func error(forStatusCode statusCode: Int) -> Error {
 		switch statusCode {

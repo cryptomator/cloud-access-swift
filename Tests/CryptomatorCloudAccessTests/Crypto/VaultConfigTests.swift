@@ -83,11 +83,22 @@ extension UnitTests {
 		@Test
 		func allegedHubConfigWithNullAndNonStringMembers() throws {
 			let header = #"{"kid":"hub+https://hub.example.com/vaults/1","typ":"JWT","alg":"HS256","hub":{"clientId":"cryptomator","authEndpoint":"https://auth.example.com/auth","tokenEndpoint":"https://auth.example.com/token","authSuccessUrl":"https://hub.example.com/success","authErrorUrl":"https://hub.example.com/error","apiBaseUrl":null,"devicesResourceUrl":"https://hub.example.com/devices","version":1}}"#
-			let encodedHeader = Data(header.utf8).base64URLEncodedString()
-			let tokenComponents = try #require(String(data: tokenHS256, encoding: .utf8)?.split(separator: "."))
-			let token = Data(([Substring(encodedHeader)] + tokenComponents.dropFirst()).joined(separator: ".").utf8)
-			let unverifiedVaultConfig = try UnverifiedVaultConfig(token: token)
+			let unverifiedVaultConfig = try UnverifiedVaultConfig(token: makeToken(header: header))
 			#expect(HubConfig(clientId: "cryptomator", authEndpoint: "https://auth.example.com/auth", tokenEndpoint: "https://auth.example.com/token", authSuccessUrl: "https://hub.example.com/success", authErrorUrl: "https://hub.example.com/error", apiBaseUrl: nil, devicesResourceUrl: "https://hub.example.com/devices") == unverifiedVaultConfig.allegedHubConfig)
+		}
+
+		@Test
+		func allegedHubConfigWithoutDevicesResourceUrl() throws {
+			let header = #"{"kid":"hub+https://hub.example.com/api/vaults/1","typ":"JWT","alg":"HS256","hub":{"clientId":"cryptomator","authEndpoint":"https://auth.example.com/auth","tokenEndpoint":"https://auth.example.com/token","authSuccessUrl":"https://hub.example.com/success","authErrorUrl":"https://hub.example.com/error","apiBaseUrl":"https://hub.example.com/api/"}}"#
+			let unverifiedVaultConfig = try UnverifiedVaultConfig(token: makeToken(header: header))
+			#expect(HubConfig(clientId: "cryptomator", authEndpoint: "https://auth.example.com/auth", tokenEndpoint: "https://auth.example.com/token", authSuccessUrl: "https://hub.example.com/success", authErrorUrl: "https://hub.example.com/error", apiBaseUrl: "https://hub.example.com/api/", devicesResourceUrl: nil) == unverifiedVaultConfig.allegedHubConfig)
+		}
+
+		@Test
+		func allegedHubConfigWithoutAnyAPIURL() throws {
+			let header = #"{"kid":"hub+https://hub.example.com/api/vaults/1","typ":"JWT","alg":"HS256","hub":{"clientId":"cryptomator","authEndpoint":"https://auth.example.com/auth","tokenEndpoint":"https://auth.example.com/token","authSuccessUrl":"https://hub.example.com/success","authErrorUrl":"https://hub.example.com/error"}}"#
+			let unverifiedVaultConfig = try UnverifiedVaultConfig(token: makeToken(header: header))
+			#expect(unverifiedVaultConfig.allegedHubConfig == nil)
 		}
 
 		@Test
@@ -106,6 +117,13 @@ extension UnitTests {
 		}
 
 		// MARK: - Helpers
+
+		/// Returns `tokenHS256` with the given JSON as its header.
+		private func makeToken(header: String) throws -> Data {
+			let encodedHeader = Data(header.utf8).base64URLEncodedString()
+			let tokenComponents = try #require(String(data: tokenHS256, encoding: .utf8)?.split(separator: "."))
+			return Data(([Substring(encodedHeader)] + tokenComponents.dropFirst()).joined(separator: ".").utf8)
+		}
 
 		private func decodeTokenComponent<T: Decodable>(_ tokenComponent: String) throws -> T {
 			let jsonDecoder = JSONDecoder()

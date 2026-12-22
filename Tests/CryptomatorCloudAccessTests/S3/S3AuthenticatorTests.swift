@@ -35,6 +35,21 @@ extension UnitTests {
 			#expect(requests.requests.map { $0.url?.host } == ["examplebucket.s3.example.com"])
 		}
 
+		@Test
+		func missingBucketThrowsBucketNotFound() async {
+			URLProtocolMock.requestHandler = [S3AuthenticatorTests.noSuchBucket()]
+
+			await #expect(throws: S3AuthenticatorError.bucketNotFound) { try await S3AuthenticatorTests.verify(S3AuthenticatorTests.customCredential) }
+		}
+
+		/// A 404 without a code can come from a server that isn't an S3 endpoint at all.
+		@Test
+		func notFoundWithoutCodeThrowsS3Error() async {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404)]
+
+			await #expect(throws: S3Error(statusCode: 404)) { try await S3AuthenticatorTests.verify(S3AuthenticatorTests.customCredential) }
+		}
+
 		// MARK: - Region
 
 		/// AWS answers with a 301 that names the region only in the `x-amz-bucket-region` header, without a `Location`.
@@ -176,6 +191,17 @@ extension UnitTests {
 
 			let error = try await #require(throws: (any Error).self) { try await S3AuthenticatorTests.verify(S3AuthenticatorTests.customCredential) }
 			#expect((error as? URLError)?.code == .serverCertificateUntrusted)
+		}
+
+		/// The error code shows that the server took the path-style request, so the missing bucket counts rather than the TLS failure.
+		@Test
+		func missingBucketOfPathStyleFallbackThrowsBucketNotFound() async {
+			URLProtocolMock.requestHandler = [
+				S3MockResponse.failure(.serverCertificateUntrusted),
+				S3AuthenticatorTests.noSuchBucket()
+			]
+
+			await #expect(throws: S3AuthenticatorError.bucketNotFound) { try await S3AuthenticatorTests.verify(S3AuthenticatorTests.customCredential) }
 		}
 
 		/// A wrong-region error to the path-style request shows that the server took it, so the failure of the listing in the corrected region counts.
@@ -322,6 +348,10 @@ extension UnitTests {
 
 		private static func signatureDoesNotMatch(_ requests: RequestRecorder = RequestRecorder()) -> Handler {
 			return URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>SignatureDoesNotMatch</Code></Error>", onRequest: requests.record)
+		}
+
+		private static func noSuchBucket() -> Handler {
+			return URLProtocolMock.handler(statusCode: 404, body: "<Error><Code>NoSuchBucket</Code></Error>")
 		}
 
 		/// Returns the region of the `Authorization` header's scope, e.g., `eu-central-1` of `Credential=access/20261023/eu-central-1/s3/aws4_request`.

@@ -34,7 +34,7 @@ actor ClientCredentialsTokenSource: OAuthTokenSource {
 		return try await requestToken()
 	}
 
-	nonisolated func storedUsername() throws -> String? {
+	nonisolated func storedAccountInfo() throws -> OAuthAccountInfo? {
 		return nil
 	}
 
@@ -42,7 +42,7 @@ actor ClientCredentialsTokenSource: OAuthTokenSource {
 		return false
 	}
 
-	func updateUsername(_ username: String) async throws {}
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {}
 
 	func deauthenticate() async throws {
 		token = nil

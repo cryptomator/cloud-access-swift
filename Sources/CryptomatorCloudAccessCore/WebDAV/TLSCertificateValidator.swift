@@ -44,7 +44,7 @@ public final class TLSCertificateValidator: Sendable {
 	/**
 	 Fetches the certificate that the server at `baseURL` presents.
 
-	 - Throws: `TLSCertificateValidatorError.validationFailed` if no certificate was received. If the request failed before the server presented one, e.g., because the server can't be reached, the transport error instead, without the request's URL (a `URLError` keeps only its code).
+	 - Throws: `TLSCertificateValidatorError.validationFailed` if no certificate was received. If the request failed before the server presented one, e.g., because the server can't be reached, the transport error instead, without the request's URL.
 	 */
 	public func validate() async throws -> TLSCertificate {
 		let outcome = try await session.data(URLRequest(url: baseURL), bodyLimit: 0, bodyLogging: .omitted)
@@ -57,6 +57,18 @@ public final class TLSCertificateValidator: Sendable {
 			throw error
 		}
 		throw TLSCertificateValidatorError.validationFailed
+	}
+
+	/**
+	 Returns whether the server's own (leaf) certificate is exactly the allowed one. This is the rule by which a WebDAV provider trusts `WebDAVCredential.allowedCertificate`.
+
+	 It checks neither the host nor whether the system trusts the server. Call it only for a server trust challenge of the server that the user accepted the certificate for, and fall back to the default handling if it returns `false`.
+
+	 - Parameter serverTrust: The server trust of the challenge's protection space.
+	 - Parameter allowedCertificate: The DER data of the certificate, as `TLSCertificate.data` holds it.
+	 */
+	public static func matchesLeafCertificate(of serverTrust: SecTrust, allowedCertificate: Data) -> Bool {
+		return serverTrust.leafCertificateData == allowedCertificate
 	}
 }
 

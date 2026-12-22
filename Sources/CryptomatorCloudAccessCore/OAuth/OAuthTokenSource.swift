@@ -8,24 +8,28 @@
 
 import Foundation
 
-/// Supplies the access token of the requests of an OAuth provider's client, and keeps the login's username.
+/// Supplies the access token of the requests of an OAuth provider's client, and keeps the login's account info.
 protocol OAuthTokenSource: BearerTokenSource {
-	func storedUsername() throws -> String?
+	func storedAccountInfo() throws -> OAuthAccountInfo?
 	func hasStoredToken() throws -> Bool
-	func updateUsername(_ username: String) async throws
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws
 	func deauthenticate() async throws
 }
 
 extension OAuthTokenSource {
-	/// Stores a username that differs from the stored one. A failure is only logged, because the username is just shown.
-	func storeUsernameIfChanged(_ username: String) async {
+	func storedUsername() throws -> String? {
+		return try storedAccountInfo()?.username
+	}
+
+	/// Stores account info that differs from the stored one. A failure is only logged, because the account info is just shown.
+	func storeAccountInfoIfChanged(_ accountInfo: OAuthAccountInfo) async {
 		do {
-			guard try storedUsername() != username else {
+			guard try storedAccountInfo() != accountInfo else {
 				return
 			}
-			try await updateUsername(username)
+			try await updateAccountInfo(accountInfo)
 		} catch {
-			CloudAccessDDLogDebug("OAuthTokenSource: storing the username failed with \(error)")
+			CloudAccessDDLogDebug("OAuthTokenSource: storing the account info failed with \(error)")
 		}
 	}
 }
@@ -52,16 +56,16 @@ final class StoredOAuthTokenSource: OAuthTokenSource {
 		return try await store.refresh(rejecting: accessToken)
 	}
 
-	func storedUsername() throws -> String? {
-		return try store.storedUsername()
+	func storedAccountInfo() throws -> OAuthAccountInfo? {
+		return try store.storedAccountInfo()
 	}
 
 	func hasStoredToken() throws -> Bool {
 		return try store.hasStoredToken()
 	}
 
-	func updateUsername(_ username: String) async throws {
-		try await store.updateUsername(username)
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {
+		try await store.updateAccountInfo(accountInfo)
 	}
 
 	func replace(with token: OAuthToken) async throws {
@@ -91,7 +95,7 @@ struct StaticOAuthTokenSource: OAuthTokenSource {
 		throw CloudProviderError.unauthorized
 	}
 
-	func storedUsername() throws -> String? {
+	func storedAccountInfo() throws -> OAuthAccountInfo? {
 		return nil
 	}
 
@@ -99,7 +103,7 @@ struct StaticOAuthTokenSource: OAuthTokenSource {
 		return false
 	}
 
-	func updateUsername(_ username: String) async throws {}
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {}
 
 	func deauthenticate() async throws {}
 }

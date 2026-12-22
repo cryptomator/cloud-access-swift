@@ -102,6 +102,44 @@ extension UnitTests {
 			#expect(!String(describing: sanitizedError).contains("0123abcd"), "\(sanitizedError)")
 		}
 
+		@Test
+		func sanitizedURLErrorKeepsOnlyCodeAndDescription() throws {
+			let url = try #require(URL(string: "https://www.example.com/exampleBucket/file.txt?X-Amz-Signature=0123abcd"))
+			let description = "The certificate for this server is invalid. You might be connecting to a server that is pretending to be “www.example.com”."
+
+			let sanitizedError = HTTPClientSupport.sanitized(URLError(.serverCertificateUntrusted, userInfo: [NSLocalizedDescriptionKey: description, NSURLErrorFailingURLErrorKey: url, NSURLErrorFailingURLStringErrorKey: url.absoluteString])) as NSError
+
+			#expect((sanitizedError as? URLError)?.code == .serverCertificateUntrusted)
+			#expect(sanitizedError.localizedDescription == description)
+			#expect(Array(sanitizedError.userInfo.keys) == [NSLocalizedDescriptionKey])
+		}
+
+		/// The root path is in every description that contains a slash, and reveals nothing.
+		@Test(arguments: ["https://www.example.com", "https://www.example.com/"])
+		func sanitizedURLErrorKeepsDescriptionWithSlashForRootURL(url: String) throws {
+			let error = try URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "Timed out and/or offline.", NSURLErrorFailingURLErrorKey: #require(URL(string: url))])
+
+			#expect(HTTPClientSupport.sanitized(error).localizedDescription == "Timed out and/or offline.")
+		}
+
+		@Test(arguments: ["/up%20load/SECRET/", "/up load/SECRET", "sig=a%2Fb", "sig=a/b"])
+		func sanitizedURLErrorDropsDescriptionWithPathOrQuery(secret: String) throws {
+			let url = try #require(URL(string: "https://www.example.com/up%20load/SECRET/?sig=a%2Fb"))
+
+			let sanitizedError = HTTPClientSupport.sanitized(URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "No answer from \(secret).", NSURLErrorFailingURLErrorKey: url])) as NSError
+
+			#expect((sanitizedError as? URLError)?.code == .timedOut)
+			#expect(sanitizedError.userInfo.isEmpty, "\(sanitizedError)")
+		}
+
+		/// Without the failing URL, nothing shows whether the description reveals it.
+		@Test
+		func sanitizedURLErrorDropsDescriptionWithoutFailingURL() {
+			let sanitizedError = HTTPClientSupport.sanitized(URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "The request timed out."])) as NSError
+
+			#expect(sanitizedError.userInfo.isEmpty, "\(sanitizedError)")
+		}
+
 		private func response(retryAfter: String?) throws -> HTTPURLResponse {
 			let url = try #require(URL(string: "https://api.box.com/2.0/users/me"))
 			return try #require(HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: retryAfter.map { ["Retry-After": $0] }))

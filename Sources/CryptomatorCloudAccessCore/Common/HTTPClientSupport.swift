@@ -206,10 +206,13 @@ enum HTTPClientSupport {
 		return httpResponse
 	}
 
-	/// Returns the error without the URL of its request, which can be a credential, e.g., a presigned URL. A `URLError` keeps only its code. Any other error keeps its domain, code and the rest of its user info.
+	/// Returns the error without the URL of its request, which can be a credential, e.g., a presigned URL. A `URLError` keeps only its code and the system's description, unless the description may reveal the URL. Any other error keeps its domain, code and the rest of its user info.
 	static func sanitized(_ error: Error) -> Error {
 		if let urlError = error as? URLError {
-			return URLError(urlError.code)
+			guard let description = descriptionWithoutURL(of: urlError) else {
+				return URLError(urlError.code)
+			}
+			return URLError(urlError.code, userInfo: [NSLocalizedDescriptionKey: description])
 		}
 		let nsError = error as NSError
 		guard nsError.userInfo.keys.contains(where: { failingURLKeys.contains($0) || $0 == NSUnderlyingErrorKey }) else {
@@ -220,5 +223,17 @@ enum HTTPClientSupport {
 			userInfo[NSUnderlyingErrorKey] = sanitized(underlyingError)
 		}
 		return NSError(domain: nsError.domain, code: nsError.code, userInfo: userInfo)
+	}
+
+	/// Returns the system's description of the error, or `nil` if there is none, if the failing URL is unknown, or if the description contains that URL's path or query. Apple doesn't document what the descriptions contain. They can name the host, which is no secret, because the debug log shows it as well.
+	private static func descriptionWithoutURL(of urlError: URLError) -> String? {
+		guard let description = urlError.userInfo[NSLocalizedDescriptionKey] as? String, let url = urlError.failingURL else {
+			return nil
+		}
+		// Without its trailing slash, the root path is empty and doesn't match every slash.
+		let paths = [url.path(percentEncoded: true), url.path(percentEncoded: false)].map { $0.removingUTF8Suffix("/") ?? $0 }
+		let queries = [url.query(percentEncoded: true), url.query(percentEncoded: false)].compactMap(\.self)
+		let secrets = (paths + queries).filter { !$0.isEmpty }
+		return secrets.contains { description.utf8.contains($0.utf8) } ? nil : description
 	}
 }

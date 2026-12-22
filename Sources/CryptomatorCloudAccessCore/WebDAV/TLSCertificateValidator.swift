@@ -44,7 +44,7 @@ public final class TLSCertificateValidator: Sendable {
 	/**
 	 Fetches the certificate that the server at `baseURL` presents.
 
-	 - Throws: `TLSCertificateValidatorError.validationFailed` if no certificate was received. If the request failed before the server presented one, e.g., because the server can't be reached, the transport error instead, without the request's URL (a `URLError` keeps only its code).
+	 - Throws: `TLSCertificateValidatorError.validationFailed` if no certificate was received. If the request failed before the server presented one, e.g., because the server can't be reached, the transport error instead, without the request's URL.
 	 */
 	public func validate() async throws -> TLSCertificate {
 		let outcome = try await session.data(URLRequest(url: baseURL), bodyLimit: 0, bodyLogging: .omitted)

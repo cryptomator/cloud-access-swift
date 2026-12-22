@@ -291,9 +291,9 @@ final class SplitURLSession: Sendable {
 	// MARK: - Attempts
 
 	/// - Parameter bodyLimit: The maximum length of the response body. A longer body is discarded and cancels the task, and the outcome records `SplitURLSessionError.responseBodyTooLarge`.
-	func data(_ request: URLRequest, bodyLimit: Int?, bodyLogging: HTTPDebugLogger.BodyLogging) async throws -> Outcome {
+	func data(_ request: URLRequest, bodyLimit: Int?, bodyLogging: HTTPDebugLogger.BodyLogging, urlLogging: HTTPDebugLogger.URLLogging = .redacted) async throws -> Outcome {
 		let onTaskCreation: (@concurrent @Sendable (URLSessionDataTask) async -> Void)? = nil
-		let attempt = Attempt(sessionDescription: SplitURLSession.foregroundSessionDescription, bodyLimit: bodyLimit, bodyLogging: bodyLogging, urlLogging: .redacted, downloadHandler: nil, cancelsBeforeResume: false)
+		let attempt = Attempt(sessionDescription: SplitURLSession.foregroundSessionDescription, bodyLimit: bodyLimit, bodyLogging: bodyLogging, urlLogging: urlLogging, downloadHandler: nil, cancelsBeforeResume: false)
 		return try await perform(metadataSession.dataTask(with: request), request: request, attempt: attempt, progress: nil, onTaskCreation: onTaskCreation)
 	}
 

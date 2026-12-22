@@ -18,7 +18,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	private let driveIdentifier: String?
 	private let identifierCache: IdentifierCache<MicrosoftGraphItem>
 	private let maxPageSize: Int
-	/// The length of an upload session's chunks, a multiple of `uploadSessionChunkGranularity`. It defaults to 5 MiB.
+	/// The length of an upload session's chunks, a multiple of `uploadSessionChunkGranularity`, and the largest size of a new file that is uploaded with one request instead of an upload session. It defaults to 5 MiB.
 	private let uploadSessionChunkLength: Int
 
 	init(client: MicrosoftGraphHTTPClient, driveIdentifier: String? = nil, maxPageSize: Int = .max, uploadSessionChunkLength: Int = 16 * MicrosoftGraphCloudProvider.uploadSessionChunkGranularity) throws {
@@ -80,14 +80,23 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		return metadata
 	}
 
-	/// A file of more than 5 MiB is uploaded in chunks, whose tasks aren't passed to `onTaskCreation`.
+	/**
+	 A file of more than 5 MiB is uploaded in chunks through an upload session, and their tasks aren't passed to `onTaskCreation`. Any other file is uploaded by a single task. If its name is free, or if it is empty, it goes up in one request, which leaves nothing behind if it breaks off. Otherwise it replaces a file through an upload session with one chunk.
+
+	 If a file of at most 5 MiB starts at a free name that is then taken, an upload with `replaceExisting` doesn't replace the item there. It throws Microsoft Graph's 409 as an error other than a `CloudProviderError`, because the system can send a file twice on its own, so the file there may be a newer version of the uploaded one. A new call of this method replaces it.
+
+	 If Microsoft Graph answered an earlier attempt with a 5xx, that attempt may have taken the free name itself. An upload that needs a free name then throws the error of that 5xx instead of reporting the name as taken, also without `replaceExisting`.
+
+	 While an upload session is unfinished, Microsoft Graph keeps an empty file at a name that was free. A failed or cancelled upload tries to cancel its session, which removes that file. The file stays if the cancellation fails too, if the response that names the new session is lost, or if the process ends during the upload. An empty file therefore doesn't count as existing for an upload of more than 5 MiB, which replaces it even without `replaceExisting`, unless the empty file changes during the upload.
+	 */
 	@concurrent
 	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
-		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
+		// The preflight only reports the file at the name, because an empty one may give way to a new file. `uploadSmallFile` and `uploadLargeFile` apply `replaceExisting`.
+		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: true)
 		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await uploadFile(upload, to: cloudPath, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await uploadFile(upload, to: cloudPath, replaceExisting: replaceExisting, progress: phases[0], onTaskCreation: onTaskCreation)
 		phases.completeTransfer()
 		return metadata
 	}
@@ -220,39 +229,92 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		}
 	}
 
-	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let driveItem: MicrosoftGraphAPI.DriveItem
-		if upload.file.size == 0 {
-			driveItem = try await uploadEmptyFile(upload.file, named: cloudPath.lastPathComponent, in: upload.parent, progress: progress, onTaskCreation: onTaskCreation)
+		let name = cloudPath.lastPathComponent
+		let driveItem = if upload.file.size <= uploadSessionChunkLength {
+			try await uploadSmallFile(upload, named: name, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
 		} else {
-			let uploadURL = try await perform { try await client.createUploadSession(named: cloudPath.lastPathComponent, in: address(of: upload.parent)) }
-			driveItem = try await uploadFileChunks(from: upload.file, to: uploadURL, progress: progress, onTaskCreation: onTaskCreation)
+			try await uploadLargeFile(upload, named: name, replaceExisting: replaceExisting, progress: progress)
 		}
 		let item = MicrosoftGraphItem(cloudPath: cloudPath, driveItem: driveItem)
 		try identifierCache.commitMutation(item, ifStillBelow: upload.parent, unchangedSince: upload.changeMark)
 		return try convertToCloudItemMetadata(driveItem, at: cloudPath)
 	}
 
-	/// Uploads an empty file with one request, because an upload session's `Content-Range` can't express an empty file. It sends an empty file of its own instead of the local file, so that no byte written to the local file after its check can be sent, also not by a retry.
-	private func uploadEmptyFile(_ localFile: LocalUploadFile, named name: String, in parentItem: MicrosoftGraphItem, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
-		let emptyFile = try LocalFileChunks(localFile).chunk(at: 0, maxLength: 1)
-		defer {
-			try? FileManager.default.removeItem(at: emptyFile.url)
+	/// Uploads a file that fits in one chunk. Only an empty one replaces a file with one request, because an upload session's `Content-Range` can't express it. Any other edit goes through a session, because a repeated request could overwrite a version that another client saved after the first attempt.
+	private func uploadSmallFile(_ upload: Preflight.Upload, named name: String, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		guard upload.existing != nil else {
+			do {
+				return try await uploadWholeFile(upload, named: name, onlyIfFree: true, progress: progress, onTaskCreation: onTaskCreation)
+			} catch CloudProviderError.itemAlreadyExists where replaceExisting {
+				// The system may have sent the file twice, so the file at the name can be a newer version of this upload's own file.
+				throw MicrosoftGraphError.unexpectedHTTPStatusCode(code: 409)
+			}
 		}
-		return try await perform { try await client.uploadContent(named: name, in: address(of: parentItem), fromFile: emptyFile.url, progress: progress, onTaskCreation: onTaskCreation) }
+		guard replaceExisting else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		if upload.file.size == 0 {
+			return try await uploadWholeFile(upload, named: name, onlyIfFree: false, progress: progress, onTaskCreation: onTaskCreation)
+		}
+		return try await uploadThroughSession(upload, named: name, condition: .none, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	private func uploadLargeFile(_ upload: Preflight.Upload, named name: String, replaceExisting: Bool, progress: Progress?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let condition: MicrosoftGraphHTTPClient.WriteCondition = if replaceExisting {
+			.none
+		} else if upload.existing == nil {
+			.free
+		} else {
+			try await conditionForReplacingEmptyFile(named: name, in: upload.parent)
+		}
+		try Task.checkCancellation()
+		return try await uploadThroughSession(upload, named: name, condition: condition, progress: progress, onTaskCreation: nil)
+	}
+
+	/// Looks up whether the file at the name is empty, as an unfinished upload session leaves it behind, and returns the condition for replacing it: the file stays unchanged, or the name is free if the file is gone meanwhile. Throws `CloudProviderError.itemAlreadyExists` for any other item and for an empty file without an `eTag`.
+	private func conditionForReplacingEmptyFile(named name: String, in parentItem: MicrosoftGraphItem) async throws -> MicrosoftGraphHTTPClient.WriteCondition {
+		do {
+			let occupant = try await perform { try await client.uploadOccupant(named: name, in: address(of: parentItem)) }
+			guard let eTag = occupant.emptyFileTag else {
+				throw CloudProviderError.itemAlreadyExists
+			}
+			return .unchanged(eTag: eTag)
+		} catch CloudProviderError.itemNotFound {
+			return .free
+		}
+	}
+
+	/// Uploads the whole file with one request. It sends a copy instead of the local file, so that no change of the local file after its check can be sent, also not by a retry.
+	private func uploadWholeFile(_ upload: Preflight.Upload, named name: String, onlyIfFree: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let copy = try LocalFileChunks(upload.file).chunk(at: 0, maxLength: max(1, upload.file.size))
+		defer {
+			try? FileManager.default.removeItem(at: copy.url)
+		}
+		return try await perform { try await client.uploadContent(named: name, in: address(of: upload.parent), fromFile: copy.url, onlyIfFree: onlyIfFree, progress: progress, onTaskCreation: onTaskCreation) }
+	}
+
+	/// Uploads the file through an upload session. Once the session is created, it tries to cancel the session after any failure or cancellation, so that no empty file stays at a name that was free. That includes an unreadable response to the final chunk, although the session has finished then.
+	private func uploadThroughSession(_ upload: Preflight.Upload, named name: String, condition: MicrosoftGraphHTTPClient.WriteCondition, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let uploadURL = try await perform { try await client.createUploadSession(named: name, in: address(of: upload.parent), condition: condition) }
+		do {
+			return try await uploadFileChunks(from: upload.file, to: uploadURL, progress: progress, onTaskCreation: onTaskCreation)
+		} catch {
+			await client.cancelUploadSession(uploadURL)
+			throw error
+		}
 	}
 
 	/**
 	 Uploads the chunks one by one, each from a temporary file, so that no chunk is held in memory. The progress counts bytes, and each chunk gets a share of its length.
 
-	 - Parameter onTaskCreation: Gets the task only if the file fits in one chunk, so that the task it gets uploads the whole file.
+	 - Parameter onTaskCreation: Gets the task of each chunk, so pass it only for a file that fits in one chunk.
 	 - Throws: `MicrosoftGraphError.unexpectedHTTPStatusCode` if Graph answers the final chunk with 202, as if it expected more.
 	 */
 	private func uploadFileChunks(from localFile: LocalUploadFile, to uploadURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
 		let fileSize = localFile.size
 		progress?.totalUnitCount = fileSize
-		let taskHook = fileSize <= uploadSessionChunkLength ? onTaskCreation : nil
 		let chunks = try LocalFileChunks(localFile)
 		var offset: Int64 = 0
 		while offset < fileSize {
@@ -262,7 +324,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 				try? FileManager.default.removeItem(at: chunk.url)
 			}
 			let chunkProgress = progress?.makeExplicitChild(pendingUnitCount: chunk.length)
-			if let driveItem = try await perform({ try await client.uploadChunk(to: uploadURL, fromFile: chunk.url, offset: offset, length: chunk.length, totalLength: fileSize, progress: chunkProgress, onTaskCreation: taskHook) }) {
+			if let driveItem = try await perform({ try await client.uploadChunk(to: uploadURL, fromFile: chunk.url, offset: offset, length: chunk.length, totalLength: fileSize, progress: chunkProgress, onTaskCreation: onTaskCreation) }) {
 				return driveItem
 			}
 			offset += chunk.length

@@ -16,6 +16,7 @@ extension UnitTests {
 	final class MicrosoftGraphCloudProviderTests {
 		private static let fileItem = #"{"id":"F","name":"file.txt","size":7,"file":{}}"#
 		private static let emptyFileItem = #"{"id":"F","name":"file.txt","size":0,"file":{}}"#
+		private static let nameAlreadyExists = #"{"error":{"code":"nameAlreadyExists","message":"Name already exists"}}"#
 		private static let folderItem = #"{"id":"D","name":"folder","folder":{}}"#
 		private static let remoteFolderItem = #"{"id":"shortcut","name":"shared","remoteItem":{"id":"remote","folder":{},"parentReference":{"driveId":"remoteDrive"}}}"#
 		private static let remoteFileItem = #"{"id":"fileShortcut","name":"shared.txt","remoteItem":{"id":"remoteFile","file":{},"parentReference":{"driveId":"remoteDrive"}}}"#
@@ -60,12 +61,12 @@ extension UnitTests {
 			let folderBody = "{\"id\":\"FolderIdentifier\",\"name\":\"folder\",\"folder\":{}}"
 			URLProtocolMock.requestHandler = [
 				{ request in (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(folderBody.utf8)) },
-				{ request in (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, nil) },
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem),
 				{ request in (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{\"uploadUrl\":\"https://upload.example.com/up/SECRET-PATH-TOKEN?tempauth=SECRET-TEMPAUTH\"}".utf8)) },
 				{ request in (HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data("{\"id\":\"FileIdentifier\",\"name\":\"file.txt\",\"size\":7}".utf8)) }
 			]
 
-			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
 
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 			#expect(!logCapture.joinedMessages.contains("SECRET"))
@@ -339,7 +340,7 @@ extension UnitTests {
 			let provider = provider
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			let probe = OnTaskCreationProbe()
-			URLProtocolMock.requestHandler = uploadPreparation() + [URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: { _ in probe.expectOnTaskCreationReturned() })]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: { _ in probe.expectOnTaskCreationReturned() })]
 
 			let metadata = try await cancellingValue(of: Task {
 				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: probe.onTaskCreation())
@@ -355,28 +356,29 @@ extension UnitTests {
 			let linkURL = tmpDirURL.appending(component: "link.txt", directoryHint: .notDirectory)
 			try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: makeLocalFile(in: tmpDirURL))
 			let requests = RequestRecorder()
-			URLProtocolMock.requestHandler = uploadPreparation() + [URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: requests.record)]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: requests.record)]
 
 			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
 
-			let chunk = try #require(requests.requests.first)
-			#expect(chunk.value(forHTTPHeaderField: "Content-Range") == "bytes 0-6/7")
-			#expect(chunk.httpBody == Data("content".utf8))
+			#expect(requests.requests.map(\.httpBody) == [Data("content".utf8)])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
-		/// The chunks go to the upload URL exactly as the response spells it.
+		/// An edit of a small file goes through a session, because a repeated content upload could overwrite a version saved meanwhile. The chunks go to the upload URL exactly as the response spells it.
 		@Test
 		func uploadCreatesSessionByPath() async throws {
 			let uploadURL = "https://upload.example.com/up/a%2Fb?tempauth=x%3Dy"
 			let requests = RequestRecorder()
+			let taskCount = OSAllocatedUnfairLock(initialState: 0)
 			URLProtocolMock.requestHandler = [
-				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem),
 				URLProtocolMock.handler(body: #"{"uploadUrl":"\#(uploadURL)"}"#, onRequest: requests.record),
 				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: requests.record)
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/a=b.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/a=b.txt"), replaceExisting: true, progress: nil, onTaskCreation: { _ in
+				taskCount.withLock { $0 += 1 }
+			})
 
 			let sentRequests = requests.requests
 			try #require(sentRequests.count == 2)
@@ -388,6 +390,7 @@ extension UnitTests {
 			#expect(sentRequests[1].httpMethod == "PUT")
 			#expect(sentRequests[1].value(forHTTPHeaderField: "Content-Length") == "7")
 			#expect(sentRequests[1].value(forHTTPHeaderField: "Content-Range") == "bytes 0-6/7")
+			#expect(taskCount.withLock { $0 } == 1)
 		}
 
 		@Test
@@ -407,7 +410,7 @@ extension UnitTests {
 		func uploadWithCancellationDuringOnTaskCreation() async throws {
 			let provider = provider
 			let localURL = try makeLocalFile(in: tmpDirURL)
-			URLProtocolMock.requestHandler = uploadPreparation() + [URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
 
 			await expectCancelledBeforeResume {
 				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
@@ -468,11 +471,13 @@ extension UnitTests {
 						try? truncateLocalFile(at: localURL, toLength: 9)
 					}
 				}),
+				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record),
 				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"F","name":"file.txt","size":10,"file":{}}"#, onRequest: requests.record)
 			]
 
 			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
-			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "Content-Range") } == ["bytes 0-3/10", "bytes 4-7/10"])
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "Content-Range") } == ["bytes 0-3/10", "bytes 4-7/10", nil])
+			#expect(requests.requests.last?.httpMethod == "DELETE")
 			#expect(URLProtocolMock.requestHandler.count == 1)
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 		}
@@ -482,16 +487,19 @@ extension UnitTests {
 		func acceptedFinalChunkThrows() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			let temporaryFiles = try uuidNamedTemporaryFiles()
-			URLProtocolMock.requestHandler = uploadPreparation() + [
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = uploadPreparation(replacingFile: true) + [
 				URLProtocolMock.handler(statusCode: 202, body: "{}"),
+				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record),
 				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)
 			]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
 			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 202) = error else {
 				Issue.record("Unexpected error: \(error)")
 				return
 			}
+			#expect(requests.requests.map(\.httpMethod) == ["DELETE"])
 			#expect(URLProtocolMock.requestHandler.count == 1)
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 		}
@@ -514,7 +522,7 @@ extension UnitTests {
 			#expect(metadata.size == 0)
 			let request = try #require(requests.requests.first)
 			#expect(request.httpMethod == "PUT")
-			#expect(request.url?.absoluteString == "https://graph.microsoft.com/v1.0/me/drive/items/root:/file.txt:/content")
+			#expect(request.url?.absoluteString == "https://graph.microsoft.com/v1.0/me/drive/items/root:/file.txt:/content" + (replaceExisting ? "" : "?%40microsoft.graph.conflictBehavior=fail"))
 			#expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer TOKEN")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "text/plain")
 			#expect(request.value(forHTTPHeaderField: "Content-Range") == nil)
@@ -592,9 +600,9 @@ extension UnitTests {
 			]
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			for testCase in cases {
-				URLProtocolMock.requestHandler = uploadPreparation() + [URLProtocolMock.handler(statusCode: testCase.statusCode)]
+				URLProtocolMock.requestHandler = uploadPreparation(replacingFile: true) + [URLProtocolMock.handler(statusCode: testCase.statusCode), URLProtocolMock.handler(statusCode: 204)]
 
-				let error = try await #require(throws: (any Error).self, "\(testCase.statusCode)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				let error = try await #require(throws: (any Error).self, "\(testCase.statusCode)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
 				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.statusCode)")
 				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.statusCode)")
 			}
@@ -605,9 +613,9 @@ extension UnitTests {
 			let cases: [(sessionBody: String, expectsDecodingError: Bool)] = [("{}", false), (#"{"uploadUrl":""}"#, false), (#"{"uploadUrl":"http://upload.example.com/up/TOKEN"}"#, false), (#"{"uploadUrl":"https:/up/TOKEN"}"#, false), (#"{"uploadUrl":42}"#, true)]
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			for testCase in cases {
-				URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(body: testCase.sessionBody), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem), URLProtocolMock.handler(body: testCase.sessionBody), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
 
-				let error = try await #require(throws: (any Error).self, "\(testCase.sessionBody)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				let error = try await #require(throws: (any Error).self, "\(testCase.sessionBody)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
 				switch error {
 				case is DecodingError where testCase.expectsDecodingError, MicrosoftGraphError.unexpectedContent where !testCase.expectsDecodingError:
 					break
@@ -617,6 +625,326 @@ extension UnitTests {
 				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.sessionBody)")
 			}
 		}
+
+		// MARK: - Choice of the Upload's Request
+
+		@Test(arguments: [false, true])
+		func newFileUpToChunkLengthIsUploadedWithOneRequest(replaceExisting: Bool) async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "0123")
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let requests = RequestRecorder()
+			let taskCount = OSAllocatedUnfairLock(initialState: 0)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: requests.record),
+				URLProtocolMock.handler()
+			]
+
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: { _ in
+				taskCount.withLock { $0 += 1 }
+			})
+
+			#expect(requests.requests.map(\.url?.absoluteString) == ["https://graph.microsoft.com/v1.0/me/drive/items/root:/file.txt:/content?%40microsoft.graph.conflictBehavior=fail"])
+			#expect(requests.requests.map(\.httpBody) == [Data("0123".utf8)])
+			#expect(taskCount.withLock { $0 } == 1)
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		/// Only a create-only session needs a free name.
+		@Test(arguments: [(false, false), (false, true), (true, true)])
+		func fileOverChunkLengthCreatesSession(replacesFile: Bool, replaceExisting: Bool) async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "01234")
+			let requests = RequestRecorder()
+			let taskCount = OSAllocatedUnfairLock(initialState: 0)
+			URLProtocolMock.requestHandler = [
+				replacesFile ? URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem) : URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 202, body: "{}"),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)
+			]
+
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: { _ in
+				taskCount.withLock { $0 += 1 }
+			})
+
+			let request = try #require(requests.requests.first)
+			#expect(request.url?.path == "/v1.0/me/drive/items/root:/file.txt:/createUploadSession")
+			#expect(request.value(forHTTPHeaderField: "If-Match") == nil)
+			if replaceExisting {
+				#expect(request.httpBody?.isEmpty ?? true)
+			} else {
+				#expect(try (["item": ["@microsoft.graph.conflictBehavior": "fail"]] as NSDictionary) == MicrosoftGraphCloudProviderTests.jsonBody(of: request))
+			}
+			#expect(taskCount.withLock { $0 } == 0)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The name file of a shortened name goes up without a session, whose placeholder would stay as an empty `name.c9s` if the process ended.
+		@Test
+		func nameFileOfShortenedNameIsUploadedWithOneRequest() async throws {
+			let decorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: .root)
+			let folder: (String) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) = { URLProtocolMock.handler(body: #"{"id":"\#($0)","name":"\#($0)","folder":{}}"#) }
+			let requests = RequestRecorder()
+			let directoryName = "CDEFGHIJKLMNOPQRSTUVWXYZ234567"
+			URLProtocolMock.requestHandler = [
+				folder("d"), folder("AB"), folder(directoryName),
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"S","name":"S.c9s","folder":{}}"#),
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"N","name":"name.c9s","size":7,"file":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"C","name":"contents.c9r","size":7,"file":{}}"#, onRequest: requests.record)
+			]
+
+			_ = try await decorator.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/d/AB/\(directoryName)/\(String(repeating: "a", count: 217)).c9r"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+
+			#expect(requests.requests.map(\.url?.path) == ["/v1.0/me/drive/items/S:/name.c9s:/content", "/v1.0/me/drive/items/S:/contents.c9r:/content"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("@microsoft.graph.conflictBehavior", of: $0) } == ["fail", "fail"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Name Taken During an Upload
+
+		/// The system may have sent the file twice, so the file at the name can be a newer version of the uploaded one.
+		@Test(arguments: ["content", ""])
+		func replacingUploadDoesNotReplaceFileThatTookFreeName(content: String) async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 409, body: MicrosoftGraphCloudProviderTests.nameAlreadyExists, onRequest: requests.record), URLProtocolMock.handler()]
+
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: content), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+
+			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 409) = error else {
+				Issue.record("Unexpected error: \(error)")
+				return
+			}
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("@microsoft.graph.conflictBehavior", of: $0) } == ["fail"])
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func createOnlyUploadRefusesNameTakenMeanwhile() async {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 409, body: MicrosoftGraphCloudProviderTests.nameAlreadyExists), URLProtocolMock.handler()]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// The first attempt may have created the file itself, so the 409 to the second one doesn't prove that another client took the name.
+		@Test
+		func nameTakenAfterServerErrorIsNotReplaced() async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 503), URLProtocolMock.handler(statusCode: 409, body: MicrosoftGraphCloudProviderTests.nameAlreadyExists), URLProtocolMock.handler()]
+
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+
+			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 503) = error else {
+				Issue.record("Unexpected error: \(error)")
+				return
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		// MARK: - Cancelled Upload Sessions
+
+		/// The last scripted response is left over unless a second `DELETE` takes it. With an empty queue, a second `DELETE` would only fail, which the cancellation ignores, so the test wouldn't notice it.
+		@Test(arguments: [false, true], UploadInterruption.allCases)
+		func interruptedUploadCancelsItsSessionOnce(replacesFile: Bool, interruption: UploadInterruption) async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let cancellationResponses: [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] = [URLProtocolMock.handler(statusCode: 204), URLProtocolMock.handler(statusCode: 503), { _ in throw URLError(.networkConnectionLost) }]
+			for cancellationResponse in cancellationResponses {
+				let localURL = try makeLocalFile(in: tmpDirURL, content: "01234567")
+				let temporaryFiles = try uuidNamedTemporaryFiles()
+				let canceller = TaskCanceller<CloudItemMetadata>()
+				let requests = RequestRecorder()
+				URLProtocolMock.requestHandler = uploadPreparation(replacingFile: replacesFile) + chunkResponses(of: interruption, localURL: localURL, canceller: canceller) + [
+					{ request in
+						requests.record(request)
+						return try cancellationResponse(request)
+					},
+					URLProtocolMock.handler(statusCode: 204)
+				]
+
+				let upload = canceller.start {
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replacesFile, progress: nil, onTaskCreation: nil)
+				}
+				let error = try await #require(throws: (any Error).self) { try await cancellingValue(of: upload) }
+
+				#expect(interruption.matches(error), "\(error)")
+				#expect(requests.requests.map(\.httpMethod) == ["DELETE"])
+				#expect(requests.requests.map(\.url?.absoluteString) == ["https://upload.example.com/up/TOKEN"])
+				#expect(requests.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+				#expect(requests.requests.map(\.timeoutInterval) == [10])
+				#expect(URLProtocolMock.requestHandler.count == 1)
+				#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+			}
+		}
+
+		@Test
+		func cancellationDuringOnTaskCreationCancelsSession() async throws {
+			let provider = provider
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = uploadPreparation(replacingFile: true) + [URLProtocolMock.handler(statusCode: 204, onRequest: requests.record), URLProtocolMock.handler()]
+
+			let upload = Task {
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
+			#expect(requests.requests.map(\.httpMethod) == ["DELETE"])
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// The local file is opened only once the session exists.
+		@Test
+		func missingLocalFileCancelsSession() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem),
+				URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#, onRequest: { _ in
+					try? FileManager.default.removeItem(at: localURL)
+				}),
+				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record),
+				URLProtocolMock.handler()
+			]
+
+			await #expect(throws: CocoaError.self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+
+			#expect(requests.requests.map(\.httpMethod) == ["DELETE"])
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func failedCancellationLogsOnlyOriginOfSessionURL() async {
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			URLProtocolMock.requestHandler = uploadPreparation(replacingFile: true) + [URLProtocolMock.handler(statusCode: 403), { _ in throw URLError(.networkConnectionLost) }]
+
+			await #expect(throws: (any Error).self) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+
+			#expect(logCapture.messages.contains { $0.hasPrefix("--> DELETE https://upload.example.com/<redacted>") }, "\(logCapture.joinedMessages)")
+			#expect(logCapture.messages.contains { $0.hasPrefix("MicrosoftGraphHTTPClient: DELETE https://upload.example.com/<redacted> failed with") }, "\(logCapture.joinedMessages)")
+			#expect(!logCapture.joinedMessages.contains("up/TOKEN"), "\(logCapture.joinedMessages)")
+		}
+
+		/// An item without a name fails the upload only after its commit, like a failed cache write.
+		@Test(arguments: [(#"{"id":"F","name":"file.txt","size":7,"file":{}}"#, false), (#"{"id":"F"}"#, true)])
+		func finishedSessionIsNotCancelled(itemBody: String, throwsMissingItemName: Bool) async throws {
+			URLProtocolMock.requestHandler = uploadPreparation(replacingFile: true) + [URLProtocolMock.handler(body: itemBody), URLProtocolMock.handler(statusCode: 204)]
+			var hasMissingItemName = false
+
+			do {
+				_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			} catch MicrosoftGraphError.missingItemName {
+				hasMissingItemName = true
+			}
+
+			#expect(hasMissingItemName == throwsMissingItemName)
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		// MARK: - Empty File at the Name
+
+		@Test
+		func createOnlyUploadOverChunkLengthReplacesUnchangedEmptyFile() async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem),
+				URLProtocolMock.handler(body: #"{"size":0,"eTag":"\"{F},1\"","file":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 202, body: "{}"),
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem)
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/a=b #%.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.cloudPath == CloudPath("/a=b #%.txt"))
+			let sentRequests = requests.requests
+			#expect(sentRequests.map { $0.url?.path(percentEncoded: true) } == ["/v1.0/me/drive/items/root:/a%3Db%20%23%25.txt:", "/v1.0/me/drive/items/root:/a%3Db%20%23%25.txt:/createUploadSession"])
+			#expect(try sentRequests.first.map { try URLProtocolMock.queryParameter("$select", of: $0) } == "size,eTag,file,remoteItem")
+			#expect(sentRequests.last?.value(forHTTPHeaderField: "If-Match") == #""{F},1""#)
+			#expect(sentRequests.last?.httpBody?.isEmpty ?? true)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [
+			#"{"size":1,"eTag":"T","file":{}}"#,
+			#"{"eTag":"T","file":{}}"#,
+			#"{"size":0,"file":{}}"#,
+			#"{"size":0,"eTag":"T","folder":{}}"#,
+			#"{"size":0,"eTag":"T","file":{},"remoteItem":{"id":"R"}}"#
+		])
+		func createOnlyUploadOverChunkLengthRefusesOtherOccupant(occupantBody: String) async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem), URLProtocolMock.handler(body: occupantBody), URLProtocolMock.handler()]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func createOnlyUploadUpToChunkLengthRefusesEmptyFileWithoutLookup() async {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem), URLProtocolMock.handler()]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func createOnlyUploadNeedsFreeNameOnceEmptyFileIsGone() async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem),
+				URLProtocolMock.handler(statusCode: 404),
+				URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 202, body: "{}"),
+				URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)
+			]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+
+			let request = try #require(requests.requests.first)
+			#expect(try (["item": ["@microsoft.graph.conflictBehavior": "fail"]] as NSDictionary) == MicrosoftGraphCloudProviderTests.jsonBody(of: request))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// A lookup that fails says nothing about the item at the name.
+		@Test
+		func failedLookupOfEmptyFileIsThrown() async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem)] + Array(repeating: URLProtocolMock.handler(statusCode: 503), count: 5) + [URLProtocolMock.handler()]
+
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+
+			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 503) = error else {
+				Issue.record("Unexpected error: \(error)")
+				return
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func createOnlyUploadRefusesEmptyFileThatChanged() async throws {
+			let provider = try MicrosoftGraphCloudProvider(client: .mocked(), uploadSessionChunkLength: 4)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.emptyFileItem),
+				URLProtocolMock.handler(body: #"{"size":0,"eTag":"T","file":{}}"#),
+				URLProtocolMock.handler(statusCode: 412, body: #"{"error":{"code":"notAllowed"}}"#),
+				URLProtocolMock.handler()
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		// MARK: - Transfer Progress
 
 		@Test
 		func downloadReportsBytesOfTask() async throws {
@@ -635,7 +963,7 @@ extension UnitTests {
 			let progress = Progress(totalUnitCount: 1)
 			let fractions = OSAllocatedUnfairLock(initialState: [Double]())
 			let provider = try MicrosoftGraphCloudProvider(client: .mocked(hooks: SplitURLSession.Hooks.recordingTransferProgress(of: progress, into: fractions)))
-			URLProtocolMock.requestHandler = uploadPreparation() + [URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(statusCode: 201, body: MicrosoftGraphCloudProviderTests.fileItem)]
 
 			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
 
@@ -1223,8 +1551,7 @@ extension UnitTests {
 			}
 			let notFound = URLProtocolMock.handler(statusCode: 404)
 			let mutationResponses: [LateMutationCase.Response] = switch kind {
-			case .upload: [URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#), URLProtocolMock.handler(statusCode: 201, body: entry("new"))]
-			case .createFolder: [URLProtocolMock.handler(statusCode: 201, body: entry("new"))]
+			case .upload, .createFolder: [URLProtocolMock.handler(statusCode: 201, body: entry("new"))]
 			case .move: [URLProtocolMock.handler(body: entry("new"))]
 			}
 			return try LateMutationCase(kind: kind, localURL: makeLocalFile(in: tmpDirURL), preparation: kind == .move ? [URLProtocolMock.handler(body: entry("src")), notFound] : [notFound], renameResponses: [URLProtocolMock.handler(body: entry("new")), notFound, URLProtocolMock.handler(body: entry("moved"))], mutationResponses: mutationResponses)
@@ -1240,9 +1567,29 @@ extension UnitTests {
 			return [URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem), URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItemWithDownloadURL)]
 		}
 
-		/// The responses of the lookup that finds no `/file.txt` and of the upload session request, before the upload's `PUT`.
-		private func uploadPreparation() -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
-			return [URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#)]
+		/// The responses of the lookup of `/file.txt` and of the upload session request, before the upload's first chunk.
+		private func uploadPreparation(replacingFile: Bool = false) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+			return [replacingFile ? URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem) : URLProtocolMock.handler(statusCode: 404), URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#)]
+		}
+
+		/// The responses to the chunks of an upload of two chunks up to its interruption.
+		private func chunkResponses(of interruption: UploadInterruption, localURL: URL, canceller: TaskCanceller<CloudItemMetadata>) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+			switch interruption {
+			case .refusedChunk:
+				return [URLProtocolMock.handler(statusCode: 202, body: "{}"), URLProtocolMock.handler(statusCode: 403)]
+			case .lostConnection:
+				return [URLProtocolMock.handler(statusCode: 202, body: "{}"), { _ in throw URLError(.networkConnectionLost) }]
+			case .sizeChange:
+				return [URLProtocolMock.handler(statusCode: 202, body: "{}", onRequest: { _ in
+					try? appendToLocalFile(at: localURL, content: "A")
+				})]
+			case .cancellation:
+				return [URLProtocolMock.handler(statusCode: 202, body: "{}", onRequest: { _ in
+					canceller.cancel()
+				})]
+			case .unreadableFinalResponse:
+				return [URLProtocolMock.handler(statusCode: 202, body: "{}"), URLProtocolMock.handler(statusCode: 201, body: "{")]
+			}
 		}
 
 		/// The responses of the lookups before a move of `/file.txt` to `/Folder/renamed.txt` with an empty cache: of the folder, of the source, and of the target, which isn't found.
@@ -1256,6 +1603,24 @@ extension UnitTests {
 
 		private static func jsonBody(of request: URLRequest) throws -> NSDictionary? {
 			return try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? NSDictionary
+		}
+	}
+}
+
+/// How an upload of two chunks through a session breaks off.
+enum UploadInterruption: CaseIterable, Sendable {
+	case refusedChunk
+	case lostConnection
+	case sizeChange
+	case cancellation
+	case unreadableFinalResponse
+
+	func matches(_ error: Error) -> Bool {
+		switch (self, error) {
+		case (.refusedChunk, MicrosoftGraphError.unexpectedHTTPStatusCode(code: 403)), (.lostConnection, CloudProviderError.noInternetConnection), (.sizeChange, CloudProviderError.uploadSourceSizeMismatch), (.cancellation, is CancellationError), (.unreadableFinalResponse, is DecodingError):
+			return true
+		default:
+			return false
 		}
 	}
 }

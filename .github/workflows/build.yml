@@ -2,8 +2,13 @@ name: Build
 
 on:
   push:
-  pull_request_target:
-    types: [labeled]
+    # main is left out, since its commits already build on their release tag.
+    branches:
+      - develop
+      - 'release/**'
+    tags:
+      - '**'
+  pull_request:
   workflow_dispatch:
     inputs:
       backends:
@@ -18,9 +23,11 @@ jobs:
   build:
     name: Build and test
     runs-on: xcode-27
+    timeout-minutes: 30
     env:
       DERIVED_DATA_PATH: 'DerivedData'
       DEVICE: 'iPhone 18 Pro'
+      HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,28 +35,49 @@ jobs:
           # https://docs.sonarsource.com/sonarqube-cloud/advanced-setup/ci-based-analysis/github-actions-for-sonarcloud
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &package-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.DERIVED_DATA_PATH }}/SourcePackages
-          key: ${{ runner.os }}-spm-${{ hashFiles('**/Package.resolved') }}
+          # Leaves out the folder "repositories" (the packages' git histories), because a build with all checkouts present never reads it.
+          path: |
+            ${{ env.DERIVED_DATA_PATH }}/SourcePackages/artifacts
+            ${{ env.DERIVED_DATA_PATH }}/SourcePackages/checkouts
+            ${{ env.DERIVED_DATA_PATH }}/SourcePackages/workspace-state.json
+          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-
+      - &compilation-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Without restore-keys, because an entry restored from an older key would be saved under the new one with its old outputs, so entries would grow from key to key.
+          path: ${{ env.DERIVED_DATA_PATH }}/CompilationCache.noindex
+          key: ${{ runner.os }}-compilation-${{ hashFiles('.xcode-version', 'Package.resolved') }}
       - name: Select Xcode
         run: |
           sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
           xcodebuild -version
-      - name: Install SwiftFormat and SwiftLint
+      - name: Install SwiftFormat and SwiftLint and run process.sh script
+        background: true
         run: |
-          brew update
-          brew install swiftformat swiftlint
-      - name: Run process.sh script
-        run: |
-          ./Scripts/process.sh
-          exit $?
+          mkdir "$RUNNER_TEMP/lint-tools"
+          cd "$RUNNER_TEMP/lint-tools"
+          curl -fsSL --retry 3 -o swiftformat.zip "https://github.com/nicklockwood/SwiftFormat/releases/download/$SWIFTFORMAT_VERSION/swiftformat.zip"
+          curl -fsSL --retry 3 -o swiftlint.zip "https://github.com/realm/SwiftLint/releases/download/$SWIFTLINT_VERSION/portable_swiftlint.zip"
+          printf '%s  %s\n' "$SWIFTFORMAT_SHA256" swiftformat.zip "$SWIFTLINT_SHA256" swiftlint.zip | shasum -a 256 -c
+          unzip -q swiftformat.zip swiftformat
+          unzip -q swiftlint.zip swiftlint
+          cd "$GITHUB_WORKSPACE"
+          PATH="$RUNNER_TEMP/lint-tools:$PATH" ./Scripts/process.sh
+        env:
+          SWIFTFORMAT_VERSION: '0.64.8'
+          SWIFTFORMAT_SHA256: '0e72c4bbd35c795723fcb1d9baf672eecac1a9569fed1bd8afc2f79f0c0ce67b'
+          SWIFTLINT_VERSION: '0.65.1'
+          SWIFTLINT_SHA256: 'c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0'
       - name: Test integration test script
+        background: true
         run: python3 -I -m unittest discover -s Scripts/integration-tests/tests
       - name: Build
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES | tee "$RUNNER_TEMP/xcodebuild-build.log" | xcbeautify
+        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES COMPILATION_CACHE_ENABLE_CACHING=YES | tee "$RUNNER_TEMP/xcodebuild-build.log" | xcbeautify
         env:
           CLOUD_ACCESS_WARNINGS_AS_ERRORS: '1'
       - name: Check that the package's modules compile with -warnings-as-errors
@@ -63,6 +91,8 @@ jobs:
             fi
           done
           exit $status
+      - name: Wait for the lint and the integration test script's tests
+        wait-all:
       - name: Test
         run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild test-without-building -xctestrun $(find . -type f -name "*.xctestrun") -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -only-testing:CryptomatorCloudAccessTests -test-timeouts-enabled YES -collect-test-diagnostics never | xcbeautify
       - name: Print unit-test failures
@@ -70,14 +100,18 @@ jobs:
         # xcbeautify drops the messages of Swift Testing issues.
         run: /usr/bin/python3 -I Scripts/print-test-failures.py "$(find $DERIVED_DATA_PATH/Logs/Test -name "*.xcresult" | head -n 1)"
       - name: Generate coverage report
+        # Pull requests from forks and Dependabot don't get the token of the SonarCloud scan, the only step that uses the report and the version.
+        if: env.HAS_SONAR_TOKEN == 'true'
         run: |
           xcresult_path=$(find $DERIVED_DATA_PATH/Logs/Test -name "*.xcresult" | head -n 1)
           bash Scripts/xccov-to-sonarqube-generic.sh "$xcresult_path" > sonarqube-generic-coverage.xml
       - name: Determine latest release
         id: latest-release
+        if: env.HAS_SONAR_TOKEN == 'true'
         # SonarCloud counts code as new since the first analysis of the current version, so the version is the latest release tag.
         run: echo "version=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
       - name: SonarCloud Scan
+        if: env.HAS_SONAR_TOKEN == 'true'
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: -Dsonar.projectVersion=${{ steps.latest-release.outputs.version }}
@@ -88,7 +122,6 @@ jobs:
   integration-tests:
     name: Run integration tests
     runs-on: xcode-27
-    needs: build
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     timeout-minutes: 120
     permissions:
@@ -101,18 +134,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.DERIVED_DATA_PATH }}/SourcePackages
-          key: ${{ runner.os }}-spm-${{ hashFiles('**/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-spm-
+      - *package-cache
+      - *compilation-cache
       - name: Select Xcode
         run: |
           sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
           xcodebuild -version
       - name: Build
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH | xcbeautify
+        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH COMPILATION_CACHE_ENABLE_CACHING=YES | xcbeautify
       - name: Determine previous attempt
         id: previous-attempt
         if: github.run_attempt > 1

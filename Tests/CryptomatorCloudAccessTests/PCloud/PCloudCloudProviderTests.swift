@@ -8,7 +8,6 @@
 
 import CryptomatorCloudAccessTestSupport
 import Foundation
-import GRDB
 import os
 import Testing
 @testable import CryptomatorCloudAccessCore
@@ -421,13 +420,13 @@ extension UnitTests {
 		func temporaryDirectoryLiesInProcessFolder() throws {
 			let provider = try PCloudCloudProvider(client: .mocked())
 
-			#expect(try ProcessTemporaryDirectory.shared.directoryURL().path == provider.tmpDirURL.deletingLastPathComponent().path)
+			#expect(try ProcessTemporaryDirectory.shared.directoryURL().path == provider.temporaryDirectory.url.deletingLastPathComponent().path)
 		}
 
 		@Test
 		func listingsLeaveNoFilesAndReleaseRemovesTemporaryDirectory() async throws {
 			var provider: PCloudCloudProvider? = try PCloudCloudProvider(client: .mocked())
-			let tmpDirURL = try #require(provider?.tmpDirURL)
+			let tmpDirURL = try #require(provider?.temporaryDirectory.url)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFiles(["a"])), URLProtocolMock.handler(body: PCloudMockResponse.result(2005))]
 
 			_ = try await provider?.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
@@ -450,12 +449,12 @@ extension UnitTests {
 
 		@Test
 		func cancelledFillStopsAtNextChild() async throws {
-			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(dbWriter: DatabaseQueue(), maxPageSize: .max)) { count in
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
 				if count == 1 {
 					withUnsafeCurrentTask { $0?.cancel() }
 				}
 			}
-			let provider = try PCloudCloudProvider(client: .mocked(), directoryContentCache: cache)
+			let provider = try PCloudCloudProvider(client: .mocked(), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFiles(["a", "b", "c"]))]
 
 			let listing = Task {
@@ -745,7 +744,7 @@ extension UnitTests {
 		func replayOfFoldersKeepsChildrenOutOfReplacedFolder() async throws {
 			let overwritten = TestSignal("file overwrote the folder of its name")
 			let replaced = DispatchSemaphore(value: 0)
-			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(dbWriter: DatabaseQueue(), maxPageSize: .max)) { count in
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
 				guard count == 3 else {
 					return
 				}
@@ -754,7 +753,7 @@ extension UnitTests {
 					Issue.record("The listed folder wasn't replaced while the listing filled")
 				}
 			}
-			let provider = try PCloudCloudProvider(client: .mocked(), directoryContentCache: cache)
+			let provider = try PCloudCloudProvider(client: .mocked(), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFolder),

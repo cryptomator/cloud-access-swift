@@ -6,7 +6,6 @@
 //  Copyright © 2022 Skymatic GmbH. All rights reserved.
 //
 
-import CryptomatorCloudAccessTestSupport
 import Foundation
 import GRDB
 import Testing
@@ -33,15 +32,12 @@ extension UnitTests {
 		let subfolderPath = CloudPath("/subfolder")
 
 		init() throws {
-			let inMemoryDB = try DatabaseQueue()
-			self.cache = try DirectoryContentDBCache(dbWriter: inMemoryDB, maxPageSize: maxPageSize)
+			self.cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize)
 		}
 
 		@Test
 		func databaseFileNeedsNoDurability() throws {
-			let directoryURL = try makeTemporaryDirectory()
-			defer { removeItemRecordingFailure(at: directoryURL) }
-			let fileCache = try DirectoryContentDBCache(fileAt: directoryURL.appending(component: "db.sqlite", directoryHint: .notDirectory), maxPageSize: maxPageSize)
+			let fileCache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize)
 
 			let (journalMode, synchronous, cacheSize) = try fileCache.dbWriter.read { db in
 				try (String.fetchOne(db, sql: "PRAGMA journal_mode"), Int.fetchOne(db, sql: "PRAGMA synchronous"), Int.fetchOne(db, sql: "PRAGMA cache_size"))
@@ -97,7 +93,7 @@ extension UnitTests {
 		@Test
 		func nonpositivePageSizePagesOneItemAtATime() throws {
 			for pageSize in [0, -1] {
-				cache = try DirectoryContentDBCache(dbWriter: DatabaseQueue(), maxPageSize: pageSize)
+				cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: pageSize)
 				var pages = try [cache.publish(fillSnapshot(of: .root, with: rootItems))]
 				while let pageToken = pages.last?.nextPageToken {
 					try pages.append(cache.getPage(for: .root, pageToken: pageToken))

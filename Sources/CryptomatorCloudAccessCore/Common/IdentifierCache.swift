@@ -68,11 +68,12 @@ enum CloudPathSubtree {
 }
 
 extension DatabaseQueue {
-	/// Opens a database file that is written without durability (`synchronous = OFF`), so its owner must delete the file with itself and never reopen it. Its page cache is capped at 500 KiB.
-	static func withoutDurability(path: String) throws -> DatabaseQueue {
+	/// Creates a database file in the temporary directory. It is written without durability (`synchronous = OFF`), so it must never be reopened. The caller stores the temporary directory after the database (see `TemporaryDirectory`). The page cache is capped at 500 KiB.
+	static func withoutDurability(in temporaryDirectory: TemporaryDirectory, named name: String) throws -> DatabaseQueue {
 		var configuration = Configuration()
 		// WAL, because a rollback journal is created and deleted for every commit, and a `MEMORY` journal would hold every page that a large transaction changes.
 		configuration.journalMode = .wal
+		let path = temporaryDirectory.url.appending(component: name, directoryHint: .notDirectory).path(percentEncoded: false)
 		let dbQueue = try DatabaseQueue(path: path, configuration: configuration)
 		// `synchronous` is set after opening, because GRDB's WAL setup sets it to `NORMAL`.
 		try dbQueue.writeWithoutTransaction { db in
@@ -89,7 +90,7 @@ struct ChangeMark: Sendable {
 }
 
 /**
- Keeps the items of the paths that a provider resolved in a database file of its own, so that a large folder's items don't stay in memory. The cache deletes the file when it is released.
+ Keeps the items of the paths that a provider resolved in a database file of its own, so that a large folder's items don't stay in memory. The file is deleted when the cache is released.
 
  A response can be processed long after its request was sent. A delete or move trusts the cached row without a request, so a row that a late response wrote could direct it at the wrong item. Each committed mutation therefore records what it changed. A delete or move records its paths and its item, also when its request fails, because the server may have applied it. An upload or folder creation records its path, and also its item if the response reports the item elsewhere. A read's write is refused, and a mutation's commit leaves its path uncached, if the path or the item has a newer record than the `ChangeMark` that the operation took. The records outlive the rows, because invalidation deletes rows. They cover only the mutations of this cache's provider object.
  */
@@ -107,12 +108,17 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 		}
 	}
 
-	let directoryURL: URL
 	let dbQueue: DatabaseQueue
+	/// Declared after the database, so that the database is closed before the folder is deleted.
+	let temporaryDirectory: TemporaryDirectory
 
-	init() throws {
-		self.directoryURL = try ProcessTemporaryDirectory.shared.makeDirectory()
-		self.dbQueue = try DatabaseQueue.withoutDurability(path: directoryURL.appending(component: "identifiers.sqlite", directoryHint: .notDirectory).path(percentEncoded: false))
+	convenience init() throws {
+		try self.init(in: TemporaryDirectory())
+	}
+
+	init(in temporaryDirectory: TemporaryDirectory) throws {
+		self.temporaryDirectory = temporaryDirectory
+		self.dbQueue = try DatabaseQueue.withoutDurability(in: temporaryDirectory, named: "identifiers.sqlite")
 		try dbQueue.write { db in
 			try db.create(table: Item.databaseTableName) { table in
 				table.column(Item.cloudPathKey, .text).notNull().primaryKey()
@@ -127,10 +133,6 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 			}
 			try Item.rootItem.save(db)
 		}
-	}
-
-	deinit {
-		try? FileManager.default.removeItem(at: directoryURL)
 	}
 
 	func get(_ cloudPath: CloudPath) -> Item? {

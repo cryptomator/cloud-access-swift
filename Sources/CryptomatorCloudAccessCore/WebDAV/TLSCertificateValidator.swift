@@ -58,6 +58,18 @@ public final class TLSCertificateValidator: Sendable {
 		}
 		throw TLSCertificateValidatorError.validationFailed
 	}
+
+	/**
+	 Returns whether the server's own (leaf) certificate is exactly the allowed one. This is the rule by which a WebDAV provider trusts `WebDAVCredential.allowedCertificate`.
+
+	 It checks neither the host nor whether the system trusts the server. Call it only for a server trust challenge of the server that the user accepted the certificate for, and fall back to the default handling if it returns `false`.
+
+	 - Parameter serverTrust: The server trust of the challenge's protection space.
+	 - Parameter allowedCertificate: The DER data of the certificate, as `TLSCertificate.data` holds it.
+	 */
+	public static func matchesLeafCertificate(of serverTrust: SecTrust, allowedCertificate: Data) -> Bool {
+		return serverTrust.leafCertificateData == allowedCertificate
+	}
 }
 
 extension SecTrust {

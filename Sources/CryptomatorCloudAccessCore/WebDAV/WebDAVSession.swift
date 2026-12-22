@@ -42,7 +42,7 @@ struct WebDAVChallengeHandler: SplitURLSession.ChallengeHandler {
 			guard previousFailureCount < 1 else {
 				return SplitURLSession.ChallengeDecision(disposition: .cancelAuthenticationChallenge, credential: nil, failure: nil)
 			}
-			if authenticationMethod == NSURLAuthenticationMethodServerTrust, let serverTrust, let allowedCertificate = credential.allowedCertificate, serverTrust.leafCertificateData == allowedCertificate {
+			if authenticationMethod == NSURLAuthenticationMethodServerTrust, let serverTrust, let allowedCertificate = credential.allowedCertificate, TLSCertificateValidator.matchesLeafCertificate(of: serverTrust, allowedCertificate: allowedCertificate) {
 				return SplitURLSession.ChallengeDecision(disposition: .useCredential, credential: URLCredential(trust: serverTrust), failure: nil)
 			}
 			return SplitURLSession.ChallengeDecision(disposition: .performDefaultHandling, credential: nil, failure: nil)

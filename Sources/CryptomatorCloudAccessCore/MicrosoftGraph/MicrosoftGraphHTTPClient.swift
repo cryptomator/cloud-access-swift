@@ -287,11 +287,7 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 			MicrosoftGraphHTTPClient.retriedStatusCodes.contains(response.statusCode) || retriesServerErrors && MicrosoftGraphHTTPClient.retriedServerErrorStatusCodes.contains(response.statusCode)
 		}, failure: { response, _ in
 			MicrosoftGraphError.unexpectedHTTPStatusCode(code: response.statusCode)
-		}, onRetry: { response in
-			if response.statusCode >= 500 {
-				onAmbiguousRetry(response.statusCode)
-			}
-		})
+		}, onAmbiguousRetry: onAmbiguousRetry)
 	}
 
 	private static func apiURL(_ path: String, parameters: [(String, String)] = []) throws -> URL {

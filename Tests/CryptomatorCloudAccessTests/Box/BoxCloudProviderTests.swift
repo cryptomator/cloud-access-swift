@@ -18,6 +18,7 @@ extension UnitTests {
 		private static let rootWithFile = BoxMockResponse.items([BoxMockResponse.fileEntry(id: "5", name: "file.txt")])
 		private static let rootWithFolder = BoxMockResponse.items([BoxMockResponse.folderEntry(id: "3", name: "folder")])
 		private static let emptyRoot = BoxMockResponse.items([])
+		private static let nameTakenCodes = ["item_name_in_use", "name_temporarily_reserved"]
 		private static let uploadSession = #"{"id":"S","part_size":4,"session_endpoints":{"upload_part":"https://upload.box.com/api/2.0/files/upload_sessions/S","commit":"https://upload.box.com/api/2.0/files/upload_sessions/S/commit"}}"#
 
 		private let provider: BoxCloudProvider
@@ -137,6 +138,17 @@ extension UnitTests {
 			#expect(try (["name": "folder", "parent": ["id": "0"]] as NSDictionary) == (JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? NSDictionary))
 		}
 
+		@Test(arguments: BoxCloudProviderTests.nameTakenCodes)
+		func createFolderThrowsItemAlreadyExistsIfNameIsTakenAfterLookup(code: String) async {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot),
+				URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: code))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.createFolder(at: CloudPath("/folder")) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		@Test
 		func deleteMissingFileThrowsItemNotFound() async {
 			URLProtocolMock.requestHandler = [
@@ -162,6 +174,18 @@ extension UnitTests {
 			#expect(request.httpMethod == "PUT")
 			#expect(request.url?.absoluteString == "https://api.box.com/2.0/files/5")
 			#expect(try (["name": "renamed.txt", "parent": ["id": "0"]] as NSDictionary) == (JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? NSDictionary))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: BoxCloudProviderTests.nameTakenCodes)
+		func moveThrowsItemAlreadyExistsIfNameIsTakenAfterLookup(code: String) async {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: code))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/renamed.txt")) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -486,7 +510,7 @@ extension UnitTests {
 			#expect(try (["name": "file.txt", "parent": ["id": "0"]] as NSDictionary) == (JSONSerialization.jsonObject(with: Data(attributes.utf8)) as? NSDictionary))
 		}
 
-		/// Only a missing scope is a login failure, and a full storage is a quota failure. Any other 403, e.g., for a folder shared view-only, passes through raw, because signing in again wouldn't fix it.
+		/// Only a missing scope is a login failure, and a full storage is a quota failure. Any other 403, e.g., for a folder shared view-only, passes through raw, because signing in again wouldn't fix it. So does a 409 whose code isn't one for a taken name, e.g., for a locked folder.
 		@Test
 		func uploadErrors() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content")
@@ -496,6 +520,7 @@ extension UnitTests {
 				ErrorCase(name: "insufficient_scope challenge without body", response: URLProtocolMock.handler(statusCode: 403, headerFields: ["WWW-Authenticate": #"Bearer realm="Service", error="insufficient_scope", error_description="The request requires higher privileges than provided by the access token.""#]), expectedError: CloudProviderError.unauthorized),
 				ErrorCase(name: "body code before challenge", response: URLProtocolMock.handler(statusCode: 403, body: BoxMockResponse.error(status: 403, code: "storage_limit_exceeded"), headerFields: ["WWW-Authenticate": #"Bearer realm="Service", error="insufficient_scope""#]), expectedError: CloudProviderError.quotaInsufficient),
 				ErrorCase(name: "access_denied_insufficient_permissions", response: URLProtocolMock.handler(statusCode: 403, body: BoxMockResponse.error(status: 403, code: "access_denied_insufficient_permissions")), expectedError: BoxError.apiError(statusCode: 403, code: "access_denied_insufficient_permissions", message: nil)),
+				ErrorCase(name: "operation_blocked_temporary", response: URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: "operation_blocked_temporary")), expectedError: BoxError.apiError(statusCode: 409, code: "operation_blocked_temporary", message: nil)),
 				ErrorCase(name: "no body", response: URLProtocolMock.handler(statusCode: 403), expectedError: BoxError.apiError(statusCode: 403, code: nil, message: nil))
 			]
 			for testCase in cases {
@@ -507,6 +532,24 @@ extension UnitTests {
 				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
 				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
 			}
+		}
+
+		/// With `replaceExisting`, `itemAlreadyExists` would say that a folder holds the name.
+		@Test(arguments: [false, true], [false, true])
+		func nameTakenDuringUploadOfNewFileThrowsItemAlreadyExistsUnlessReplacing(isChunked: Bool, replaceExisting: Bool) async throws {
+			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: isChunked ? 10 : 11)
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
+			let session = isChunked ? [URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)] + BoxCloudProviderTests.uploadedPartResponses() : []
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot)] + session + [URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: "item_name_in_use"))]
+
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil) }
+
+			if replaceExisting {
+				#expect(error as? BoxError == .apiError(statusCode: 409, code: nil, message: nil))
+			} else {
+				#expect(error as? CloudProviderError == .itemAlreadyExists)
+			}
+			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		@Test

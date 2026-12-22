@@ -30,13 +30,18 @@ struct RetryPolicy {
 	/// Gets each retried response after the wait, before the request is sent again. A 401 that refreshes the token isn't one of them, and neither is a resend by the system, e.g., of a background upload that timed out.
 	let onRetry: (HTTPURLResponse) -> Void
 
-	init(retriesTransportErrors: Bool, isRetryable: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Bool, failure: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Error, retryDelay: @escaping (HTTPURLResponse, SplitURLSession.Outcome, _ attempt: Int) -> Duration = { response, _, attempt in HTTPClientSupport.retryDelay(for: response, attempt: attempt, now: Date()) }, refreshesUnauthorized: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Bool = { _, _ in true }, onRetry: @escaping (HTTPURLResponse) -> Void = { _ in /* Nothing observes the retries. */ }) {
+	/// - Parameter onAmbiguousRetry: Gets the status of each 5xx that `onRetry` gets, because the server may have applied that attempt.
+	init(retriesTransportErrors: Bool, isRetryable: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Bool, failure: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Error, retryDelay: @escaping (HTTPURLResponse, SplitURLSession.Outcome, _ attempt: Int) -> Duration = { response, _, attempt in HTTPClientSupport.retryDelay(for: response, attempt: attempt, now: Date()) }, refreshesUnauthorized: @escaping (HTTPURLResponse, SplitURLSession.Outcome) -> Bool = { _, _ in true }, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) {
 		self.retriesTransportErrors = retriesTransportErrors
 		self.isRetryable = isRetryable
 		self.failure = failure
 		self.retryDelay = retryDelay
 		self.refreshesUnauthorized = refreshesUnauthorized
-		self.onRetry = onRetry
+		self.onRetry = { response in
+			if response.statusCode >= 500 {
+				onAmbiguousRetry(response.statusCode)
+			}
+		}
 	}
 }
 

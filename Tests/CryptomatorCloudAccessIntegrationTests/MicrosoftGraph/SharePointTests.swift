@@ -43,5 +43,49 @@ extension IntegrationTests.ProviderSpecific {
 				try await MicrosoftGraphTests.expectEmptyFileUploads(through: provider, in: context)
 			}
 		}
+
+		@Test
+		func uploadFinishesAfterAbandonedSession() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let folder = try await SharePointTests.makeFolder(in: context)
+				try await folder.expectUploadAfterAbandonedSession()
+			}
+		}
+
+		@Test
+		func takenNameIsRefused() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let folder = try await SharePointTests.makeFolder(in: context)
+				try await folder.expectTakenNameIsRefused()
+			}
+		}
+
+		@Test
+		func cancelledSessionLeavesNameAsItWas() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let folder = try await SharePointTests.makeFolder(in: context)
+				try await folder.expectCancelledSessionLeavesNameAsItWas()
+			}
+		}
+
+		@Test
+		func cancellingFinishedSessionKeepsFile() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let folder = try await SharePointTests.makeFolder(in: context)
+				try await folder.expectCancellingFinishedSessionKeepsFile()
+			}
+		}
+
+		@Test
+		func conditionalSessionKeepsChangedFile() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				let folder = try await SharePointTests.makeFolder(in: context)
+				try await folder.expectConditionalSessionKeepsChangedFile()
+			}
+		}
+
+		private static func makeFolder(in context: IntegrationTestContext) async throws -> MicrosoftGraphTestFolder {
+			return try await MicrosoftGraphTestFolder(tokenSource: SharedCredentials.sharePoint.tokenSource, driveIdentifier: SharePointTestDrive.shared.identifier(), context: context)
+		}
 	}
 }

@@ -10,6 +10,8 @@ import Foundation
 
 enum MicrosoftGraphAPI {
 	static let host = "graph.microsoft.com"
+	/// The query parameter or member that makes Graph refuse a write to a taken name with a 409 if its value is `fail`.
+	static let conflictBehaviorKey = "@microsoft.graph.conflictBehavior"
 
 	/// The address of a drive item in the drive it names, or else in the signed-in user's drive.
 	struct ItemAddress {
@@ -76,6 +78,8 @@ enum MicrosoftGraphAPI {
 
 	struct Folder: Codable {}
 
+	struct File: Decodable {}
+
 	struct FileSystemInfo: Decodable {
 		let lastModifiedDateTime: String?
 
@@ -84,8 +88,40 @@ enum MicrosoftGraphAPI {
 		}
 	}
 
+	/// The body of a request for an upload session that needs a free name.
+	struct UploadSessionRequestBody: Encodable {
+		let item = [MicrosoftGraphAPI.conflictBehaviorKey: "fail"]
+	}
+
 	struct UploadSession: Decodable {
 		let uploadUrl: String?
+	}
+
+	/// The item that holds the name of an upload.
+	struct UploadOccupant: Decodable {
+		// swiftlint:disable:next nesting
+		private enum CodingKeys: String, CodingKey, CaseIterable {
+			case size
+			case eTag
+			case file
+			case remoteItem
+		}
+
+		/// The value of `$select` that returns every decoded field.
+		static let selectedFields = CodingKeys.allCases.map(\.stringValue).joined(separator: ",")
+
+		let size: Int64?
+		let eTag: String?
+		let file: File?
+		let remoteItem: RemoteItem?
+
+		/// The `eTag` of a file that Graph reports with exactly 0 bytes, e.g., the placeholder of an unfinished upload session. It is `nil` for any other item, or if Graph reports no `eTag`.
+		var emptyFileTag: String? {
+			guard file != nil, remoteItem == nil, size == 0 else {
+				return nil
+			}
+			return eTag
+		}
 	}
 
 	struct Collection<Element: Decodable>: Decodable {
@@ -122,6 +158,14 @@ enum MicrosoftGraphAPI {
 		let name: String
 		var folder: Folder?
 		var parentReference: ItemReference?
+	}
+
+	struct ErrorResponse: Decodable {
+		let error: ErrorBody?
+	}
+
+	struct ErrorBody: Decodable {
+		let code: String?
 	}
 
 	/// Parses a URL that a response hands out for requests without the access token, e.g., an upload session's or a file's download URL. Returns `nil` unless it is an HTTPS URL with a host.

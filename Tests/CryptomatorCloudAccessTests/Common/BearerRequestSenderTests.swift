@@ -213,17 +213,19 @@ extension UnitTests {
 		func cancellationDuringRetryWaitSendsNoFurtherAttempt() async {
 			let sender = BearerRequestSender(tokenSource: tokenSource, logLabel: "BearerRequestSenderTests", sleep: { _ in withUnsafeCurrentTask { $0?.cancel() } })
 			let attempts = ScriptedAttempts([.status(503), .status(200)])
+			let retryCount = OSAllocatedUnfairLock(initialState: 0)
 
-			await #expect(throws: CancellationError.self) { try await cancellingValue(of: Task { [request] in try await sender.send(request, urlLogging: .redacted, policy: .serverErrors(), attempt: attempts.attempt).0 }) }
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: Task { [request] in try await sender.send(request, urlLogging: .redacted, policy: .serverErrors(onRetry: { _ in retryCount.withLock { $0 += 1 } }), attempt: attempts.attempt).0 }) }
 			#expect(attempts.count == 1)
+			#expect(retryCount.withLock { $0 } == 0)
 		}
 	}
 }
 
 private extension RetryPolicy {
 	/// Retries a 5xx, and a transient transport error if `retriesTransportErrors` holds.
-	static func serverErrors(retriesTransportErrors: Bool = false, refreshesUnauthorized: Bool = true) -> RetryPolicy {
-		return RetryPolicy(retriesTransportErrors: retriesTransportErrors, isRetryable: { response, _ in response.statusCode >= 500 }, failure: { response, _ in URLError(.init(rawValue: response.statusCode)) }, retryDelay: { _, _, _ in .zero }, refreshesUnauthorized: { _, _ in refreshesUnauthorized })
+	static func serverErrors(retriesTransportErrors: Bool = false, refreshesUnauthorized: Bool = true, onRetry: @escaping (HTTPURLResponse) -> Void = { _ in }) -> RetryPolicy {
+		return RetryPolicy(retriesTransportErrors: retriesTransportErrors, isRetryable: { response, _ in response.statusCode >= 500 }, failure: { response, _ in URLError(.init(rawValue: response.statusCode)) }, retryDelay: { _, _, _ in .zero }, refreshesUnauthorized: { _, _ in refreshesUnauthorized }, onRetry: onRetry)
 	}
 }
 

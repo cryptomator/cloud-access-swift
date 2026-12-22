@@ -8,6 +8,10 @@
 
 import Foundation
 
+public enum S3AuthenticatorError: Error {
+	case bucketNotFound
+}
+
 public enum S3Authenticator {
 	/// The failures of a virtual-hosted request after which the bucket is listed in path style, because the server may not resolve or have a certificate for the bucket's host.
 	private static let pathStyleFallbackErrorCodes: Set<URLError.Code> = [.cannotFindHost, .dnsLookupFailed, .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot]
@@ -17,7 +21,7 @@ public enum S3Authenticator {
 
 	 If the server names another region for the bucket, the bucket is listed once more in that region, on an AWS host also moved to that region. If the bucket's host can't be resolved or a TLS connection to it fails, the bucket is listed once more in path style. The returned credential carries these corrections, and equals the given one if none was needed.
 
-	 - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host, `CancellationError` if the task is cancelled, and otherwise the failure of the last listing, converted like the errors of `S3CloudProvider`, e.g., `CloudProviderError.unauthorized` for a rejected secret key. If the path-style listing right after a DNS or TLS failure fails for another reason than a wrong region, that DNS or TLS failure is thrown instead, converted the same way.
+	 - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host, and `CancellationError` if the task is cancelled. If the server answers the last listing with the error code `NoSuchBucket`, `S3AuthenticatorError.bucketNotFound` is thrown. Any other failure of the last listing is converted like the errors of `S3CloudProvider`, e.g., to `CloudProviderError.unauthorized` for a rejected secret key. If the path-style listing right after a DNS or TLS failure fails for another reason than a wrong region or a missing bucket, that DNS or TLS failure is thrown instead, converted the same way.
 	 */
 	public static func verifyCredential(_ credential: S3Credential) async throws -> S3Credential {
 		return try await verifyCredential(credential, makeClient: S3Client.foreground(credential:))
@@ -54,7 +58,10 @@ public enum S3Authenticator {
 			} else {
 				// The client doesn't check for cancellation before it throws a failure that it doesn't retry, so a cancelled verification throws `CancellationError` here.
 				try Task.checkCancellation()
-				// A failure of the path-style request other than a wrong region says nothing about the cause, e.g., a server that only serves virtual-hosted requests may answer it with 403.
+				if (failure as? S3Error)?.code == S3Error.noSuchBucketCode {
+					throw S3AuthenticatorError.bucketNotFound
+				}
+				// A failure of the path-style request other than a wrong region or a missing bucket says nothing about the cause, e.g., a server that only serves virtual-hosted requests may answer it with 403.
 				if let pathStyleFallbackTrigger, (failure as? S3Error)?.isWrongRegion != true {
 					throw provider.convertStandardError(pathStyleFallbackTrigger)
 				}

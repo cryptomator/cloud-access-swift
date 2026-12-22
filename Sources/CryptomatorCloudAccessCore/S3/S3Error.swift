@@ -25,6 +25,7 @@ struct S3Error: Error, Equatable, CustomStringConvertible {
 
 	private static let transientCodes: Set<String> = ["InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout"]
 	static let noSuchKeyCode = "NoSuchKey"
+	static let noSuchBucketCode = "NoSuchBucket"
 
 	init(statusCode: Int, code: String? = nil, message: String? = nil, argumentName: String? = nil, reason: String? = nil, bucketRegion: String? = nil) {
 		self.statusCode = statusCode

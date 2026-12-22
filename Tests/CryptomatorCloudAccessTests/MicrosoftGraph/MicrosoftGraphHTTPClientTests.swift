@@ -200,35 +200,35 @@ extension UnitTests {
 		}
 
 		/// Microsoft also documents a 409 for an exceeded quota, so only the code tells a taken name.
-		@Test(arguments: UploadRequest.allCases)
-		func only409WithNameCodeThrowsItemAlreadyExists(uploadRequest: UploadRequest) async throws {
+		@Test(arguments: WriteRequest.allCases)
+		func only409WithNameCodeThrowsItemAlreadyExists(writeRequest: WriteRequest) async throws {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 409, body: nameAlreadyExists)]
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await send(uploadRequest) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await send(writeRequest) }
 
 			for body in [#"{"error":{"code":"quotaLimitReached"}}"#, "{}", ""] {
 				URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 409, body: body)]
-				let error = try await #require(throws: (any Error).self, "\(body)") { try await send(uploadRequest) }
+				let error = try await #require(throws: (any Error).self, "\(body)") { try await send(writeRequest) }
 				expectStatusCode(409, of: error)
 			}
 		}
 
 		/// An attempt that Graph answered with a 5xx may have taken the name itself. An empty queue shows that the 409 was received, because the 5xx alone would throw the same status.
-		@Test(arguments: [(.contentIfFree, [500]), (.contentIfFree, [502]), (.contentIfFree, [503]), (.contentIfFree, [504]), (.contentIfFree, [503, 429]), (.sessionIfFree, [503]), (.sessionIfFree, [504]), (.sessionIfFree, [503, 429])] as [(UploadRequest, [Int])])
-		func nameTakenAfterServerErrorThrowsThatError(uploadRequest: UploadRequest, earlierStatusCodes: [Int]) async throws {
+		@Test(arguments: [(.contentIfFree, [500]), (.contentIfFree, [502]), (.contentIfFree, [503]), (.contentIfFree, [504]), (.contentIfFree, [503, 429]), (.sessionIfFree, [503]), (.sessionIfFree, [504]), (.sessionIfFree, [503, 429]), (.createFolder, [503]), (.createFolder, [504]), (.move, [503]), (.move, [504])] as [(WriteRequest, [Int])])
+		func nameTakenAfterServerErrorThrowsThatError(writeRequest: WriteRequest, earlierStatusCodes: [Int]) async throws {
 			URLProtocolMock.requestHandler = earlierStatusCodes.map { URLProtocolMock.handler(statusCode: $0) } + [URLProtocolMock.handler(statusCode: 409, body: nameAlreadyExists)]
 
-			let error = try await #require(throws: (any Error).self) { try await send(uploadRequest) }
+			let error = try await #require(throws: (any Error).self) { try await send(writeRequest) }
 
 			expectStatusCode(earlierStatusCodes[0], of: error)
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		/// Graph didn't apply a throttled or an unauthorized attempt, and a request that doesn't need a free name isn't refused because of its own result.
-		@Test(arguments: [(.contentIfFree, 429), (.contentIfFree, 401), (.sessionIfFree, 429), (.sessionIfFree, 401), (.content, 503), (.session, 503), (.chunk, 503)] as [(UploadRequest, Int)])
-		func nameTakenByAnotherClientThrowsItemAlreadyExistsAfterRetry(uploadRequest: UploadRequest, earlierStatusCode: Int) async {
+		@Test(arguments: [(.contentIfFree, 429), (.contentIfFree, 401), (.sessionIfFree, 429), (.sessionIfFree, 401), (.createFolder, 429), (.createFolder, 401), (.move, 429), (.move, 401), (.content, 503), (.session, 503), (.chunk, 503)] as [(WriteRequest, Int)])
+		func nameTakenByAnotherClientThrowsItemAlreadyExistsAfterRetry(writeRequest: WriteRequest, earlierStatusCode: Int) async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: earlierStatusCode), URLProtocolMock.handler(statusCode: 409, body: nameAlreadyExists)]
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await send(uploadRequest) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await send(writeRequest) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -379,15 +379,19 @@ extension UnitTests {
 
 		// MARK: - Helpers
 
-		private func send(_ uploadRequest: UploadRequest) async throws {
+		private func send(_ writeRequest: WriteRequest) async throws {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "chunk", content: "chunk")
-			switch uploadRequest {
+			switch writeRequest {
 			case .content, .contentIfFree:
-				_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: uploadRequest == .contentIfFree, progress: nil, onTaskCreation: nil)
+				_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: writeRequest == .contentIfFree, progress: nil, onTaskCreation: nil)
 			case .session, .sessionIfFree:
-				_ = try await client.createUploadSession(named: "a", in: address, condition: uploadRequest == .sessionIfFree ? .free : .none)
+				_ = try await client.createUploadSession(named: "a", in: address, condition: writeRequest == .sessionIfFree ? .free : .none)
 			case .chunk:
 				_ = try await uploadChunk(from: fileURL)
+			case .createFolder:
+				_ = try await client.createFolder(named: "a", in: address)
+			case .move:
+				_ = try await client.move(address, named: "a", toParentID: "2", parentDriveID: nil)
 			}
 		}
 
@@ -404,13 +408,15 @@ extension UnitTests {
 	}
 }
 
-/// A request of an upload that Graph can refuse because of the item at the name.
-enum UploadRequest: CaseIterable, Sendable {
+/// A request that Graph can refuse because of the item at the name.
+enum WriteRequest: CaseIterable, Sendable {
 	case content
 	case contentIfFree
 	case session
 	case sessionIfFree
 	case chunk
+	case createFolder
+	case move
 }
 
 extension MicrosoftGraphHTTPClient {

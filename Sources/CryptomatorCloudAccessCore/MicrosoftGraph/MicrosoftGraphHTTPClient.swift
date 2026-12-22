@@ -11,7 +11,7 @@ import Foundation
 /**
  Sends Microsoft Graph requests for one account on a `SplitURLSession`.
 
- Requests are sent by a `BearerRequestSender`. A 429, 503 and 504 are retried. A 500 and 502 are retried only for requests that are safe to repeat, because Graph may have applied a mutation that it answered with a 5xx. These are a `GET`, the `PUT` of an upload session, which discards a chunk that failed, and a content upload to a free name, which Graph refuses once the name is taken. For the same reason, an upload that needs a free name reports the 5xx of an earlier attempt instead of a taken name. The `DELETE` of an upload session is sent once. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
+ Requests are sent by a `BearerRequestSender`. A 429, 503 and 504 are retried. A 500 and 502 are retried only for requests that are safe to repeat, because Graph may have applied a mutation that it answered with a 5xx. These are a `GET`, the `PUT` of an upload session, which discards a chunk that failed, and a content upload to a free name, which Graph refuses once the name is taken. Because such a mutation may have taken the name itself, a write that needs a free name reports the 5xx of an earlier attempt instead of a taken name. The `DELETE` of an upload session is sent once. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
 
  The upload URL of an upload session is pre-authenticated, possibly by a token in its path, and often on another host. Its `PUT`s and its `DELETE` therefore carry no `Authorization` header, a 401 of theirs is final, and their URLs are logged only as origins. The same holds for downloads from an item's pre-authenticated download URL, on a content host whose path names the account. Downloads through Graph redirect to such a URL, which the log shows only as its origin, because it is on another host than the request.
 
@@ -80,13 +80,10 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadOccupant.self, from: dataExpectingOK(HTTPClientSupport.request("GET", url)))
 	}
 
+	/// - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the name. If Graph answered an earlier attempt with a 5xx, after which it may have created the folder, the error of that status is thrown instead.
 	func createFolder(named name: String, in address: MicrosoftGraphAPI.ItemAddress) async throws -> MicrosoftGraphAPI.DriveItem {
 		let request = try HTTPClientSupport.request("POST", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath)/children"), json: MicrosoftGraphAPI.DriveItemRequestBody(name: name, folder: MicrosoftGraphAPI.Folder()))
-		let (response, data) = try await data(request)
-		guard response.statusCode == 201 || response.statusCode == 200 else {
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
-		}
-		return try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: data)
+		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataOfWrite(request, successStatusCodes: [200, 201]))
 	}
 
 	func delete(_ address: MicrosoftGraphAPI.ItemAddress) async throws {
@@ -96,11 +93,11 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		}
 	}
 
-	/// A `DecodingError` means that Graph accepted the move.
+	/// - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the name. If Graph answered an earlier attempt with a 5xx, after which it may have moved the item, the error of that status is thrown instead. A `DecodingError` means that Graph accepted the move.
 	func move(_ address: MicrosoftGraphAPI.ItemAddress, named name: String, toParentID parentID: String, parentDriveID: String?) async throws -> MicrosoftGraphAPI.DriveItem {
 		let body = MicrosoftGraphAPI.DriveItemRequestBody(name: name, parentReference: MicrosoftGraphAPI.ItemReference(id: parentID, driveId: parentDriveID))
 		let request = try HTTPClientSupport.request("PATCH", MicrosoftGraphHTTPClient.apiURL(address.percentEncodedPath), json: body)
-		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataExpectingOK(request))
+		return try await MicrosoftGraphAPI.decode(MicrosoftGraphAPI.DriveItem.self, from: dataOfWrite(request, successStatusCodes: [200]))
 	}
 
 	// MARK: - Transfers
@@ -139,16 +136,13 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 			request = HTTPClientSupport.request("POST", url)
 			request.setValue(eTag, forHTTPHeaderField: "If-Match")
 		}
-		var ambiguousStatusCode: Int?
-		let policy = MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer, onAmbiguousRetry: { ambiguousStatusCode = $0 })
-		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: policy)
-		if case .unchanged = condition, response.statusCode == 412 {
+		let data: Data
+		do {
+			data = try await dataOfWrite(request, needsFreeName: condition == .free, successStatusCodes: [200])
+		} catch MicrosoftGraphError.unexpectedHTTPStatusCode(code: 412) where request.value(forHTTPHeaderField: "If-Match") != nil {
 			throw CloudProviderError.itemAlreadyExists
 		}
-		guard response.statusCode == 200 else {
-			throw MicrosoftGraphHTTPClient.writeError(of: response, outcome, ambiguousStatusCode: condition == .free ? ambiguousStatusCode : nil)
-		}
-		let uploadSession = try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadSession.self, from: outcome.data ?? Data())
+		let uploadSession = try MicrosoftGraphAPI.decode(MicrosoftGraphAPI.UploadSession.self, from: data)
 		guard let uploadURL = MicrosoftGraphAPI.preAuthenticatedURL(uploadSession.uploadUrl) else {
 			throw MicrosoftGraphError.unexpectedContent
 		}
@@ -249,6 +243,22 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 		return data
 	}
 
+	/**
+	 Sends a mutation that takes a name on the metadata session and returns the body of its successful response.
+
+	 - Parameter needsFreeName: Whether Graph refuses the mutation if any item holds the name, also one that an earlier attempt created or moved there.
+	 - Throws: `CloudProviderError.itemAlreadyExists` if Graph refuses the mutation because an item holds the name. If the name had to be free and Graph answered an earlier attempt with a 5xx, after which that attempt's own result may hold the name, the error of that status is thrown instead. Any other unsuccessful status throws the error of `error(forStatusCode:)`.
+	 */
+	private func dataOfWrite(_ request: URLRequest, needsFreeName: Bool = true, successStatusCodes: Set<Int>) async throws -> Data {
+		var ambiguousStatusCode: Int?
+		let policy = MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: policy)
+		guard successStatusCodes.contains(response.statusCode) else {
+			throw MicrosoftGraphHTTPClient.writeError(of: response, outcome, ambiguousStatusCode: needsFreeName ? ambiguousStatusCode : nil)
+		}
+		return outcome.data ?? Data()
+	}
+
 	/// Sends a request on the metadata session and returns its response, whatever its status.
 	private func data(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
 		let (response, outcome) = try await transport.data(request, bodyLogging: .omitted, policy: MicrosoftGraphHTTPClient.policy(for: request, authorization: .bearer))
@@ -291,7 +301,7 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	// MARK: - Errors
 
 	/**
-	 Returns the error of an upload's unsuccessful response. Only a 409 with the code `nameAlreadyExists` is a taken name, because Microsoft also documents a 409 for an exceeded quota.
+	 Returns the error of the unsuccessful response to an upload, a folder creation or a move. Only a 409 with the code `nameAlreadyExists` is a taken name, because Microsoft also documents a 409 for an exceeded quota.
 
 	 - Parameter ambiguousStatusCode: The status of an earlier attempt that may have taken the name itself, or `nil`.
 	 */

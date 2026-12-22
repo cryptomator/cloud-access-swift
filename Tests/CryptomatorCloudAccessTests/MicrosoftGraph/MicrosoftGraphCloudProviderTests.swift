@@ -1164,17 +1164,14 @@ extension UnitTests {
 		}
 
 		@Test
-		func createFolderThrowsErrorOfUnsuccessfulStatus() async throws {
+		func createFolderThrowsItemAlreadyExistsIfNameIsTakenAfterLookup() async {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(statusCode: 404),
-				URLProtocolMock.handler(statusCode: 409, body: #"{"error":{"code":"nameAlreadyExists","message":"Name already exists"}}"#)
+				URLProtocolMock.handler(statusCode: 409, body: MicrosoftGraphCloudProviderTests.nameAlreadyExists)
 			]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.createFolder(at: CloudPath("/subFolder")) }
-			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 409) = error else {
-				Issue.record("Unexpected error: \(error)")
-				return
-			}
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.createFolder(at: CloudPath("/subFolder")) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		@Test

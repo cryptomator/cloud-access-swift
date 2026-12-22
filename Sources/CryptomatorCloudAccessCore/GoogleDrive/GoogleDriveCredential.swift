@@ -99,7 +99,7 @@ public final class GoogleDriveCredential: Sendable {
 		guard let email = about.user?.emailAddress else {
 			throw GoogleDriveCredentialError.noUsername
 		}
-		await tokenSource.storeUsernameIfChanged(email)
+		await tokenSource.storeAccountInfoIfChanged(OAuthAccountInfo(username: email))
 		return email
 	}
 

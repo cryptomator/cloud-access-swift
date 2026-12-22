@@ -13,6 +13,19 @@ public enum DropboxCredentialError: Error {
 	case missingUserID
 }
 
+/// What an app can show to tell a user's Dropbox accounts apart.
+public struct DropboxAccountInfo: Sendable, Equatable {
+	/// The account's email, which several accounts can share.
+	public let email: String
+	/// The name of the account's team, or `nil` if the account isn't a member of a team. From `cachedAccountInfo()`, `nil` can also mean that no team name was stored yet.
+	public let teamName: String?
+
+	init(_ accountInfo: OAuthAccountInfo) {
+		self.email = accountInfo.username
+		self.teamName = accountInfo.teamName
+	}
+}
+
 /// The login of a Dropbox account, which the `oauth` of its `DropboxSetup` keeps under the user ID, the account's `uid`. Persist the user ID to re-create the credential later.
 public final class DropboxCredential: Sendable {
 	public let userID: String
@@ -44,7 +57,7 @@ public final class DropboxCredential: Sendable {
 	}
 
 	/**
-	 Exchanges the authorization code of a login for a token, and stores the token with the account's email under its `uid`.
+	 Exchanges the authorization code of a login for a token, and stores the token with the account's email and team name under its `uid`.
 
 	 Nothing is stored if the exchange or the account request fails, or the task was cancelled meanwhile.
 
@@ -62,7 +75,7 @@ public final class DropboxCredential: Sendable {
 	static func completeAuthentication(authorizationCode: String, codeVerifier: String, endpoint: DropboxOAuthEndpoint, makeClient: (any BearerTokenSource) -> DropboxClient, makeTokenSource: (_ userID: String) -> StoredOAuthTokenSource) async throws -> DropboxCredential {
 		let (token, userID) = try await endpoint.exchange(code: authorizationCode, codeVerifier: codeVerifier)
 		let account = try await currentAccount(of: makeClient(StaticOAuthTokenSource(token: token.accessToken)))
-		let tokenSource = try await OAuthLogin.store(token.replacingUsername(with: account.email), userID: userID, makeTokenSource: makeTokenSource)
+		let tokenSource = try await OAuthLogin.store(token.replacingAccountInfo(with: account.accountInfo), userID: userID, makeTokenSource: makeTokenSource)
 		return DropboxCredential(userID: userID, tokenSource: tokenSource)
 	}
 
@@ -72,30 +85,41 @@ public final class DropboxCredential: Sendable {
 	}
 
 	/**
-	 Returns the account's email that was stored with the login, without a request.
+	 Returns the account's email and team name that were stored with the login, without a request.
 
-	 - Returns: `nil` if no email was stored yet, e.g., for a login that a Dropbox SDK stored, until `getUsername()` stores one.
+	 - Returns: `nil` if no login is stored, or if no email was stored with it yet, e.g., because a Dropbox SDK stored the login. If library version 5.1 or earlier stored the email, only the team name is `nil`. `getAccountInfo()` and `getUsername()` store what is missing from a stored login.
 	 */
+	public func cachedAccountInfo() throws -> DropboxAccountInfo? {
+		return try tokenSource.storedAccountInfo().map(DropboxAccountInfo.init)
+	}
+
+	/// Returns the email of `cachedAccountInfo()`.
 	public func cachedUsername() throws -> String? {
 		return try tokenSource.storedUsername()
 	}
 
 	/**
-	 Asks Dropbox for the account's email, and stores it with the login if it changed.
+	 Asks Dropbox for the account's email and team name, and stores them with the login if one of them changed. A failure to store them is only logged, so `cachedAccountInfo()` can still return the old ones afterwards.
 
 	 - Throws: `DropboxCredentialError.noUsername` if Dropbox returned no email, `CloudProviderError.unauthorized` if the request is answered with a 401 that isn't for a suspended account, and otherwise what the request throws.
 	 */
 	@concurrent
-	public func getUsername() async throws -> String {
-		return try await getUsername(client: .foreground(tokenSource: tokenSource))
+	public func getAccountInfo() async throws -> DropboxAccountInfo {
+		return try await getAccountInfo(client: .foreground(tokenSource: tokenSource))
 	}
 
-	func getUsername(client: DropboxClient) async throws -> String {
-		guard let email = try await DropboxCredential.currentAccount(of: client).email, !email.isEmpty else {
+	func getAccountInfo(client: DropboxClient) async throws -> DropboxAccountInfo {
+		guard let accountInfo = try await DropboxCredential.currentAccount(of: client).accountInfo else {
 			throw DropboxCredentialError.noUsername
 		}
-		await tokenSource.storeUsernameIfChanged(email)
-		return email
+		await tokenSource.storeAccountInfoIfChanged(accountInfo)
+		return DropboxAccountInfo(accountInfo)
+	}
+
+	/// Calls `getAccountInfo()`, which also stores the team name, and returns only the email.
+	@concurrent
+	public func getUsername() async throws -> String {
+		return try await getAccountInfo().email
 	}
 
 	/// Maps only a 401, through `DropboxCloudProvider.convertUnauthorizedError`, because the account request has no route errors for the provider's 409 mapping to read.

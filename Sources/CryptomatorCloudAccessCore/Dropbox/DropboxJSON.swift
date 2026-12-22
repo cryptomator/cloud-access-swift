@@ -76,7 +76,21 @@ struct DropboxUploadSessionStart: Decodable, Sendable {
 }
 
 struct DropboxAccount: Decodable, Sendable {
+	struct Team: Decodable, Sendable {
+		let name: String?
+	}
+
 	let email: String?
+	/// `nil` for an account that isn't a member of a team.
+	let team: Team?
+
+	/// `nil` if Dropbox returned no email.
+	var accountInfo: OAuthAccountInfo? {
+		guard let email, !email.isEmpty else {
+			return nil
+		}
+		return OAuthAccountInfo(username: email, teamName: team?.name.flatMap { $0.isEmpty ? nil : $0 })
+	}
 }
 
 /// The `uid` of a code exchange's response, which `OAuthTokenResponse` doesn't read.

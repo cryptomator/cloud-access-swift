@@ -132,7 +132,7 @@ public final class PCloudCredential: Sendable {
 
 	func getUsername(client: PCloudClient) async throws -> String {
 		let email = try await client.userInfoEmail()
-		await tokenSource.storeUsernameIfChanged(email)
+		await tokenSource.storeAccountInfoIfChanged(OAuthAccountInfo(username: email))
 		return email
 	}
 

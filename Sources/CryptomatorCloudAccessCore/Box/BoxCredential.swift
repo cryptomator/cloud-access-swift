@@ -64,7 +64,7 @@ public final class BoxCredential: Sendable {
 		guard !user.id.isEmpty else {
 			throw BoxCredentialError.missingUserID
 		}
-		let tokenSource = try await OAuthLogin.store(token.replacingUsername(with: user.name), userID: user.id, makeTokenSource: makeTokenSource)
+		let tokenSource = try await OAuthLogin.store(token.replacingAccountInfo(with: user.name.map { OAuthAccountInfo(username: $0) }), userID: user.id, makeTokenSource: makeTokenSource)
 		return BoxCredential(userID: user.id, tokenSource: tokenSource)
 	}
 
@@ -96,7 +96,7 @@ public final class BoxCredential: Sendable {
 		guard let name = try await BoxCredential.requestUser(of: client).name else {
 			throw BoxCredentialError.noUsername
 		}
-		await tokenSource.storeUsernameIfChanged(name)
+		await tokenSource.storeAccountInfoIfChanged(OAuthAccountInfo(username: name))
 		return name
 	}
 

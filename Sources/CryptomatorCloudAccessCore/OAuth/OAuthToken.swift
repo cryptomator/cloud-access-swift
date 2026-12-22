@@ -21,36 +21,46 @@ public enum OAuthTokenStoreError: Error, Equatable {
 	case keychain(status: OSStatus)
 }
 
+/// What is stored about the account of a login, which the app can show without a request.
+struct OAuthAccountInfo: Sendable, Equatable {
+	let username: String
+	/// The name of the account's team. Only Dropbox logins have one, because Dropbox accounts can share an email.
+	var teamName: String?
+}
+
 struct OAuthToken: Sendable, Equatable {
 	let accessToken: String
 	let refreshToken: String?
 	/// When the access token expires, or `nil` if that is unknown, e.g., for a token stored by an SDK.
 	let expiresAt: Date?
-	/// The name of the account, which the app can show without a request.
-	let username: String?
+	private(set) var accountInfo: OAuthAccountInfo?
 	/// The host of the API that the token is valid for, for a provider whose accounts are bound to a regional API host.
-	let apiHost: String?
+	private(set) var apiHost: String?
 
-	init(accessToken: String, refreshToken: String?, expiresAt: Date?, username: String? = nil, apiHost: String? = nil) {
+	init(accessToken: String, refreshToken: String?, expiresAt: Date?, username: String? = nil, teamName: String? = nil, apiHost: String? = nil) {
 		self.accessToken = accessToken
 		self.refreshToken = refreshToken
 		self.expiresAt = expiresAt
-		self.username = username
+		self.accountInfo = username.map { OAuthAccountInfo(username: $0, teamName: teamName) }
 		self.apiHost = apiHost
 	}
 
-	/// Whether both tokens are the same grant, regardless of the precision of the stored expiry, the username and the API host.
+	/// Whether both tokens are the same grant, regardless of the precision of the stored expiry, the account info and the API host.
 	func hasSameTokens(as other: OAuthToken) -> Bool {
 		return accessToken == other.accessToken && refreshToken == other.refreshToken
 	}
 
-	/// Returns the token with the username of `other`, and with its API host if the token has none, because a refreshed token stays bound to the host of its login.
-	func keepingUsername(of other: OAuthToken) -> OAuthToken {
-		return OAuthToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt, username: other.username, apiHost: apiHost ?? other.apiHost)
+	/// Returns the token with the account info of `other`, and with its API host if the token has none, because a refreshed token stays bound to the host of its login.
+	func keepingAccountInfo(of other: OAuthToken) -> OAuthToken {
+		var token = replacingAccountInfo(with: other.accountInfo)
+		token.apiHost = apiHost ?? other.apiHost
+		return token
 	}
 
-	func replacingUsername(with username: String?) -> OAuthToken {
-		return OAuthToken(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt, username: username, apiHost: apiHost)
+	func replacingAccountInfo(with accountInfo: OAuthAccountInfo?) -> OAuthToken {
+		var token = self
+		token.accountInfo = accountInfo
+		return token
 	}
 }
 
@@ -69,12 +79,14 @@ enum OAuthTokenEncoding {
 		/// Seconds since 1970.
 		let expiresAt: TimeInterval?
 		let username: String?
+		/// `nil` for providers other than Dropbox, for accounts without a team, and if no team name was stored yet.
+		let teamName: String?
 		/// `nil` for providers whose tokens aren't bound to an API host.
 		let apiHost: String?
 	}
 
 	static func encode(_ token: OAuthToken) throws -> Data {
-		return try JSONEncoder().encode(Envelope(version: currentVersion, accessToken: token.accessToken, refreshToken: token.refreshToken, expiresAt: token.expiresAt?.timeIntervalSince1970, username: token.username, apiHost: token.apiHost))
+		return try JSONEncoder().encode(Envelope(version: currentVersion, accessToken: token.accessToken, refreshToken: token.refreshToken, expiresAt: token.expiresAt?.timeIntervalSince1970, username: token.accountInfo?.username, teamName: token.accountInfo?.teamName, apiHost: token.apiHost))
 	}
 
 	/**
@@ -90,6 +102,6 @@ enum OAuthTokenEncoding {
 			throw OAuthTokenStoreError.unsupportedVersion(version)
 		}
 		let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-		return OAuthToken(accessToken: envelope.accessToken, refreshToken: envelope.refreshToken, expiresAt: envelope.expiresAt.map(Date.init(timeIntervalSince1970:)), username: envelope.username, apiHost: envelope.apiHost)
+		return OAuthToken(accessToken: envelope.accessToken, refreshToken: envelope.refreshToken, expiresAt: envelope.expiresAt.map(Date.init(timeIntervalSince1970:)), username: envelope.username, teamName: envelope.teamName, apiHost: envelope.apiHost)
 	}
 }

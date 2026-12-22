@@ -14,7 +14,7 @@ import Testing
 extension UnitTests {
 	final class DropboxCredentialTests {
 		private static let exchangeResponse = #"{"access_token":"NEW-ACCESS","expires_in":14400,"token_type":"bearer","refresh_token":"NEW-REFRESH","uid":"12345","account_id":"dbid:ACCOUNT"}"#
-		private static let account = #"{"account_id":"dbid:ACCOUNT","email":"user@example.com"}"#
+		private static let account = #"{"account_id":"dbid:ACCOUNT","email":"user@example.com","team":{"id":"dbtid:TEAM","name":"Example Team"}}"#
 		private static let previousLogin = OAuthToken(accessToken: "PREVIOUS", refreshToken: "PREVIOUS-REFRESH", expiresAt: nil, username: "previous@example.com")
 
 		private var lockDirectoryURL: URL
@@ -40,7 +40,7 @@ extension UnitTests {
 		// MARK: - Login
 
 		@Test
-		func completeAuthenticationStoresTokenAndEmailUnderUserID() async throws {
+		func completeAuthenticationStoresTokenAndAccountInfoUnderUserID() async throws {
 			let log = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: DropboxCredentialTests.exchangeResponse, onRequest: log.record),
@@ -57,7 +57,10 @@ extension UnitTests {
 			#expect(log.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer NEW-ACCESS")
 			#expect(buffer.token?.accessToken == "NEW-ACCESS")
 			#expect(buffer.token?.refreshToken == "NEW-REFRESH")
-			#expect(buffer.token?.username == "user@example.com")
+			#expect(buffer.token?.accountInfo == OAuthAccountInfo(username: "user@example.com", teamName: "Example Team"))
+			let accountInfo = try #require(try credential.cachedAccountInfo())
+			#expect(accountInfo.email == "user@example.com")
+			#expect(accountInfo.teamName == "Example Team")
 			#expect(try credential.cachedUsername() == "user@example.com")
 		}
 
@@ -147,24 +150,53 @@ extension UnitTests {
 			#expect(DropboxCredentialTests.previousLogin == buffer.token)
 		}
 
-		// MARK: - Username
+		// MARK: - Account Info
 
-		@Test
-		func getUsernameStoresChangedEmail() async throws {
-			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxCredentialTests.account)]
+		@Test(arguments: [
+			DropboxAccountInfoChange(name: "changed email", storedUsername: "old@example.com", storedTeamName: "Example Team", team: #"{"name":"Example Team"}"#, expectedTeamName: "Example Team"),
+			DropboxAccountInfoChange(name: "login stored without a team name", storedUsername: "user@example.com", storedTeamName: nil, team: #"{"name":"Example Team"}"#, expectedTeamName: "Example Team"),
+			DropboxAccountInfoChange(name: "left team", storedUsername: "user@example.com", storedTeamName: "Example Team", team: "null", expectedTeamName: nil),
+			DropboxAccountInfoChange(name: "empty team name", storedUsername: "user@example.com", storedTeamName: "Example Team", team: #"{"name":""}"#, expectedTeamName: nil)
+		])
+		func getAccountInfoStoresChange(_ change: DropboxAccountInfoChange) async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"email":"user@example.com","team":\#(change.team)}"#)]
 			let buffer = TokenBuffer()
-			buffer.store(OAuthToken(accessToken: "ACCESS", refreshToken: "REFRESH", expiresAt: nil, username: "old@example.com"))
+			buffer.store(OAuthToken(accessToken: "ACCESS", refreshToken: "REFRESH", expiresAt: nil, username: change.storedUsername, teamName: change.storedTeamName))
 			let tokenSource = try makeTokenSource(buffer: buffer)
 			let credential = DropboxCredential(userID: "12345", tokenSource: tokenSource)
 
-			let username = try await credential.getUsername(client: .mocked(tokenSource: tokenSource))
+			let accountInfo = try await credential.getAccountInfo(client: .mocked(tokenSource: tokenSource))
 
-			#expect(username == "user@example.com")
-			#expect(OAuthToken(accessToken: "ACCESS", refreshToken: "REFRESH", expiresAt: nil, username: "user@example.com") == buffer.token)
+			#expect(accountInfo.email == "user@example.com")
+			#expect(accountInfo.teamName == change.expectedTeamName)
+			#expect(OAuthToken(accessToken: "ACCESS", refreshToken: "REFRESH", expiresAt: nil, username: "user@example.com", teamName: change.expectedTeamName) == buffer.token)
+			#expect(try credential.cachedAccountInfo() == accountInfo)
 		}
 
 		@Test
-		func getUsernameThrowsUnauthorizedIfRefreshedTokenIsRejected() async {
+		func getAccountInfoReturnsInfoThatCannotBeStored() async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxCredentialTests.account)]
+			let storedAccountInfo = OAuthAccountInfo(username: "old@example.com", teamName: "Old Team")
+			let tokenSource = OAuthTokenSourceStub(accountInfo: storedAccountInfo)
+			tokenSource.failsAccountInfoUpdates = true
+			let credential = DropboxCredential(userID: "12345", tokenSource: tokenSource)
+
+			let accountInfo = try await credential.getAccountInfo(client: .mocked(tokenSource: tokenSource))
+
+			#expect(accountInfo == DropboxAccountInfo(OAuthAccountInfo(username: "user@example.com", teamName: "Example Team")))
+			#expect(try credential.cachedAccountInfo() == DropboxAccountInfo(storedAccountInfo))
+		}
+
+		@Test(arguments: [#"{"team":{"name":"Example Team"}}"#, #"{"email":""}"#])
+		func getAccountInfoWithoutEmailThrows(_ account: String) async {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: account)]
+			let credential = DropboxCredential(userID: "12345", tokenSource: OAuthTokenSourceStub())
+
+			await #expect(throws: DropboxCredentialError.noUsername) { try await credential.getAccountInfo(client: .mocked()) }
+		}
+
+		@Test
+		func getAccountInfoThrowsUnauthorizedIfRefreshedTokenIsRejected() async {
 			let tokenSource = OAuthTokenSourceStub()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(statusCode: 401, body: DropboxMockResponse.error("expired_access_token/..")),
@@ -172,7 +204,7 @@ extension UnitTests {
 			]
 			let credential = DropboxCredential(userID: "12345", tokenSource: tokenSource)
 
-			await #expect(throws: CloudProviderError.unauthorized) { try await credential.getUsername(client: .mocked(tokenSource: tokenSource)) }
+			await #expect(throws: CloudProviderError.unauthorized) { try await credential.getAccountInfo(client: .mocked(tokenSource: tokenSource)) }
 			#expect(tokenSource.rejectedTokens == ["TOKEN"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -182,11 +214,11 @@ extension UnitTests {
 			DropboxAccountFailure(statusCode: 409, body: DropboxMockResponse.error("reset/.."), expectedSummary: "reset/.."),
 			DropboxAccountFailure(statusCode: 401, body: DropboxMockResponse.error("user_suspended/.."), expectedSummary: "user_suspended/..")
 		])
-		func getUsernameKeepsOtherFailuresRaw(_ failure: DropboxAccountFailure) async {
+		func getAccountInfoKeepsOtherFailuresRaw(_ failure: DropboxAccountFailure) async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: failure.statusCode, body: failure.body)]
 			let credential = DropboxCredential(userID: "12345", tokenSource: OAuthTokenSourceStub())
 
-			await #expect(throws: DropboxError.apiError(statusCode: failure.statusCode, summary: failure.expectedSummary)) { try await credential.getUsername(client: .mocked()) }
+			await #expect(throws: DropboxError.apiError(statusCode: failure.statusCode, summary: failure.expectedSummary)) { try await credential.getAccountInfo(client: .mocked()) }
 		}
 
 		// MARK: - Sign-Out
@@ -306,6 +338,20 @@ extension UnitTests {
 				DropboxCredential.makeTokenSource(userID: userID, oauth: oauth, endpoint: endpoint, assertion: ActivityScript().assertion)
 			})
 		}
+	}
+}
+
+/// An account response, whose email is `user@example.com`, that differs from what is stored with the login.
+struct DropboxAccountInfoChange: Sendable, CustomTestStringConvertible {
+	let name: String
+	let storedUsername: String
+	let storedTeamName: String?
+	/// The JSON value of the response's `team`.
+	let team: String
+	let expectedTeamName: String?
+
+	var testDescription: String {
+		return name
 	}
 }
 

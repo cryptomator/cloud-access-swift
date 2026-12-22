@@ -297,7 +297,7 @@ extension UnitTests {
 			defer {
 				logCapture.stop()
 			}
-			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"email":"secret@example.com","name":{"display_name":"Secret Name"}}"#)]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"email":"secret@example.com","name":{"display_name":"Secret Name"},"team":{"name":"Secret Team"}}"#)]
 
 			let account = try await client.currentAccount()
 
@@ -306,6 +306,7 @@ extension UnitTests {
 			#expect(log.contains("https://api.dropboxapi.com"), "\(log)")
 			#expect(!log.contains("secret@example.com"), "\(log)")
 			#expect(!log.contains("Secret Name"), "\(log)")
+			#expect(!log.contains("Secret Team"), "\(log)")
 		}
 	}
 }

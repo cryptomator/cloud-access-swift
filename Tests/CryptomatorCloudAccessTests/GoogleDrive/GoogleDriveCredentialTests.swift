@@ -97,8 +97,8 @@ extension UnitTests {
 
 		@Test
 		func getUsernameReturnsEmailThatCannotBeStored() async throws {
-			let tokenSource = OAuthTokenSourceStub(username: "old@example.com")
-			tokenSource.failsUsernameUpdates = true
+			let tokenSource = OAuthTokenSourceStub(accountInfo: OAuthAccountInfo(username: "old@example.com"))
+			tokenSource.failsAccountInfoUpdates = true
 			let credential = GoogleDriveCredential(userID: "112233", tokenSource: tokenSource)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"user":{"emailAddress":"new@example.com"}}"#)]
 

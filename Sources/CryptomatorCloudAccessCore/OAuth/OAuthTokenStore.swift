@@ -138,8 +138,8 @@ final class OAuthTokenStore: Sendable {
 		}
 	}
 
-	func storedUsername() throws -> String? {
-		return try loadStoredToken()?.username
+	func storedAccountInfo() throws -> OAuthAccountInfo? {
+		return try loadStoredToken()?.accountInfo
 	}
 
 	func hasStoredToken() throws -> Bool {
@@ -159,21 +159,21 @@ final class OAuthTokenStore: Sendable {
 	}
 
 	/**
-	 Stores the username with the stored login.
+	 Stores the account info with the stored login.
 
-	 The token that this process uses stays as it is, including a rotated token that wasn't saved yet. The next refresh saves that one with the username, because the stored tokens are still those it was rotated from.
+	 The token that this process uses stays as it is, including a rotated token that wasn't saved yet. The next refresh saves that one with the account info, because the stored tokens are still those it was rotated from.
 
 	 - Throws: `CloudProviderError.unauthorized` if no login is stored, and `OAuthTokenStoreError` if it couldn't be updated safely now.
 	 */
-	func updateUsername(_ username: String) async throws {
+	func updateAccountInfo(_ accountInfo: OAuthAccountInfo) async throws {
 		try await underLock { slot in
 			guard let storedToken = try self.loadStoredToken() else {
 				throw CloudProviderError.unauthorized
 			}
-			guard storedToken.username != username else {
+			guard storedToken.accountInfo != accountInfo else {
 				return
 			}
-			try self.save(storedToken.replacingUsername(with: username), holding: slot)
+			try self.save(storedToken.replacingAccountInfo(with: accountInfo), holding: slot)
 		}
 	}
 
@@ -232,7 +232,7 @@ final class OAuthTokenStore: Sendable {
 		var storedToken = try loadStoredToken()
 		if let unsaved = withEntry({ $0.unsaved }) {
 			if let token = storedToken, token.hasSameTokens(as: unsaved.source) {
-				let unsavedToken = unsaved.token.keepingUsername(of: token)
+				let unsavedToken = unsaved.token.keepingAccountInfo(of: token)
 				try save(unsavedToken, holding: slot)
 				storedToken = unsavedToken
 			}
@@ -255,7 +255,7 @@ final class OAuthTokenStore: Sendable {
 			throw OAuthTokenStoreError.executionTimeUnavailable
 		}
 		// No retry, because a refresh token may already be used up after a failed request.
-		let refreshedToken = try await refresher(storedToken).keepingUsername(of: storedToken)
+		let refreshedToken = try await refresher(storedToken).keepingAccountInfo(of: storedToken)
 		guard slot.isHeld else {
 			return .lateResponse(refreshedToken, rotatedFrom: storedToken)
 		}
@@ -276,8 +276,8 @@ final class OAuthTokenStore: Sendable {
 					self.publish(storedToken)
 					return storedToken
 				}
-				// The username may have been stored meanwhile.
-				let token = refreshedToken.keepingUsername(of: storedToken)
+				// The account info may have been stored meanwhile.
+				let token = refreshedToken.keepingAccountInfo(of: storedToken)
 				self.saveRotatedToken(token, rotatedFrom: source, slot: slot)
 				return token
 			}

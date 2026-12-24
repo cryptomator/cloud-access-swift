@@ -52,10 +52,15 @@ final class LocalFileChunks {
 		try fileHandle.seek(toOffset: UInt64(offset))
 		var copiedLength: Int64 = 0
 		let url = try HTTPClientSupport.writeTemporaryFile { chunkHandle in
-			while copiedLength < length, let data = try fileHandle.read(upToCount: Int(min(Int64(HTTPClientSupport.temporaryFileBufferLength), length - copiedLength))), !data.isEmpty {
-				try chunkHandle.write(contentsOf: data)
-				onBytes(data)
-				copiedLength += Int64(data.count)
+			while copiedLength < length {
+				let readLength = try fileHandle.readChunk(upToCount: Int(min(Int64(HTTPClientSupport.temporaryFileBufferLength), length - copiedLength))) { data in
+					try chunkHandle.write(contentsOf: data)
+					onBytes(data)
+				}
+				guard readLength > 0 else {
+					break
+				}
+				copiedLength += Int64(readLength)
 			}
 			// The next chunk seeks to its own offset, so moving to the end is harmless.
 			guard copiedLength == length, try fileHandle.seekToEnd() == UInt64(size) else {

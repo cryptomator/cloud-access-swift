@@ -205,9 +205,12 @@ final class BoxClient: SplitSessionClient, Sendable {
 			defer {
 				try? sourceHandle.close()
 			}
-			while let chunk = try sourceHandle.read(upToCount: HTTPClientSupport.temporaryFileBufferLength), !chunk.isEmpty {
-				try fileHandle.write(contentsOf: chunk)
-			}
+			var readLength: Int
+			repeat {
+				readLength = try sourceHandle.readChunk(upToCount: HTTPClientSupport.temporaryFileBufferLength) { data in
+					try fileHandle.write(contentsOf: data)
+				}
+			} while readLength > 0
 			try fileHandle.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
 		}
 		defer {

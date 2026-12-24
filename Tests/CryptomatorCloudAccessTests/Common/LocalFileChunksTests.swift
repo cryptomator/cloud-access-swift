@@ -123,6 +123,14 @@ extension UnitTests {
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
 		}
 
+		@Test
+		func copyingChunkKeepsNoChunkInMemory() throws {
+			try expectFileNotKeptInMemory(in: tmpDirURL) { fileURL in
+				let chunk = try LocalFileChunks(LocalUploadFile(fileURL)).chunk(at: 0, maxLength: .max)
+				try FileManager.default.removeItem(at: chunk.url)
+			}
+		}
+
 		// MARK: - Helpers
 
 		private func makeChunks(content: String) throws -> LocalFileChunks {

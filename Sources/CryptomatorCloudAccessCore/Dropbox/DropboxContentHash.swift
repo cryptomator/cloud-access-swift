@@ -21,10 +21,15 @@ enum DropboxContentHash {
 		var fileHasher = SHA256()
 		var blockHasher = SHA256()
 		var hashedBlockLength = 0
-		while let data = try fileHandle.read(upToCount: min(HTTPClientSupport.temporaryFileBufferLength, blockLength - hashedBlockLength)), !data.isEmpty {
+		while true {
 			try Task.checkCancellation()
-			blockHasher.update(data: data)
-			hashedBlockLength += data.count
+			let readLength = try fileHandle.readChunk(upToCount: min(HTTPClientSupport.temporaryFileBufferLength, blockLength - hashedBlockLength)) { data in
+				blockHasher.update(data: data)
+			}
+			guard readLength > 0 else {
+				break
+			}
+			hashedBlockLength += readLength
 			if hashedBlockLength == blockLength {
 				fileHasher.update(data: Data(blockHasher.finalize()))
 				blockHasher = SHA256()

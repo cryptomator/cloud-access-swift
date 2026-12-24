@@ -226,6 +226,34 @@ func truncateLocalFile(at url: URL, toLength length: UInt64) throws {
 	try fileHandle.truncate(atOffset: length)
 }
 
+// MARK: - Memory
+
+/// Creates a 64 MiB file in the folder, runs an operation on it, and expects that the process's memory has grown by less than half of the file's size when the operation returns. The caller's autorelease pool hasn't drained by then, so the memory still holds everything that the operation autoreleased outside a pool of its own.
+func expectFileNotKeptInMemory(in directoryURL: URL, sourceLocation: SourceLocation = #_sourceLocation, by operation: (URL) throws -> Void) throws {
+	let fileLength = 64 * 1024 * 1024
+	let fileURL = try makeLocalFile(in: directoryURL, named: "large", data: Data())
+	// The file is extended instead of written from a `Data` of its size, whose memory could raise the first measurement.
+	try truncateLocalFile(at: fileURL, toLength: UInt64(fileLength))
+	let footprint = try memoryFootprint()
+
+	try operation(fileURL)
+
+	#expect(try memoryFootprint() - footprint < fileLength / 2, sourceLocation: sourceLocation)
+}
+
+/// Returns the memory of this process that iOS counts against its limit.
+private func memoryFootprint() throws -> Int {
+	var info = task_vm_info_data_t()
+	var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+	let result = withUnsafeMutablePointer(to: &info) { pointer in
+		pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+			task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+		}
+	}
+	try #require(result == KERN_SUCCESS)
+	return Int(info.phys_footprint)
+}
+
 // MARK: - Library
 
 /// Hands out a fixed token and runs a hook before handing out the token of one call, i.e., before that request is sent.

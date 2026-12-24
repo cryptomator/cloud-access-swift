@@ -34,5 +34,10 @@ extension UnitTests {
 
 			#expect(try DropboxContentHash.hash(ofFileAt: fileURL) == expectedHash)
 		}
+
+		@Test
+		func hashingKeepsNoFileInMemory() throws {
+			try expectFileNotKeptInMemory(in: tmpDirURL) { _ = try DropboxContentHash.hash(ofFileAt: $0) }
+		}
 	}
 }

@@ -86,7 +86,7 @@ extension UnitTests {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "file")
 			let stagingURL = tmpDirURL.appending(component: "download", directoryHint: .notDirectory)
 			let cases = [
-				RouteCase(name: "download", response: "content", headerFields: ["Dropbox-API-Result": DropboxMockResponse.file(name: "a.txt", tagged: false)], expectedRoute: "files/download", expectedArgument: ["path": "/a.txt"], expectedContentType: nil, expectedBody: nil) {
+				RouteCase(name: "download", response: "content", headerFields: ["Dropbox-API-Result": DropboxMockResponse.file(name: "a.txt", tagged: false)], expectedMethod: "GET", expectedRoute: "files/download", expectedArgument: ["path": "/a.txt"], expectedContentType: nil, expectedBody: nil) {
 					_ = try await client.download(path: "/a.txt", to: stagingURL, progress: nil, onTaskCreation: nil)
 				},
 				RouteCase(name: "upload", response: DropboxMockResponse.file(name: "a.txt", tagged: false), expectedRoute: "files/upload", expectedArgument: ["path": "/a.txt", "mode": "overwrite", "autorename": false, "mute": false, "strict_conflict": true], expectedContentType: "application/octet-stream", expectedBody: "content") {
@@ -111,7 +111,7 @@ extension UnitTests {
 				try await routeCase.operation()
 
 				let request = try #require(log.requests.first, "\(routeCase.name)")
-				#expect(request.httpMethod == "POST", "\(routeCase.name)")
+				#expect(routeCase.expectedMethod == request.httpMethod, "\(routeCase.name)")
 				#expect(request.url?.absoluteString == "https://content.dropboxapi.com/2/\(routeCase.expectedRoute)", "\(routeCase.name)")
 				#expect(routeCase.expectedContentType == request.value(forHTTPHeaderField: "Content-Type"), "\(routeCase.name)")
 				let argument = try #require(request.value(forHTTPHeaderField: "Dropbox-API-Arg"), "\(routeCase.name)")
@@ -131,6 +131,22 @@ extension UnitTests {
 			#expect(metadata.size == 7)
 			#expect(try metadata.cloudItemType(untaggedAs: .file) == .file)
 			#expect(try Data("content".utf8) == Data(contentsOf: stagingURL))
+		}
+
+		@Test
+		func resumedDownloadIsCheckedAgainstContentHash() async throws {
+			let stagingURL = tmpDirURL.appending(component: "download", directoryHint: .notDirectory)
+			let result = #"{"name":"a.txt","size":7,"server_modified":"2026-10-21T08:15:38Z","content_hash":"c4eec85eb66b79b8f59ff76a97d5d97aac1b5eca8c6675b4e988a5deea786e53"}"#
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 206, body: "content", headerFields: ["Dropbox-API-Result": result])]
+
+			let metadata = try await client.download(path: "/a.txt", to: stagingURL, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.name == "a.txt")
+
+			let mixedStagingURL = tmpDirURL.appending(component: "mixed", directoryHint: .notDirectory)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 206, body: "conTENT", headerFields: ["Dropbox-API-Result": result])]
+
+			await #expect(throws: DropboxError.unexpectedContent) { try await client.download(path: "/a.txt", to: mixedStagingURL, progress: nil, onTaskCreation: nil) }
 		}
 
 		@Test
@@ -341,16 +357,18 @@ private struct RouteCase {
 	let name: String
 	let response: String
 	var headerFields: [String: String]?
+	let expectedMethod: String
 	let expectedRoute: String
 	let expectedArgument: [String: Any]?
 	var expectedContentType: String?
 	var expectedBody: String?
 	let operation: () async throws -> Void
 
-	init(name: String, response: String, headerFields: [String: String]? = nil, expectedRoute: String, expectedArgument: [String: Any]?, expectedContentType: String? = "application/json", expectedBody: String? = nil, operation: @escaping () async throws -> Void) {
+	init(name: String, response: String, headerFields: [String: String]? = nil, expectedMethod: String = "POST", expectedRoute: String, expectedArgument: [String: Any]?, expectedContentType: String? = "application/json", expectedBody: String? = nil, operation: @escaping () async throws -> Void) {
 		self.name = name
 		self.response = response
 		self.headerFields = headerFields
+		self.expectedMethod = expectedMethod
 		self.expectedRoute = expectedRoute
 		self.expectedArgument = expectedArgument
 		self.expectedContentType = expectedContentType

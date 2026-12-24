@@ -14,12 +14,15 @@ struct DropboxMetadata: Decodable, Sendable {
 	let name: String
 	let size: Int64?
 	let serverModified: String?
+	/// The hash of a file's content, as `DropboxContentHash` computes it.
+	let contentHash: String?
 
 	private enum CodingKeys: String, CodingKey {
 		case tag = ".tag"
 		case name
 		case size
 		case serverModified = "server_modified"
+		case contentHash = "content_hash"
 	}
 
 	/// - Throws: `DropboxError.unexpectedContent` if `server_modified` is missing or doesn't parse.

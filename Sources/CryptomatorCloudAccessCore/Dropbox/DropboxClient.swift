@@ -75,7 +75,12 @@ final class DropboxClient: SplitSessionClient, Sendable {
 	/**
 	 Downloads the file to `stagingURL`, at which no item may exist.
 
+	 The request is a `GET`, because the Files app shows no progress for a `POST` download task that a File Provider registers.
+
+	 A background session resumes an interrupted `GET` with a range request. Dropbox ignores its `If-Range` header, so if the file has changed since, the system joins the start of the old content with the rest of the new. A resumed download, whose status is 206, is therefore checked against the file's `content_hash`.
+
 	 - Returns: The file's metadata from the `Dropbox-API-Result` header.
+	 - Throws: `DropboxError.unexpectedContent` if a resumed download doesn't match the `content_hash`.
 	 */
 	func download(path: String, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> DropboxMetadata {
 		let request = try DropboxClient.contentRequest("files/download", argument: PathArgument(path: path), hasBody: false)
@@ -85,7 +90,11 @@ final class DropboxClient: SplitSessionClient, Sendable {
 		guard case .file = outcome.body, let result = response.value(forHTTPHeaderField: "Dropbox-API-Result") else {
 			throw DropboxError.unexpectedContent
 		}
-		return try DropboxJSON.decode(DropboxMetadata.self, from: Data(result.utf8))
+		let metadata = try DropboxJSON.decode(DropboxMetadata.self, from: Data(result.utf8))
+		if response.statusCode == 206, try DropboxContentHash.hash(ofFileAt: stagingURL) != metadata.contentHash {
+			throw DropboxError.unexpectedContent
+		}
+		return metadata
 	}
 
 	/// Uploads the file in a single request, which Dropbox accepts for files below 150 MiB.
@@ -154,7 +163,7 @@ final class DropboxClient: SplitSessionClient, Sendable {
 
 	/// An RPC request, whose argument is the JSON body. A route without an argument takes `null`.
 	static func rpcRequest(_ route: String, body: Data) throws -> URLRequest {
-		var request = try request(host: "api.dropboxapi.com", route: route)
+		var request = try request("POST", host: "api.dropboxapi.com", route: route)
 		request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 		request.httpBody = body
 		return request
@@ -162,7 +171,7 @@ final class DropboxClient: SplitSessionClient, Sendable {
 
 	/// A content request, whose argument is the `Dropbox-API-Arg` header. Without a `Content-Type`, URLSession would send a body as form data, which Dropbox rejects.
 	private static func contentRequest(_ route: String, argument: some Encodable, hasBody: Bool) throws -> URLRequest {
-		var request = try request(host: "content.dropboxapi.com", route: route)
+		var request = try request(hasBody ? "POST" : "GET", host: "content.dropboxapi.com", route: route)
 		try request.setValue(DropboxArgument.header(argument), forHTTPHeaderField: "Dropbox-API-Arg")
 		if hasBody {
 			request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -170,13 +179,11 @@ final class DropboxClient: SplitSessionClient, Sendable {
 		return request
 	}
 
-	private static func request(host: String, route: String) throws -> URLRequest {
+	private static func request(_ method: String, host: String, route: String) throws -> URLRequest {
 		guard let url = URL(string: "https://\(host)/2/\(route)") else {
 			throw URLError(.badURL)
 		}
-		var request = URLRequest(url: url)
-		request.httpMethod = "POST"
-		return request
+		return HTTPClientSupport.request(method, url)
 	}
 
 	// MARK: - Outcomes

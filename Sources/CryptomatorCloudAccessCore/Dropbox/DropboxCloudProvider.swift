@@ -290,14 +290,15 @@ public final class DropboxCloudProvider: CloudProvider {
 		guard statusCode == 409 else {
 			return error
 		}
+		if let error = error as? DropboxError, error.isNameTaken {
+			return CloudProviderError.itemAlreadyExists
+		}
 		let tags = DropboxErrorResponse.tags(of: summary)
 		switch (tags.first ?? "", tags.dropFirst().first ?? "") {
 		case ("path", "not_found"), ("path_lookup", "not_found"), ("from_lookup", "not_found"):
 			return CloudProviderError.itemNotFound
 		case ("path", "not_file"), ("path", "not_folder"), ("path_lookup", "not_file"), ("path_lookup", "not_folder"), ("from_lookup", "not_file"), ("from_lookup", "not_folder"):
 			return CloudProviderError.itemTypeMismatch
-		case ("path", "conflict"), ("path_write", "conflict"), ("from_write", "conflict"), ("to", "conflict"):
-			return CloudProviderError.itemAlreadyExists
 		case ("path", "insufficient_space"), ("path_write", "insufficient_space"), ("from_write", "insufficient_space"), ("to", "insufficient_space"), ("insufficient_quota", _):
 			return CloudProviderError.quotaInsufficient
 		case ("reset", _):

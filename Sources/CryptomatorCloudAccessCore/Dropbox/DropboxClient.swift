@@ -13,6 +13,8 @@ import Foundation
 
  Requests are sent by a `BearerRequestSender`. A 429, a 5xx and a 409 for too many write operations are retried. A retry of a 429 waits for its `retry_after`, capped at 60 seconds. Transient transport errors are retried only for requests that are safe to repeat, because a repeated write could be applied twice.
 
+ A folder creation or an `add` upload that is repeated after a 5xx can conflict with its own earlier attempt, so a taken name (`DropboxError.isNameTaken`) then throws the error of that 5xx. A repeated move or `overwrite` upload never conflicts with its own result, so its conflict is reported.
+
  The `Dropbox-API-Arg` and `Dropbox-API-Result` headers are logged, because they hold paths and metadata but no credentials. Thrown errors never contain a request URL.
  */
 final class DropboxClient: SplitSessionClient, Sendable {
@@ -51,7 +53,7 @@ final class DropboxClient: SplitSessionClient, Sendable {
 
 	/// Its response isn't decoded, so that a body that fails to parse can't fail a folder that was created.
 	func createFolder(path: String) async throws {
-		_ = try await data(DropboxClient.rpcRequest("files/create_folder_v2", body: DropboxArgument.json(CreateFolderArgument(path: path))), repeatable: false)
+		_ = try await data(DropboxClient.rpcRequest("files/create_folder_v2", body: DropboxArgument.json(CreateFolderArgument(path: path))), repeatable: false, canMeetOwnResult: true)
 	}
 
 	/// Its response isn't decoded, so that a body that fails to parse can't fail an item that was deleted.
@@ -100,8 +102,10 @@ final class DropboxClient: SplitSessionClient, Sendable {
 	/// Uploads the file in a single request, which Dropbox accepts for files below 150 MiB.
 	func upload(from fileURL: URL, path: String, mode: WriteMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> DropboxMetadata {
 		let request = try DropboxClient.contentRequest("files/upload", argument: CommitArgument(path: path, mode: mode), hasBody: true)
-		let (response, outcome) = try await transport.upload(request, fromFile: fileURL, bodyLogging: .logged, policy: DropboxClient.policy(repeatable: false), progress: progress, onTaskCreation: onTaskCreation)
-		return try DropboxJSON.decode(DropboxMetadata.self, from: DropboxClient.successfulBody(of: response, outcome, for: request))
+		var ambiguousStatusCode: Int?
+		let policy = DropboxClient.policy(repeatable: false, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let (response, outcome) = try await transport.upload(request, fromFile: fileURL, bodyLogging: .logged, policy: policy, progress: progress, onTaskCreation: onTaskCreation)
+		return try DropboxJSON.decode(DropboxMetadata.self, from: DropboxClient.successfulBody(of: response, outcome, for: request, ambiguousStatusCode: mode == .add ? ambiguousStatusCode : nil))
 	}
 
 	/// Starts an upload session without data. It is sent again after a transport error, because an unused session expires.
@@ -132,24 +136,33 @@ final class DropboxClient: SplitSessionClient, Sendable {
 	func finishUploadSession(sessionID: String, offset: Int64, path: String, mode: WriteMode) async throws -> DropboxMetadata {
 		var request = try DropboxClient.contentRequest("files/upload_session/finish", argument: FinishArgument(cursor: CursorPosition(sessionId: sessionID, offset: offset), commit: CommitArgument(path: path, mode: mode)), hasBody: true)
 		request.httpBody = Data()
-		return try await DropboxJSON.decode(DropboxMetadata.self, from: data(request, repeatable: false))
+		return try await DropboxJSON.decode(DropboxMetadata.self, from: data(request, repeatable: false, canMeetOwnResult: mode == .add))
 	}
 
 	// MARK: - Requests
 
-	/// Sends a request on the metadata session and returns the body of its successful response.
-	private func data(_ request: URLRequest, repeatable: Bool, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
-		let (response, outcome) = try await transport.data(request, bodyLogging: bodyLogging, policy: DropboxClient.policy(repeatable: repeatable))
-		return try DropboxClient.successfulBody(of: response, outcome, for: request)
+	/**
+	 Sends a request on the metadata session and returns the body of its successful response.
+
+	 - Parameter canMeetOwnResult: Whether a repeated request finds its name taken if an earlier attempt was applied.
+	 */
+	private func data(_ request: URLRequest, repeatable: Bool, canMeetOwnResult: Bool = false, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
+		var ambiguousStatusCode: Int?
+		let policy = DropboxClient.policy(repeatable: repeatable, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let (response, outcome) = try await transport.data(request, bodyLogging: bodyLogging, policy: policy)
+		return try DropboxClient.successfulBody(of: response, outcome, for: request, ambiguousStatusCode: canMeetOwnResult ? ambiguousStatusCode : nil)
 	}
 
-	/// - Parameter repeatable: Whether the request is sent again after a transient transport error.
-	private static func policy(repeatable: Bool) -> RetryPolicy {
+	/**
+	 - Parameter repeatable: Whether the request is sent again after a transient transport error.
+	 - Parameter onAmbiguousRetry: Gets the status of each 5xx after which the request is repeated, because Dropbox may have applied that attempt.
+	 */
+	private static func policy(repeatable: Bool, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) -> RetryPolicy {
 		return RetryPolicy(retriesTransportErrors: repeatable, isRetryable: { response, outcome in
 			DropboxError.isRetryable(statusCode: response.statusCode, summary: DropboxErrorResponse.decode(from: outcome.data)?.errorSummary)
 		}, failure: DropboxClient.apiError(of:_:), retryDelay: DropboxClient.retryDelay(for:_:attempt:), refreshesUnauthorized: { response, outcome in
 			!DropboxErrorResponse.isUserSuspended(summary: DropboxErrorResponse.summary(of: outcome.data, statusCode: response.statusCode))
-		})
+		}, onAmbiguousRetry: onAmbiguousRetry)
 	}
 
 	/// Returns the `retry_after` of a 429's body, or else the delay of `Retry-After` or of the attempt, capped at 60 seconds.
@@ -188,9 +201,19 @@ final class DropboxClient: SplitSessionClient, Sendable {
 
 	// MARK: - Outcomes
 
-	private static func successfulBody(of response: HTTPURLResponse, _ outcome: SplitURLSession.Outcome, for request: URLRequest) throws -> Data {
-		return try HTTPClientSupport.successfulBody(of: response, outcome, for: request, urlLogging: .redacted, label: logLabel) { response, outcome in
-			(200 ... 299).contains(response.statusCode) ? nil : apiError(of: response, outcome)
+	/**
+	 Returns the body of a successful response.
+
+	 - Parameter ambiguousStatusCode: The status of a 5xx with which Dropbox answered an earlier attempt, if that attempt's own result may hold the name. If the name is taken, the error of that status is thrown.
+	 */
+	private static func successfulBody(of response: HTTPURLResponse, _ outcome: SplitURLSession.Outcome, for request: URLRequest, ambiguousStatusCode: Int? = nil) throws -> Data {
+		do {
+			return try HTTPClientSupport.successfulBody(of: response, outcome, for: request, urlLogging: .redacted, label: logLabel) { response, outcome in
+				(200 ... 299).contains(response.statusCode) ? nil : apiError(of: response, outcome)
+			}
+		} catch let error as DropboxError where error.isNameTaken {
+			// Replaced only here, so that the failure log keeps the 409.
+			throw ambiguousStatusCode.map { DropboxError.apiError(statusCode: $0, summary: nil) } ?? error
 		}
 	}
 

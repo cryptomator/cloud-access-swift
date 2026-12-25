@@ -39,13 +39,35 @@ public extension CloudProvider {
 
 	/**
 	 Convenience wrapper for `createFolder()` that also satisfies if the item is present.
+
+	 The cloud may have created the folder although it answered with a server error. If the creation fails with an error that is neither a `CloudProviderError` nor a cancellation, the item is therefore looked up. The creation's error is rethrown unless the lookup finds the item or is cancelled.
 	 */
 	@concurrent
 	func createFolderIfMissing(at cloudPath: CloudPath) async throws {
+		_ = try await createFolderUnlessPresent(at: cloudPath)
+	}
+
+	/// Creates the folder as `createFolderIfMissing(at:)` does, and returns `false` if the item is present. After a server error, that can also be the folder of this call.
+	@concurrent
+	internal func createFolderUnlessPresent(at cloudPath: CloudPath) async throws -> Bool {
 		do {
 			try await createFolder(at: cloudPath)
+			return true
 		} catch CloudProviderError.itemAlreadyExists {
-			return
+			return false
+		} catch let creationError where !(creationError is CloudProviderError) && !(creationError is CancellationError) {
+			let isPresent: Bool
+			do {
+				isPresent = try await checkForItemExistence(at: cloudPath)
+			} catch is CancellationError {
+				throw CancellationError()
+			} catch {
+				throw creationError
+			}
+			guard isPresent else {
+				throw creationError
+			}
+			return false
 		}
 	}
 

@@ -47,6 +47,26 @@ extension UnitTests {
 		}
 
 		@Test
+		func createFolderIfMissingFulfillsForItemCreatedDespiteError() async throws {
+			let provider = ConvenienceCloudProviderMock(folderCreationError: URLError(.badServerResponse))
+			try await provider.createFolderIfMissing(at: CloudPath("/thisFolderExistsInTheCloud"))
+		}
+
+		/// The lookup finds no item at the first path and fails at the second.
+		@Test(arguments: ["/nonExistentFolder", "/AAAAA/BBBB"])
+		func createFolderIfMissingRejectsWithCreationErrorUnlessItemIsFound(path: String) async throws {
+			let provider = ConvenienceCloudProviderMock(folderCreationError: URLError(.badServerResponse))
+			let error = try await #require(throws: URLError.self) { try await provider.createFolderIfMissing(at: CloudPath(path)) }
+			#expect(error.code == .badServerResponse)
+		}
+
+		@Test
+		func createFolderIfMissingRejectsWithCancellationWithoutLookup() async {
+			let provider = ConvenienceCloudProviderMock(folderCreationError: CancellationError())
+			await #expect(throws: CancellationError.self) { try await provider.createFolderIfMissing(at: CloudPath("/thisFolderExistsInTheCloud")) }
+		}
+
+		@Test
 		func deleteFolderIfExistingFulfillsForMissingItem() async throws {
 			let nonExistentItemPath = CloudPath("/nonExistentFolder")
 			let provider = ConvenienceCloudProviderMock()
@@ -114,6 +134,11 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 			CloudItemMetadata(name: "f", cloudPath: CloudPath("/f"), itemType: .file, lastModifiedDate: nil, size: nil)
 		]
 	]
+	private let folderCreationError: (any Error)?
+
+	init(folderCreationError: (any Error)? = nil) {
+		self.folderCreationError = folderCreationError
+	}
 
 	@concurrent
 	func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
@@ -155,6 +180,9 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 
 	@concurrent
 	func createFolder(at cloudPath: CloudPath) async throws {
+		if let folderCreationError {
+			throw folderCreationError
+		}
 		let nonExistentItemPath = CloudPath("/nonExistentFolder")
 		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
 		switch cloudPath {

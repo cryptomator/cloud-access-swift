@@ -262,6 +262,52 @@ extension UnitTests {
 			}
 		}
 
+		/// An attempt that Dropbox answered with a 5xx may have taken the name itself. An empty queue shows that the 409 was received, because the 5xx alone would throw the same status.
+		@Test(arguments: DropboxWriteRequest.allCases, [[500], [503, 429]])
+		func nameTakenAfterServerErrorThrowsThatError(writeRequest: DropboxWriteRequest, earlierStatusCodes: [Int]) async {
+			URLProtocolMock.requestHandler = earlierStatusCodes.map { URLProtocolMock.handler(statusCode: $0) } + [writeRequest.nameTaken]
+
+			await #expect(throws: DropboxError.apiError(statusCode: earlierStatusCodes[0], summary: nil)) { try await send(writeRequest) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Dropbox didn't apply a throttled or an unauthorized attempt.
+		@Test(arguments: DropboxWriteRequest.allCases, [429, 401])
+		func nameTakenAfterUnappliedAttemptIsReported(writeRequest: DropboxWriteRequest, earlierStatusCode: Int) async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: earlierStatusCode), writeRequest.nameTaken]
+
+			let error = try await #require(throws: DropboxError.self) { try await send(writeRequest) }
+
+			#expect(error.isNameTaken)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// A repeated move or `overwrite` upload never meets its own result, so another item holds the name.
+		@Test
+		func nameTakenByAnotherItemIsReportedAfterServerError() async throws {
+			let fileURL = try makeLocalFile(in: tmpDirURL, named: "file")
+			let writes: [(summary: String, operation: @Sendable (DropboxClient) async throws -> Void)] = [
+				("to/conflict/file/..", { try await $0.move(from: "/b", to: "/a") }),
+				("path/conflict/folder/..", { _ = try await $0.upload(from: fileURL, path: "/a", mode: .overwrite, progress: nil, onTaskCreation: nil) }),
+				("path/conflict/folder/..", { _ = try await $0.finishUploadSession(sessionID: "SESSION", offset: 7, path: "/a", mode: .overwrite) })
+			]
+			for (summary, operation) in writes {
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 500), URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error(summary))]
+
+				await #expect(throws: DropboxError.apiError(statusCode: 409, summary: summary)) { try await operation(client) }
+				#expect(URLProtocolMock.requestHandler.isEmpty)
+			}
+		}
+
+		/// Only a refusal for a taken name is replaced by the earlier 5xx.
+		@Test
+		func otherRefusalAfterServerErrorIsReported() async {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 500), URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path/insufficient_space/.."))]
+
+			await #expect(throws: DropboxError.apiError(statusCode: 409, summary: "path/insufficient_space/..")) { try await send(.upload) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		@Test
 		func metadataBodyOverLimitFails() async throws {
 			URLProtocolMock.requestHandler = [{ request in
@@ -324,6 +370,37 @@ extension UnitTests {
 			#expect(!log.contains("Secret Name"), "\(log)")
 			#expect(!log.contains("Secret Team"), "\(log)")
 		}
+
+		// MARK: - Helpers
+
+		private func send(_ writeRequest: DropboxWriteRequest) async throws {
+			switch writeRequest {
+			case .createFolder:
+				try await client.createFolder(path: "/a")
+			case .upload:
+				_ = try await client.upload(from: makeLocalFile(in: tmpDirURL, named: "upload"), path: "/a", mode: .add, progress: nil, onTaskCreation: nil)
+			case .finish:
+				_ = try await client.finishUploadSession(sessionID: "SESSION", offset: 7, path: "/a", mode: .add)
+			}
+		}
+	}
+}
+
+/// A request that finds its name taken if Dropbox applied an earlier attempt.
+enum DropboxWriteRequest: CaseIterable, Sendable {
+	case createFolder
+	case upload
+	case finish
+
+	/// The 409 with which Dropbox refuses the request if an item holds the name.
+	var nameTaken: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+		let summary = switch self {
+		case .createFolder:
+			"path/conflict/folder/.."
+		case .upload, .finish:
+			"path/conflict/file/.."
+		}
+		return URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error(summary))
 	}
 }
 

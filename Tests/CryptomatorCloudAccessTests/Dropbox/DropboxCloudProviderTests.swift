@@ -129,6 +129,31 @@ extension UnitTests {
 			}
 		}
 
+		/// `itemAlreadyExists` would tell the caller that Dropbox stored nothing.
+		@Test
+		func uploadMeetingItsOwnFileAfterServerErrorIsNotItemAlreadyExists() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 503), URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path/conflict/file/.."))]
+
+			await #expect(throws: DropboxError.apiError(statusCode: 503, summary: nil)) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// A vault creates a directory's parent this way after it wrote the folder's reference, so a failure would leave the reference without a directory.
+		@Test
+		func folderCreatedDespiteServerErrorSatisfiesCreateFolderIfMissing() async throws {
+			let log = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 503, onRequest: log.record),
+				URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path/conflict/folder/.."), onRequest: log.record),
+				URLProtocolMock.handler(body: DropboxMockResponse.folder(name: "folder"), onRequest: log.record)
+			]
+
+			try await provider.createFolderIfMissing(at: CloudPath("/folder"))
+
+			#expect(log.requests.map { $0.url?.path } == ["/2/files/create_folder_v2", "/2/files/create_folder_v2", "/2/files/get_metadata"])
+		}
+
 		@Test
 		func rejectedTokenIsUnauthorized() async {
 			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 401, body: DropboxMockResponse.error("invalid_access_token/..")), count: 2)

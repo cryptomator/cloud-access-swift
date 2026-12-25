@@ -630,6 +630,18 @@ extension UnitTests {
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) != nil)
 		}
 
+		/// The reference is written by then, so a failure would leave it without a directory.
+		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
+		func createFolderCompletesIfDirectoryIsCreatedDespiteServerError(format: VaultTestFormat, stacking: Stacking) async throws {
+			let fixture = try format.makeFixture(stacking: stacking)
+			fixture.provider.folderCreationFailure = { cloudPath in
+				[VaultTestFormat.newDirectoryParent, VaultTestFormat.newDirectory].contains(cloudPath.path) ? URLError(.badServerResponse) : nil
+			}
+			try await fixture.decorator.createFolder(at: CloudPath("/Directory 2"))
+			#expect(fixture.provider.folders.isSuperset(of: [VaultTestFormat.newDirectoryParent, VaultTestFormat.newDirectory]))
+			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == fixture.provider.createdFiles[format.dirFilePath("dir2", in: VaultTestFormat.rootDirectory)])
+		}
+
 		// MARK: - Deletion
 
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)

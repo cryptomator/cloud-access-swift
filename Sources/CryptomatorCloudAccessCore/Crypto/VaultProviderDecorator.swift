@@ -163,7 +163,8 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		try await withoutCancellation {
 			try await self.layout.createReference(at: referencePath, dirIdFileURL: dirIdFileURL, in: self)
 			try await self.delegate.createFolderIfMissing(at: dirPath.deletingLastPathComponent())
-			try await self.delegate.createFolder(at: dirPath)
+			// The dir ID is new, so a directory that is present is the one that this call created despite a server error.
+			try await self.delegate.createFolderIfMissing(at: dirPath)
 			try await self.layout.didCreateDirectory(at: dirPath, preparedFileURL: preparedFileURL, in: self)
 			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
 		}

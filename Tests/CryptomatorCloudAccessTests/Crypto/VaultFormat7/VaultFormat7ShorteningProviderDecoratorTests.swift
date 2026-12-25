@@ -261,6 +261,18 @@ extension UnitTests {
 			#expect(provider.createdFiles == [:])
 		}
 
+		/// The server error hides whether the `.c9s` was there before, so the upload looks it up and reuses it either way.
+		@Test(arguments: ["/File 4 (Long)", "/File 6 (Long)"])
+		func uploadFileWithLongNameAfterServerErrorDuringC9SCreation(path: String) async throws {
+			provider.folderCreationFailure = { _ in URLError(.badServerResponse) }
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath(path), replaceExisting: true)
+			#expect(metadata.cloudPath.path == path)
+			let c9sDirPath = path == "/File 4 (Long)" ? file4C9SDirPath : rootFile6C9SDirPath
+			#expect(Data("ciphertext5".utf8) == provider.createdFiles["\(c9sDirPath)/contents.c9r"])
+			#expect(provider.files["\(c9sDirPath)/name.c9s"] != nil)
+		}
+
 		/// A failed upload leaves a `.c9s` that holds only its name file, which a retried upload reuses.
 		@Test
 		func uploadFileWithLongNameToC9SHoldingOnlyNameFile() async throws {

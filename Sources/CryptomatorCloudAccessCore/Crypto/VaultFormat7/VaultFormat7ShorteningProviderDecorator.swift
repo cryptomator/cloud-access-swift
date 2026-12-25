@@ -103,9 +103,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		if case let .c9sDirectory(c9sDir) = shortened {
 			let contentsFilePath = c9sDir.cloudPath.appendingContentsFileComponent()
 			let newC9SContentsFileMetadata = try await withoutCancellation { () -> CloudItemMetadata? in
-				do {
-					try await self.delegate.createFolder(at: c9sDir.cloudPath)
-				} catch CloudProviderError.itemAlreadyExists {
+				guard try await self.delegate.createFolderUnlessPresent(at: c9sDir.cloudPath) else {
 					return nil
 				}
 				try await self.uploadNameFile(c9sDir)

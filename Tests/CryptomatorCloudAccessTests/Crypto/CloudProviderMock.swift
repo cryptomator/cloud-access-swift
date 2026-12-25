@@ -67,6 +67,7 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		var moveHook: (@Sendable () throws -> Void)?
 		var listingHook: (@Sendable (CloudPath, String?) throws -> Void)?
 		var mutationFailure: (@Sendable (String, CloudPath) -> Error?)?
+		var folderCreationFailure: (@Sendable (CloudPath) -> Error?)?
 
 		func item(at path: String) throws -> Item {
 			guard let item = items[path] else {
@@ -215,6 +216,12 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 	var mutationFailure: (@Sendable (String, CloudPath) -> Error?)? {
 		get { state.withLock { $0.mutationFailure } }
 		set { state.withLock { $0.mutationFailure = newValue } }
+	}
+
+	/// Returns the error that a folder creation throws, or `nil`. The folder exists afterwards, as after a server error whose request the cloud applied or whose repeat found the name taken.
+	var folderCreationFailure: (@Sendable (CloudPath) -> Error?)? {
+		get { state.withLock { $0.folderCreationFailure } }
+		set { state.withLock { $0.folderCreationFailure = newValue } }
 	}
 
 	/// Returns a `transferHook` that holds the first transfer of the given cloud path, or of any, until `released` is fulfilled, after fulfilling `held`.
@@ -392,15 +399,19 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 	public func createFolder(at cloudPath: CloudPath) async throws {
 		record("createFolder")
 		try Task.checkCancellation()
+		let failure = folderCreationFailure?(cloudPath)
 		try state.withLock { state in
 			guard state.items[cloudPath.path] == nil else {
-				throw CloudProviderError.itemAlreadyExists
+				throw failure ?? CloudProviderError.itemAlreadyExists
 			}
 			try state.requireParent(of: cloudPath.path)
 			state.items[cloudPath.path] = Item()
 			state.createdFolders.append(cloudPath.path)
 		}
 		mutationHook?()
+		if let failure {
+			throw failure
+		}
 	}
 
 	@concurrent

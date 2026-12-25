@@ -81,6 +81,7 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
 		/// The swapped name files hold valid names, so only the comparison with the listed name leaves their items out.
@@ -137,19 +138,6 @@ extension UnitTests {
 			#expect(itemList.items.map(\.itemType) == [.symlink])
 		}
 
-		/// The invalid name is listed last, so the listing throws the lookup's error only if `invalidNameFile` is skipped.
-		@Test
-		func fetchItemListWithInvalidNamesAndFailedNameLookupThrows() async throws {
-			let dirPath = VaultTestFormat.rootDirectory
-			let provider = CloudProviderMock(folders: VaultTestFormat.rootDirectoryAncestors.union([dirPath, "\(dirPath)/a-missing.c9s", "\(dirPath)/invalid.c9s"]), files: [
-				"\(dirPath)/a-missing.c9s/contents.c9r": Data(),
-				"\(dirPath)/invalid.c9s/contents.c9r": Data(),
-				"\(dirPath)/invalid.c9s/name.c9s": Data("..".utf8)
-			])
-			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil) }
-		}
-
 		/// The name file holds the name that hashes to the `.c9s` name, so only the missing item file leaves the `.c9s` out.
 		@Test
 		func fetchItemListWithOnlyC9SHoldingNameFileIsEmpty() async throws {
@@ -161,9 +149,10 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
-		/// The `.c9s` suffix forms one `Character` with a prepended mark before it, but it still marks a `.c9s`, so the listing loads its name file. A missing name file fails the page, and an invalid one leaves the item out.
+		/// The `.c9s` suffix forms one `Character` with a prepended mark before it, but it still marks a `.c9s`, so the listing loads its name file. A missing name file counts as a failed lookup, and an invalid one leaves the item out on purpose.
 		@Test(arguments: [false, true])
 		func fetchItemListLoadsNameFileOfC9SWhoseSuffixIsInCombinedCharacter(holdsNameFile: Bool) async throws {
 			let dirPath = VaultTestFormat.rootDirectory
@@ -171,12 +160,9 @@ extension UnitTests {
 			let nameFile: [String: Data] = holdsNameFile ? ["\(c9sDirPath)/name.c9s": Data("\(String(repeating: "a", count: 217)).c9r".utf8)] : [:]
 			let provider = CloudProviderMock(folders: VaultTestFormat.rootDirectoryAncestors.union([dirPath, c9sDirPath]), files: nameFile.merging(["\(c9sDirPath)/contents.c9r": Data()]) { $1 })
 			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
-			if holdsNameFile {
-				let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
-				#expect(itemList.items.isEmpty)
-			} else {
-				await #expect(throws: CloudProviderError.itemNotFound) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil) }
-			}
+			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
+			#expect(itemList.items.isEmpty)
+			#expect(itemList.hasItemLookupFailures == !holdsNameFile)
 		}
 
 		@Test
@@ -186,6 +172,7 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
 		@Test
@@ -195,6 +182,7 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
 		@Test

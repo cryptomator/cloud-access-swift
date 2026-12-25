@@ -77,8 +77,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		let itemList = try await delegate.fetchItemList(forFolderAt: shortened.cloudPath, withPageToken: pageToken)
-		let originalItems = try await allSettled(itemList.items, limit: vaultItemConcurrencyLimit, skipping: isLeftOutOfListing) { try await self.getOriginalMetadata($0) }
-		return CloudItemList(items: originalItems, nextPageToken: itemList.nextPageToken)
+		return try await itemList.restoringItems(leavingOut: isLeftOutOfListing) { try await self.getOriginalMetadata($0) }
 	}
 
 	@concurrent
@@ -334,7 +333,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 	/**
 	 Uploads the name file of an item's `.c9s` again after a delete or move left leftovers of it.
 
-	 The cloud can delete the name file but refuse to delete the rest, and a `.c9s` without a name file fails a listing page on which no other item is restored. With the name file, the leftovers list under the item's name, so that a later delete can find them.
+	 The cloud can delete the name file but refuse to delete the rest, and a listing leaves out a `.c9s` whose name it can't restore. With the name file, the leftovers list under the item's name, so that a later delete can find them.
 
 	 - Throws: Only cancellation. A failed upload is ignored, so that it doesn't replace the outcome of the delete or move.
 	 */

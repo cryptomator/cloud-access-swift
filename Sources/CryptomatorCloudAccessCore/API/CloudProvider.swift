@@ -48,7 +48,7 @@ public protocol CloudProvider: Sendable {
 
 	 - Parameter cloudPath: The cloud path of the folder to fetch item list.
 	 - Parameter pageToken: (Optional) The page token returned by your last call to `fetchItemList()`.
-	 - Returns: The item list for a folder (at page token if specified).
+	 - Returns: The item list for a folder (at page token if specified). If the lookup of a single item failed, the list can lack that item (see `CloudItemList.hasItemLookupFailures`).
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the folder does not exist at `cloudPath`.
 	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character. No request is sent.

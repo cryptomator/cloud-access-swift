@@ -402,7 +402,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 
 	private func cleartextList(_ ciphertextList: CloudItemList, cleartextParentPath: CloudPath, parentDirId: Data) -> CloudItemList {
 		let cleartextItems = ciphertextList.items.compactMap { try? self.cleartextMetadata($0, cleartextParentPath: cleartextParentPath, parentDirId: parentDirId) }.filter(\.name.isSinglePathComponent)
-		return CloudItemList(items: cleartextItems, nextPageToken: ciphertextList.nextPageToken)
+		return ciphertextList.replacingItems(cleartextItems)
 	}
 
 	// MARK: - Convenience

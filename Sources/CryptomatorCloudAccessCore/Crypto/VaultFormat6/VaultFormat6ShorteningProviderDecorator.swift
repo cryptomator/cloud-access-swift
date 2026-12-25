@@ -8,7 +8,7 @@
 
 import Foundation
 
-/// Thrown for a listed item whose legacy name couldn't be restored to its original name, because the move failed or the original name's lookup didn't confirm it. The listing skips it like `invalidNameFile`, so such an item never fails the listing.
+/// Thrown for a listed item whose legacy name couldn't be restored to its original name, because the move failed or the original name's lookup found no item or another name. The listing skips it like `invalidNameFile`, so such an item never fails the listing.
 private struct LegacyNameNotMoved: Error {}
 
 private func isLeftOutOfListing(_ error: Error) -> Bool {
@@ -58,11 +58,11 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		let itemList = try await delegate.fetchItemList(forFolderAt: shortened.cloudPath, withPageToken: pageToken)
-		let originalItems = try await allSettled(itemList.items, limit: vaultItemConcurrencyLimit, skipping: isLeftOutOfListing) { try await self.getOriginalMetadataOfListedItem($0) }
+		let originalItemList = try await itemList.restoringItems(leavingOut: isLeftOutOfListing) { try await self.getOriginalMetadataOfListedItem($0) }
 		// A page can hold a legacy name and its original name, which restore to the same path, e.g., if it was listed while another listing moved the item on a provider that copies and then deletes. Paths are compared by bytes, because a `String` set would merge a name file's canonically equivalent spelling with the original name. Cryptolib can't decrypt that spelling, so it must not take the place of the item's own entry.
 		var returnedPaths = Set<[UInt8]>()
-		let uniqueItems = originalItems.filter { returnedPaths.insert(Array($0.cloudPath.path.utf8)).inserted }
-		return CloudItemList(items: uniqueItems, nextPageToken: itemList.nextPageToken)
+		let uniqueItems = originalItemList.items.filter { returnedPaths.insert(Array($0.cloudPath.path.utf8)).inserted }
+		return originalItemList.replacingItems(uniqueItems)
 	}
 
 	@concurrent
@@ -163,7 +163,7 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 	/**
 	 Restores the name of a listed item. Old Cryptomator versions also shortened names of exactly the longest length that is kept today. A listed item whose original name is no longer shortened is moved to that name, because every other operation addresses it by that name. Cryptomator for Android does the same, as did cryptofs up to 1.8. A move that throws `moveCompletedWithSourceRemaining` counts as completed. Over a `CommitPointMoving` provider, a folder's `.lng` dir file that a move left behind, after `itemAlreadyExists` or `moveCompletedWithSourceRemaining`, is deleted if it names the same directory as the original name's dir file.
 
-	 - Throws: `LegacyNameNotMoved` if the move fails, e.g., with `unauthorized`. After `itemNotFound` or `itemAlreadyExists`, it is also thrown if the lookup of the original name fails or reports another name. A missing internet connection and cancellation are thrown unchanged. `VaultFormatError.invalidNameFile` and the name file's download errors are thrown as `originalName(ofPhysicalItemAt:)` throws them.
+	 - Throws: `LegacyNameNotMoved` if the move fails, e.g., with `unauthorized`. After `itemNotFound` or `itemAlreadyExists`, it is thrown only if the lookup of the original name finds no item or reports another name. Any other error of that lookup is thrown unchanged, because the item may be at its original name. A missing internet connection and cancellation are thrown unchanged, too. `VaultFormatError.invalidNameFile` and the name file's download errors are thrown as `originalName(ofPhysicalItemAt:)` throws them.
 	 */
 	private func getOriginalMetadataOfListedItem(_ shortenedMetadata: CloudItemMetadata) async throws -> CloudItemMetadata {
 		let originalPath = try await getOriginalPath(shortenedMetadata.cloudPath)
@@ -172,20 +172,23 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		}
 		try Task.checkCancellation()
 		do {
+			try await delegate.moveFile(from: shortenedMetadata.cloudPath, to: originalPath)
+		} catch let error as CloudProviderError where [.itemNotFound, .itemAlreadyExists].contains(error) {
+			// Another listing or client may have moved the item after this page was listed, which a provider that checks the target first reports as `itemAlreadyExists`. The item at the original name is the one that the vault addresses under that name, so it is returned even if the listed name still exists. It is returned only if it reports the original name byte for byte, because the crypto decorator decrypts the reported name. A stale cached ID can report another item's name there, and cryptolib's Base32 decoder rejects a canonically equivalent spelling. Either entry would take the original's place in the page's duplicate filter. The check covers only the name, not that the item still occupies the original path.
+			try Task.checkCancellation()
+			let metadata: CloudItemMetadata
 			do {
-				try await delegate.moveFile(from: shortenedMetadata.cloudPath, to: originalPath)
-			} catch let error as CloudProviderError where [.itemNotFound, .itemAlreadyExists].contains(error) {
-				// Another listing or client may have moved the item after this page was listed, which a provider that checks the target first reports as `itemAlreadyExists`. The item at the original name is the one that the vault addresses under that name, so it is returned even if the listed name still exists. It is returned only if it reports the original name byte for byte, because the crypto decorator decrypts the reported name. A stale cached ID can report another item's name there, and cryptolib's Base32 decoder rejects a canonically equivalent spelling. Either entry would take the original's place in the page's duplicate filter. The check covers only the name, not that the item still occupies the original path.
-				try Task.checkCancellation()
-				let metadata = try await delegate.fetchItemMetadata(at: originalPath)
-				guard metadata.reportsName(of: originalPath) else {
-					throw LegacyNameNotMoved()
-				}
-				if error == .itemAlreadyExists {
-					try await removeLegacyDuplicate(at: shortenedMetadata.cloudPath, of: originalPath)
-				}
-				return metadata
+				metadata = try await delegate.fetchItemMetadata(at: originalPath)
+			} catch CloudProviderError.itemNotFound {
+				throw LegacyNameNotMoved()
 			}
+			guard metadata.reportsName(of: originalPath) else {
+				throw LegacyNameNotMoved()
+			}
+			if error == .itemAlreadyExists {
+				try await removeLegacyDuplicate(at: shortenedMetadata.cloudPath, of: originalPath)
+			}
+			return metadata
 		} catch CloudProviderError.moveCompletedWithSourceRemaining {
 			// The item is at its original name, and only leftovers remain at the listed one.
 			try await removeLegacyDuplicate(at: shortenedMetadata.cloudPath, of: originalPath)

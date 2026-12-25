@@ -118,6 +118,7 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
 		/// The swapped name files hold valid names, so only the comparison with the listed name leaves their items out.
@@ -176,7 +177,20 @@ extension UnitTests {
 				let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 				let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
 				#expect(itemList.items.isEmpty, "\(error)")
+				#expect(!itemList.hasItemLookupFailures, "\(error)")
 			}
+		}
+
+		/// Another listing may have moved the item, so it can be at its original name although the lookup failed.
+		@Test(arguments: [CloudProviderError.itemNotFound, .itemAlreadyExists])
+		func fetchItemListReportsFailedLookupOfMovedLegacyShortenedName(moveError: CloudProviderError) async throws {
+			let provider = makeProviderWithLegacyShortenedName(files: ["\(legacyDirPath)/file1": Data()])
+			provider.moveHook = { throw moveError }
+			provider.metadataHook = { _ in throw URLError(.timedOut) }
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
+			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
+			#expect(itemList.items.map(\.cloudPath.path) == ["\(legacyDirPath)/file1"])
+			#expect(itemList.hasItemLookupFailures)
 		}
 
 		@Test
@@ -188,22 +202,13 @@ extension UnitTests {
 			#expect(itemList.items.map(\.cloudPath.path) == ["\(legacyDirPath)/\(legacyOriginalName)"])
 		}
 
-		/// A missing internet connection says nothing about whether the item can be moved, so it counts like a name file that couldn't be downloaded.
+		/// A missing internet connection says nothing about whether the item can be moved, so the listing throws it instead of leaving out the item as after another failed move.
 		@Test
 		func fetchItemListWithLegacyShortenedNameThrowsIfMoveFailsWithoutInternetConnection() async throws {
 			let provider = makeProviderWithLegacyShortenedName()
 			provider.moveHook = { throw CloudProviderError.noInternetConnection }
 			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil) }
-		}
-
-		/// The legacy name is listed last, so the listing throws the lookup's error only if the failed move is skipped.
-		@Test
-		func fetchItemListWithUnmovedLegacyShortenedNameAndFailedNameLookupThrows() async throws {
-			let provider = makeProviderWithLegacyShortenedName(files: ["\(legacyDirPath)/4HGUG7WD5CTA3M2ODUKQUT6HHCBNQO2B.lng": Data()])
-			provider.moveHook = { throw CloudProviderError.unauthorized }
-			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil) }
 		}
 
 		/**
@@ -361,18 +366,6 @@ extension UnitTests {
 			await #expect(throws: CancellationError.self) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil) }
 		}
 
-		/// The invalid name is listed last, so the listing throws the lookup's error only if `invalidNameFile` is skipped.
-		@Test
-		func fetchItemListWithInvalidNamesAndFailedNameLookupThrows() async throws {
-			let dirPath = VaultTestFormat.rootDirectory
-			let provider = CloudProviderMock(folders: VaultTestFormat.rootDirectoryAncestors.union([dirPath]), files: [
-				"\(dirPath)/4HGUG7WD5CTA3M2ODUKQUT6HHCBNQO2B.lng": Data(),
-				"\(dirPath)/AB...lng": Data()
-			])
-			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil) }
-		}
-
 		/// The `.lng` suffix forms one `Character` with a prepended mark before it, but it still marks a shortened name. This one isn't a valid one, so the listing leaves it out.
 		@Test
 		func fetchItemListLeavesOutInvalidNameWhoseSuffixIsInCombinedCharacter() async throws {
@@ -381,18 +374,7 @@ extension UnitTests {
 			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil)
 			#expect(itemList.items.map(\.cloudPath.path) == ["\(dirPath)/file1"])
-		}
-
-		/// The invalid name doesn't count as restored, so the listing throws the lookup's error.
-		@Test
-		func fetchItemListWithInvalidNameWhoseSuffixIsInCombinedCharacterAndFailedNameLookupThrows() async throws {
-			let dirPath = VaultTestFormat.rootDirectory
-			let provider = CloudProviderMock(folders: VaultTestFormat.rootDirectoryAncestors.union([dirPath]), files: [
-				"\(dirPath)/4HGUG7WD5CTA3M2ODUKQUT6HHCBNQO2B.lng": Data(),
-				"\(dirPath)/AB\u{600}.lng": Data()
-			])
-			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(dirPath), withPageToken: nil) }
+			#expect(!itemList.hasItemLookupFailures)
 		}
 
 		@Test

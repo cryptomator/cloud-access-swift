@@ -132,13 +132,16 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		}
 	}
 
+	/// Deletes the `.c9s` of a shortened name to its end even if the task is cancelled, because a provider that deletes a folder item by item could otherwise stop after `name.c9s`, and a `.c9s` without a name can't be listed.
 	@concurrent
 	func deleteFile(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
-			try await restoringNameFile(of: c9sDir) {
-				try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
+			try await withoutCancellation {
+				try await self.restoringNameFile(of: c9sDir) {
+					try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
+				}
 			}
 		} else {
 			try await delegate.deleteFile(at: shortened.cloudPath)

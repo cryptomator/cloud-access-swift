@@ -371,6 +371,12 @@ actor SMBSession {
 			Task { await self.cancelCreditWaiter(id) }
 		}
 		resumedWaiterCount -= 1
+		guard !Task.isCancelled else {
+			// It was cancelled between getting the credits and going on.
+			grantCredits(charge)
+			checkForMissingCredits()
+			throw CancellationError()
+		}
 	}
 
 	private func cancelCreditWaiter(_ id: UUID) {

@@ -36,7 +36,6 @@ struct SMBUpload {
 
 	/// Returns the size and the date of the uploaded file.
 	func run(from localFile: LocalUploadFile, counter: SMBTransferProgress) async throws -> (size: UInt64, lastWriteTime: SMBFileTime) {
-		try Task.checkCancellation()
 		let file = try await createTemporaryFile()
 		let identity: SMBItemIdentity
 		do {
@@ -56,15 +55,13 @@ struct SMBUpload {
 	}
 
 	private func createTemporaryFile() async throws -> SMBOpenFile {
-		return try await withoutCancellation {
-			let file = try await convertingStatuses(.creating) { try await connection.open(temporary.value, SMBUpload.creation) }
-			do {
-				try await file.setDeletionMark(true)
-				return file
-			} catch {
-				await file.close()
-				throw error
-			}
+		let file = try await convertingStatuses(.creating) { try await connection.open(temporary.value, SMBUpload.creation) }
+		do {
+			try await withoutCancellation { try await file.setDeletionMark(true) }
+			return file
+		} catch {
+			await file.close()
+			throw error
 		}
 	}
 

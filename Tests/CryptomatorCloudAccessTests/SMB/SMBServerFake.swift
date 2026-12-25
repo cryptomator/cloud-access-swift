@@ -29,6 +29,8 @@ struct SMBServerConfiguration {
 	/// Whether the reply to an encrypted request is encrypted. If not, it is signed.
 	var encryptsReplies = true
 	var speaksOnlySMB1 = false
+	/// Whether the reply to the creation of an item calls it a reparse point. A file system filter of Windows could cause that (unobserved).
+	var marksNewItemsAsReparsePoints = false
 	var shares = [SMBShareFake(name: "share"), SMBShareFake(name: "sealed", encryptsData: true), SMBShareFake(name: "denied", refusal: .accessDenied), SMBShareFake(name: "IPC$", type: .pipe)]
 	/// The answer to `NetrShareEnum`, or `nil` if the server refuses the call.
 	var sharesInList: [SMBShareList.Share]? = []

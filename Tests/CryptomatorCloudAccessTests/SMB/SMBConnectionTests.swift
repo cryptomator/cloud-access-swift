@@ -378,6 +378,48 @@ extension UnitTests {
 			#expect(server.paths == ["a"])
 		}
 
+		/// If the credits that the cancelled caller gives back don't suffice for the next request, the connection ends, because no outstanding reply could bring more.
+		@Test(arguments: [false, true])
+		func callerCancelledAfterGettingCreditsLeavesThemToNext(isNextTooLarge: Bool) async throws {
+			let nextRequest: SMBRequest = try isNextTooLarge ? .read(.none, offset: 0, length: 128 * 1024) : .create(path: "next", options: .writing)
+			for _ in 0 ..< 100 {
+				let server = SMBServerFake()
+				server.creditLimit = 1
+				let connection = server.makeConnection()
+				let session = try await connection.session()
+				let gate = Gate()
+				server.reactOnce(to: { $0 == .createFile("first") }, with: { _ in .hold(gate) })
+				let canceller = TaskCanceller<Data>()
+				let first = Task { try await session.performObserved(.create(path: "first", options: .writing), onReply: { canceller.cancel() }) }
+				await waitUntil("the first request") { server.operations.contains(.createFile("first")) }
+				let (cancelledIsWaiting, nextIsWaiting) = (TestSignal("the cancelled request"), TestSignal("the next request"))
+				let cancelled = canceller.start { try await session.performObserved(.create(path: "cancelled", options: .writing), onStart: { cancelledIsWaiting.fulfill() }) }
+				await cancelledIsWaiting.wait()
+				let next = Task { try await session.performObserved(nextRequest, onStart: { nextIsWaiting.fulfill() }) }
+				await nextIsWaiting.wait()
+				gate.open()
+				_ = try await cancellingValue(of: first)
+				do {
+					_ = try await cancellingValue(of: cancelled)
+					// Now and then, the waiting request is sent before it is cancelled, and the test starts over.
+					_ = try? await cancellingValue(of: next)
+					continue
+				} catch is CancellationError {}
+				if isNextTooLarge {
+					await #expect(throws: SMBError.unexpectedResponse) { try await cancellingValue(of: next) }
+					#expect(server.paths == ["first"])
+					#expect(server.openConnectionCount == 0)
+				} else {
+					_ = try await cancellingValue(of: next)
+					#expect(server.paths == ["first", "next"])
+					#expect(server.openConnectionCount == 1)
+				}
+				await connection.close()
+				return
+			}
+			Issue.record("The cancelled request was always sent")
+		}
+
 		/// The server takes only a part and then grants fewer credits than the rest would cost at once.
 		@Test
 		func restOfShortWriteFitsFewerCredits() async throws {
@@ -523,6 +565,16 @@ extension UnitTests {
 			#expect(data == content, sourceLocation: sourceLocation)
 			#expect(server.openPaths.isEmpty, sourceLocation: sourceLocation)
 		}
+	}
+}
+
+private extension SMBSession {
+	/// Runs the closures on the session's actor. After `onStart`, the actor does nothing else before the request was sent or waits for credits. `onReply` runs right after the reply, usually before the requests that get its credits go on.
+	func performObserved(_ request: SMBRequest, onStart: @Sendable () -> Void = {}, onReply: @Sendable () -> Void = {}) async throws -> Data {
+		onStart()
+		let message = try await perform(request)
+		onReply()
+		return message
 	}
 }
 

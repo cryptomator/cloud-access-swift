@@ -499,7 +499,11 @@ final class SMBServerConnection {
 		}
 		let handle = try tree.open(path, options).get()
 		handles.append(handle)
-		return Reply(body: encodeCreation(attributes: handle.node.kind == .link ? 0x420 : shownAttributes(of: handle.node), version: version(of: handle.node), handleID: handle.id))
+		var attributes = handle.node.kind == .link ? 0x420 : shownAttributes(of: handle.node)
+		if options.disposition == .create, configuration.marksNewItemsAsReparsePoints {
+			attributes |= 0x400
+		}
+		return Reply(body: encodeCreation(attributes: attributes, version: version(of: handle.node), handleID: handle.id))
 	}
 
 	private func encodeCreation(attributes: UInt32, version: SMBFileVersion, handleID: UInt64) -> Data {

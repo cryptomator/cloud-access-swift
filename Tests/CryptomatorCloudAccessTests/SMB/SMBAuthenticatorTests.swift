@@ -122,6 +122,20 @@ extension UnitTests {
 			#expect(server.connectionCount == 1)
 		}
 
+		@Test
+		func checkCancelledDuringLoginThrowsCancellationError() async {
+			let server = SMBServerFake()
+			let canceller = TaskCanceller<Void>()
+			server.reactOnce(to: { if case .treeConnect = $0 { true } else { false } }, with: { _ in
+				canceller.cancel()
+				return .proceed
+			})
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: canceller.start { try await verify(share: "share", on: server) }) }
+			#expect(server.connectionCount == 1)
+			#expect(server.openConnectionCount == 0)
+		}
+
 		@Test(arguments: [false, true])
 		func checkCancelledDuringQuestionForSMB1ThrowsCancellationError(isAnswered: Bool) async {
 			var configuration = SMBServerConfiguration()

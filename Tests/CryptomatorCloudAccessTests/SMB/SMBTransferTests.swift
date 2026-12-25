@@ -120,6 +120,22 @@ extension UnitTests {
 			#expect(server.operations.dropLast().last?.step == lastStep)
 		}
 
+		/// The connection ends after the check of the target, so the upload signs in again for its temporary file.
+		@Test
+		func uploadCancelledDuringLoginCreatesNoTemporaryFile() async throws {
+			let provider = try server.makeProvider()
+			let canceller = TaskCanceller<CloudItemMetadata>()
+			server.withTree { _ = $0.addFile("target", "old") }
+			server.dropOnce(at: { $0 == .close("target") }, isApplied: true, beforeReconnect: { _ in canceller.cancel() })
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let upload = canceller.start { [target] in try await provider.uploadFile(from: localURL, to: target, replaceExisting: true) }
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
+
+			#expect(server.connectionCount == 2)
+			#expect(!server.operations.contains { $0.step == .create })
+		}
+
 		@Test
 		func cancelledDownloadClosesFile() async throws {
 			server.withTree { _ = $0.addFile("target", data: Data(count: 600_000)) }

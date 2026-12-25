@@ -114,6 +114,45 @@ extension UnitTests {
 			#expect(server.connectionCount == 0)
 		}
 
+		@Test
+		func folderCreationCancelledDuringLoginCreatesNothing() async throws {
+			let server = SMBServerFake()
+			let provider = try server.makeProvider()
+			let canceller = TaskCanceller<Void>()
+			server.reactOnce(to: { if case .treeConnect = $0 { true } else { false } }, with: { _ in
+				canceller.cancel()
+				return .proceed
+			})
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: canceller.start { try await provider.createFolder(at: CloudPath("/new")) }) }
+
+			withExtendedLifetime(provider) {
+				#expect(server.paths.isEmpty)
+				#expect(server.openConnectionCount == 1)
+			}
+		}
+
+		@Test(arguments: [false, true])
+		func folderCreationCancelledDuringItsRequestIsFinished(isReparsePoint: Bool) async throws {
+			var configuration = SMBServerConfiguration()
+			configuration.marksNewItemsAsReparsePoints = isReparsePoint
+			let server = SMBServerFake(configuration)
+			let provider = try server.makeProvider()
+			let canceller = TaskCanceller<Void>()
+			server.reactOnce(to: { $0 == .createFolder("new") }, with: { _ in
+				canceller.cancel()
+				return .proceed
+			})
+
+			try await cancellingValue(of: canceller.start { try await provider.createFolder(at: CloudPath("/new")) })
+
+			withExtendedLifetime(provider) {
+				#expect(server.paths == ["new\\"])
+				#expect(server.openPaths.isEmpty)
+				#expect(server.openConnectionCount == 1)
+			}
+		}
+
 		@Test(arguments: SMBServerProfile.allCases)
 		func itemBelowFileOrMissingFolderIsNotFound(profile: SMBServerProfile) async throws {
 			let server = SMBServerFake(profile)

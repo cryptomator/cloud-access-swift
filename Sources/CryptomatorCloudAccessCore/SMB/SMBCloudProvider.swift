@@ -178,11 +178,8 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		try await perform("createFolder(at: \(cloudPath.path))") {
 			try cloudPath.checkAsTarget()
 			let path = try SMBPath(cloudPath)
-			try await convertingStatuses(.creating) {
-				try await withoutCancellation {
-					try await self.connection.open(path.value, .folderCreation).close()
-				}
-			}
+			// It needs no `withoutCancellation`, because the single request that creates the folder runs to its reply once it was sent.
+			try await convertingStatuses(.creating) { try await connection.open(path.value, .folderCreation).close() }
 		}
 	}
 

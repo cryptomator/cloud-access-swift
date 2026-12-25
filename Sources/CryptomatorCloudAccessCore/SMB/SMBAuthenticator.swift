@@ -66,6 +66,8 @@ public enum SMBAuthenticator {
 			}
 		}
 		await connection.close()
+		// The login goes on when the task is cancelled, because it runs in a task of its own.
+		try Task.checkCancellation()
 	}
 
 	/// Tries again once on a new connection if the server disconnects the pipe. Samba does that now and then, probably while it still starts the process that answers.

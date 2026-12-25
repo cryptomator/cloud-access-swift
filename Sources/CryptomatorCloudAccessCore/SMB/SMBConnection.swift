@@ -63,7 +63,7 @@ actor SMBConnection {
 		return session
 	}
 
-	/// Opens or creates an item. The caller closes it.
+	/// Opens or creates an item. The caller closes it. It can sign in first, so don't call it in `withoutCancellation` before the commit point.
 	func open(_ path: String, _ options: SMBOpenOptions) async throws -> SMBOpenFile {
 		do {
 			return try await session().open(path, options)
@@ -119,7 +119,8 @@ struct SMBOpenFile: Sendable {
 		self.session = session
 		self.version = created.version
 		self.id = created.fileID
-		guard created.attributes.contains(.reparsePoint) else {
+		// An item that was just created is no link. A further request for it could be cancelled, and the caller would never learn that the item exists.
+		guard created.attributes.contains(.reparsePoint), options.disposition == .open else {
 			self.itemType = created.attributes.itemType(reparseTag: 0)
 			self.isLink = false
 			return

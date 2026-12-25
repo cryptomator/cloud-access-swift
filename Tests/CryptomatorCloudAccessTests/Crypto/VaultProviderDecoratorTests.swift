@@ -315,6 +315,7 @@ extension UnitTests {
 		func fetchItemListForRootDir(format: VaultTestFormat, stacking: Stacking) async throws {
 			let fixture = try format.makeFixture(stacking: stacking)
 			let itemList = try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(!itemList.hasItemLookupFailures)
 			switch stacking {
 			case .plain:
 				#expect(itemList.items.map(\.name).sorted() == ["Directory 1", "File 1", "File 2"])
@@ -335,6 +336,47 @@ extension UnitTests {
 			let fixture = try format.makeFixture(stacking: stacking)
 			let itemList = try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1/Directory 2"), withPageToken: nil)
 			#expect(itemList.items.isEmpty)
+		}
+
+		@Test(arguments: VaultTestFormat.allCases)
+		func fetchItemListReportsFailedNameLookups(format: VaultTestFormat) async throws {
+			let fixture = try format.makeFixture(stacking: .shortening)
+			fixture.provider.downloadHook = Self.failingNameFiles(with: URLError(.timedOut))
+			let itemList = try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(itemList.items.map(\.name).sorted() == ["Directory 1", "File 1", "File 2"])
+			#expect(itemList.hasItemLookupFailures)
+		}
+
+		@Test(arguments: VaultTestFormat.allCases)
+		func fetchItemListWithNameLookupWithoutInternetConnectionThrows(format: VaultTestFormat) async throws {
+			let fixture = try format.makeFixture(stacking: .shortening)
+			fixture.provider.downloadHook = Self.failingNameFiles(with: CloudProviderError.noInternetConnection)
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
+		}
+
+		@Test(arguments: VaultTestFormat.allCases)
+		func fetchItemListWithOnlyFailedNameLookupsThrows(format: VaultTestFormat) async throws {
+			let fixture = try format.makeFixture(stacking: .shortening)
+			fixture.provider.downloadHook = Self.failingNameFiles(with: URLError(.timedOut))
+			await #expect(throws: URLError(.timedOut)) { try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/Directory 3 (Long)"), withPageToken: nil) }
+		}
+
+		/// `itemNotFound` would report the folder as missing.
+		@Test(arguments: VaultTestFormat.allCases)
+		func fetchItemListWithOnlyMissingNameFilesIsEmpty(format: VaultTestFormat) async throws {
+			let fixture = try format.makeFixture(stacking: .shortening)
+			fixture.provider.downloadHook = Self.failingNameFiles(with: CloudProviderError.itemNotFound)
+			let itemList = try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/Directory 3 (Long)"), withPageToken: nil)
+			#expect(itemList.items.isEmpty)
+			#expect(itemList.hasItemLookupFailures)
+		}
+
+		private static func failingNameFiles(with error: any Error) -> @Sendable (CloudPath) throws -> Void {
+			return { cloudPath in
+				if cloudPath.lastPathComponent == "name.c9s" || cloudPath.path.hasUTF8Prefix("pathToVault/m/") {
+					throw error
+				}
+			}
 		}
 
 		@Test(arguments: VaultTestFormat.allCases)

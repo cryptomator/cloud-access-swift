@@ -23,6 +23,15 @@ extension UnitTests {
 			#expect(cloudItemList.items.contains(where: { $0.name == "d" }))
 			#expect(cloudItemList.items.contains(where: { $0.name == "e" }))
 			#expect(cloudItemList.items.contains(where: { $0.name == "f" }))
+			#expect(!cloudItemList.hasItemLookupFailures)
+		}
+
+		@Test(arguments: ["0", "1", "2"])
+		func fetchItemListExhaustivelyReportsItemLookupFailureOfAnyPage(page: String) async throws {
+			let provider = ConvenienceCloudProviderMock(pageWithItemLookupFailure: page)
+			let cloudItemList = try await provider.fetchItemListExhaustively(forFolderAt: CloudPath("/"))
+			#expect(cloudItemList.items.count == 6)
+			#expect(cloudItemList.hasItemLookupFailures)
 		}
 
 		@Test
@@ -135,9 +144,11 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 		]
 	]
 	private let folderCreationError: (any Error)?
+	private let pageWithItemLookupFailure: String?
 
-	init(folderCreationError: (any Error)? = nil) {
+	init(folderCreationError: (any Error)? = nil, pageWithItemLookupFailure: String? = nil) {
 		self.folderCreationError = folderCreationError
+		self.pageWithItemLookupFailure = pageWithItemLookupFailure
 	}
 
 	@concurrent
@@ -158,11 +169,11 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 	func fetchItemList(forFolderAt cloudPath: CloudPath, withPageToken pageToken: String?) async throws -> CloudItemList {
 		switch pageToken {
 		case nil:
-			return CloudItemList(items: pages["0"]!, nextPageToken: "1")
+			return CloudItemList(items: pages["0"]!, nextPageToken: "1", hasItemLookupFailures: pageWithItemLookupFailure == "0")
 		case "1":
-			return CloudItemList(items: pages["1"]!, nextPageToken: "2")
+			return CloudItemList(items: pages["1"]!, nextPageToken: "2", hasItemLookupFailures: pageWithItemLookupFailure == "1")
 		case "2":
-			return CloudItemList(items: pages["2"]!, nextPageToken: nil)
+			return CloudItemList(items: pages["2"]!, nextPageToken: nil, hasItemLookupFailures: pageWithItemLookupFailure == "2")
 		default:
 			throw CloudProviderError.noInternetConnection
 		}

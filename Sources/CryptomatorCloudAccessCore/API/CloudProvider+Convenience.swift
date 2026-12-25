@@ -10,7 +10,7 @@ import Foundation
 
 public extension CloudProvider {
 	/**
-	 Convenience wrapper for `fetchItemList()` that returns a complete item list.
+	 Convenience wrapper for `fetchItemList()` that returns the items of all pages in one list. The list's `hasItemLookupFailures` is `true` if it is `true` for any page.
 	 */
 	@concurrent
 	func fetchItemListExhaustively(forFolderAt cloudPath: CloudPath, appendTo itemList: CloudItemList = CloudItemList(items: [])) async throws -> CloudItemList {

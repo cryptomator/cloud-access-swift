@@ -250,7 +250,9 @@ enum AESCCM {
 	private static func tag(of data: Data, length tagLength: Int, key: Data, nonce: Data, authenticating associatedData: Data) -> Data {
 		precondition((7 ... 13).contains(nonce.count) && (1 ..< 0xFF00).contains(associatedData.count))
 		let lengthFieldLength = 15 - nonce.count
-		var firstBlock = Data([UInt8(0x40 + (tagLength - 2) / 2 * 8 + lengthFieldLength - 1)])
+		// Swift 6.2.0 can't type-check this inside the array literal in reasonable time.
+		let flags = 0x40 + (tagLength - 2) / 2 * 8 + lengthFieldLength - 1
+		var firstBlock = Data([UInt8(flags)])
 		firstBlock.append(nonce)
 		firstBlock.append(contentsOf: (0 ..< lengthFieldLength).reversed().map { UInt8(truncatingIfNeeded: $0 < 8 ? data.count >> ($0 * 8) : 0) })
 		var mac = CBCMAC(key: key)

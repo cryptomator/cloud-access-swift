@@ -7,7 +7,7 @@
 
 This library defines the cloud access API used by Cryptomator for iOS. Every cloud is accessed through one protocol, `CloudProvider`, and a vault provider on top of any of them gives a cleartext view of a Cryptomator vault stored there.
 
-Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft Graph), pCloud, S3, WebDAV, and the local file system, which includes iCloud Drive.
+Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft Graph), pCloud, S3, WebDAV, SMB, and the local file system, which includes iCloud Drive.
 
 ## Requirements
 
@@ -60,10 +60,10 @@ Every provider conforms to `CloudProvider`, whose methods fetch metadata and lis
 A network provider is created in three steps:
 
 1. Create the setup, if the provider has one, once per process, e.g., in the app delegate and in each extension. Pass equal values in every process. The library keeps no global configuration, so pass the setup wherever a credential or a login is created.
-2. Sign in, or create the credential. Persist what re-creates it: the `userID` of a Box, Dropbox, Google Drive or pCloud credential, the `identifier` and type of a Microsoft Graph credential, or the S3 or WebDAV credential itself, which holds a secret.
-3. Create the provider with its `init(credential:)`. To run downloads and uploads on a background URL session, e.g., in a File Provider extension, use `withBackgroundSession(credential:sessionIdentifier:sharedContainerIdentifier:)` instead. Its other requests still run on a foreground session.
+2. Sign in, or create the credential. Persist what re-creates it: the `userID` of a Box, Dropbox, Google Drive or pCloud credential, the `identifier` and type of a Microsoft Graph credential, or the S3, WebDAV or SMB credential itself, which holds a secret.
+3. Create the provider with its `init(credential:)`. To run downloads and uploads on a background URL session, e.g., in a File Provider extension, use `withBackgroundSession(credential:sessionIdentifier:sharedContainerIdentifier:)` instead. Its other requests still run on a foreground session. The SMB provider has no such variant, so its transfers run only while the process does.
 
-Keep one provider per account for the life of the process, because each provider caches what it has looked up. A listing returns one page at a time. In a File Provider extension, pass a `maxPageSize` such as 500 to stay within the extension's memory limit, and return each page as it arrives. To sign out, call the credential's `deauthenticate()`.
+Keep one provider per account for the life of the process, because each provider caches what it has looked up. A listing returns one page at a time. In a File Provider extension, pass a `maxPageSize` such as 500 to stay within the extension's memory limit, and return each page as it arrives. To sign out of Box, Dropbox, Google Drive, Microsoft Graph or pCloud, call the credential's `deauthenticate()`.
 
 | Cloud | Credential | Notes |
 | --- | --- | --- |
@@ -74,6 +74,7 @@ Keep one provider per account for the life of the process, because each provider
 | pCloud | `PCloudAuthenticator.authenticate(from:setup:)` with a `PCloudSetup` | |
 | S3 | `S3Credential`, checked with `S3Authenticator.verifyCredential(_:)` | Persist the credential that the check returns. It can carry a corrected region or addressing style. |
 | WebDAV | `WebDAVCredential`, checked with `WebDAVAuthenticator.verifyCredential(_:)` | To trust a self-signed server, pass the `data` of the certificate that `TLSCertificateValidator` fetches as `allowedCertificate`. |
+| SMB | `SMBCredential`, checked with `SMBAuthenticator.verifyCredential(_:)` | Names one share, which the user types or picks from `SMBAuthenticator.listShares(host:port:username:password:domain:)`. Declare `NSLocalNetworkUsageDescription`, because iOS asks the user before an app reaches a server in the local network. |
 | Local file system | None: `LocalFileSystemProvider(rootURL:)` | Also reaches iCloud Drive. |
 
 ### OAuth Persistence

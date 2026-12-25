@@ -132,16 +132,14 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		}
 	}
 
-	/// Deletes the `.c9s` of a shortened name to its end even if the task is cancelled, because a provider that deletes a folder item by item could otherwise stop after `name.c9s`, and a `.c9s` without a name can't be listed.
+	/// Deletes the `.c9s` of a shortened name to its end even if the task is cancelled, because a provider that deletes a folder item by item could otherwise leave a `.c9s` without content, which isn't listed but keeps its name taken.
 	@concurrent
 	func deleteFile(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
 			try await withoutCancellation {
-				try await self.restoringNameFile(of: c9sDir) {
-					try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
-				}
+				try await self.deleteC9SFolder(c9sDir)
 			}
 		} else {
 			try await delegate.deleteFile(at: shortened.cloudPath)
@@ -153,9 +151,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
-			try await restoringNameFile(of: c9sDir) {
-				try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
-			}
+			try await deleteC9SFolder(c9sDir)
 		} else {
 			try await delegate.deleteFolder(at: shortened.cloudPath)
 		}
@@ -322,6 +318,17 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 	private func createC9SFolderAndUploadNameFile(_ c9sDir: C9SDir) async throws {
 		try await delegate.createFolder(at: c9sDir.cloudPath)
 		try await uploadNameFile(c9sDir)
+	}
+
+	/// Deletes the `.c9s` with its name file last, if the provider deletes the items one by one.
+	private func deleteC9SFolder(_ c9sDir: C9SDir) async throws {
+		try await restoringNameFile(of: c9sDir) {
+			if let delegate = delegate as? ItemwiseFolderDeleting {
+				try await delegate.deleteFolder(at: c9sDir.cloudPath, deletingLast: C9RFileName.name)
+			} else {
+				try await delegate.deleteFolder(at: c9sDir.cloudPath)
+			}
+		}
 	}
 
 	/// Runs a delete or move of a `.c9s` and, if it left leftovers, restores its name file.

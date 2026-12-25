@@ -42,6 +42,8 @@ extension IntegrationProvider {
 			return try S3CloudProvider(credential: IntegrationTestSecrets.s3Credential, maxPageSize: maxPageSize)
 		case .webDAV:
 			return try WebDAVCloudProvider(credential: IntegrationTestSecrets.webDAVCredential, maxPageSize: maxPageSize)
+		case .smb:
+			return try SMBCloudProvider(credential: IntegrationTestSecrets.smbCredential, maxPageSize: maxPageSize)
 		case .localFileSystem:
 			try FileManager.default.createDirectory(at: IntegrationProvider.localFileSystemRootURL, withIntermediateDirectories: true)
 			return try LocalFileSystemProvider(rootURL: IntegrationProvider.localFileSystemRootURL, maxPageSize: maxPageSize)
@@ -71,6 +73,8 @@ extension IntegrationProvider {
 			let credential = try IntegrationTestSecrets.webDAVCredential
 			let invalidCredential = WebDAVCredential(baseURL: credential.baseURL, username: credential.username, password: credential.password + "Foo", allowedCertificate: credential.allowedCertificate)
 			return try WebDAVCloudProvider(credential: invalidCredential)
+		case .smb:
+			return try SMBCloudProvider(credential: IntegrationTestSecrets.smbCredential.withWrongPassword())
 		case .localFileSystem:
 			preconditionFailure("The local file system has no credential")
 		}

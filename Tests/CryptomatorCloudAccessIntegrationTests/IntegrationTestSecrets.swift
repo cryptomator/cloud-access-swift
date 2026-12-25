@@ -14,6 +14,7 @@ enum IntegrationTestSecretsError: Error, Equatable {
 	case unsupportedLine(Int)
 	case missingValue(String)
 	case invalidURL(String)
+	case invalidPort(String)
 }
 
 /// The secrets in `.integration-test-secrets.sh` in the repository's root, read when a test first needs one. The tests run on the simulator of the machine that built them, so they find the file through the path of this source file.
@@ -96,6 +97,22 @@ enum IntegrationTestSecrets {
 		get throws {
 			return try WebDAVCredential(baseURL: url(for: "WEBDAV_BASE_URL"), username: value(for: "WEBDAV_USERNAME"), password: value(for: "WEBDAV_PASSWORD"), allowedCertificate: nil)
 		}
+	}
+
+	static var smbCredential: SMBCredential {
+		get throws { try smbCredential(share: value(for: "SMB_SHARE")) }
+	}
+
+	/// The access to a share of the same server that requires encryption.
+	static var smbEncryptedCredential: SMBCredential {
+		get throws { try smbCredential(share: value(for: "SMB_ENCRYPTED_SHARE")) }
+	}
+
+	private static func smbCredential(share: String) throws -> SMBCredential {
+		guard let port = try UInt16(value(for: "SMB_PORT")) else {
+			throw IntegrationTestSecretsError.invalidPort("SMB_PORT")
+		}
+		return try SMBCredential(host: value(for: "SMB_HOST"), port: port, share: share, username: value(for: "SMB_USERNAME"), password: value(for: "SMB_PASSWORD"))
 	}
 
 	private static let values = Result {

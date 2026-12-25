@@ -147,12 +147,7 @@ extension UnitTests {
 			let waiting = TCPConnection.ConnectEvent.state(.waiting(.posix(.ENETDOWN)), isLocalNetworkDenied: false)
 
 			try await TCPConnection.waitUntilReady(makeEvents([waiting, .state(.ready, isLocalNetworkDenied: false)]))
-			await #expect {
-				try await TCPConnection.waitUntilReady(makeEvents([waiting, .deadline, .state(.ready, isLocalNetworkDenied: false)]))
-			} throws: { error in
-				guard case TCPConnectionError.timedOut = error else { return false }
-				return true
-			}
+			await expectConnectionError(where: { if case .timedOut = $0 { true } else { false } }, from: { try await TCPConnection.waitUntilReady(makeEvents([waiting, .deadline, .state(.ready, isLocalNetworkDenied: false)])) })
 		}
 
 		@Test(arguments: [(NWError.posix(.ECONNREFUSED), true), (.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied)), false)])
@@ -181,22 +176,19 @@ extension UnitTests {
 			}
 		}
 
-		private func expectClosedByPeer(sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async {
-			await #expect(sourceLocation: sourceLocation) {
-				_ = try await operation()
-			} throws: { error in
-				guard case TCPConnectionError.closedByPeer = error else { return false }
-				return true
+		private func expectConnectionError(where isExpected: (TCPConnectionError) -> Bool, sourceLocation: SourceLocation = #_sourceLocation, from operation: () async throws -> some Any) async {
+			guard let error = await #expect(throws: TCPConnectionError.self, sourceLocation: sourceLocation, performing: { _ = try await operation() }) else {
+				return
 			}
+			#expect(isExpected(error), "\(error)", sourceLocation: sourceLocation)
+		}
+
+		private func expectClosedByPeer(sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async {
+			await expectConnectionError(where: { if case .closedByPeer = $0 { true } else { false } }, sourceLocation: sourceLocation, from: operation)
 		}
 
 		private func expectUnreachable(sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async {
-			await #expect(sourceLocation: sourceLocation) {
-				_ = try await operation()
-			} throws: { error in
-				guard case TCPConnectionError.unreachable = error else { return false }
-				return true
-			}
+			await expectConnectionError(where: { if case .unreachable = $0 { true } else { false } }, sourceLocation: sourceLocation, from: operation)
 		}
 	}
 }

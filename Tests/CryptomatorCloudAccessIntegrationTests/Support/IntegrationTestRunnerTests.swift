@@ -187,7 +187,8 @@ extension IntegrationTests {
 				S3Error(statusCode: 502),
 				PCloudError.unexpectedHTTPStatusCode(code: 503),
 				PCloudError.apiError(code: 4000, message: nil),
-				PCloudError.apiError(code: 5000, message: nil)
+				PCloudError.apiError(code: 5000, message: nil),
+				SMBConnectionLostError(underlyingError: TCPConnectionError.closedByPeer, isTimeLimit: false, wasSent: true, phase: .ready)
 			]
 			for error in errors {
 				#expect(isTransientIntegrationError(error), "\(error)")
@@ -211,7 +212,9 @@ extension IntegrationTests {
 				OAuthTokenEndpointError.unsuccessfulResponse(statusCode: 400, error: "invalid_request", errorDescription: nil),
 				S3Error(statusCode: 404, code: "NoSuchBucket"),
 				S3Error(statusCode: 400, code: "InvalidArgument"),
-				PCloudError.apiError(code: 2009, message: nil)
+				PCloudError.apiError(code: 2009, message: nil),
+				SMBError.status(SMBStatus.accessDenied.rawValue),
+				SMBError.signatureMismatch
 			]
 			for error in errors {
 				#expect(!isTransientIntegrationError(error), "\(error)")

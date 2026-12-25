@@ -66,8 +66,13 @@ private func isTransientSwiftError(_ error: Error) -> Bool? {
 	case let error as S3Error:
 		return S3Error.isTransient(code: error.code) || isTransientHTTPStatusCode(error.statusCode)
 	default:
-		return (error as? PCloudError).map(isTransientPCloudError)
+		return (error as? PCloudError).map(isTransientPCloudError) ?? isTransientSMBError(error)
 	}
+}
+
+/// Returns `nil` for an error that isn't one of SMB. A status that ends the session arrives as a lost connection.
+private func isTransientSMBError(_ error: Error) -> Bool? {
+	return error is SMBConnectionLostError ? true : (error as? SMBError).map { _ in false }
 }
 
 private func isTransientPCloudError(_ error: PCloudError) -> Bool {

@@ -33,6 +33,12 @@ export S3_REGION=...
 export WEBDAV_BASE_URL=...
 export WEBDAV_USERNAME=...
 export WEBDAV_PASSWORD=...
+export SMB_HOST=...
+export SMB_PORT=...
+export SMB_SHARE=...
+export SMB_ENCRYPTED_SHARE=...
+export SMB_USERNAME=...
+export SMB_PASSWORD=...
 ```
 
 The tests read this file when they run, so a build needs no secrets and a changed secret needs no rebuild. They don't run the file as a script but read only its `export KEY=value` lines, skipping empty lines and lines starting with `#`. A line whose value a shell would expand, unescape or split (a `$`, a backslash, an unquoted space or `~`) fails every test that needs a secret, and the error names the line's number. Put a value in single quotes if it holds anything but letters, digits and `_./:+=@%,-`.
@@ -127,6 +133,12 @@ The SharePoint tests authenticate as an app of the test tenant with the client c
 
 To get the access token and API host name for pCloud, sign in once in a debug build of the iOS app whose `PCloudSetup` gets a storage like the one in the Google Drive section. Make the storage print the `accessToken` of the saved JSON as `PCLOUD_ACCESS_TOKEN` and its `apiHost` as `PCLOUD_HTTP_API_HOST_NAME`.
 
+#### SMB
+
+The SMB tests need a Samba server with two shares of the same folder, of which `SMB_ENCRYPTED_SHARE` requires encryption (`server smb encrypt = required`). It must offer SMB 2.0.2 to 3.1.1 and must not lock the account after wrong passwords, because the tests send some.
+
+CI starts such a server itself with `Scripts/start-samba-test-server.sh`, which needs Homebrew's `samba`. It serves a temporary folder and appends the variables to `.integration-test-secrets.sh`, so CI has no secrets for SMB. The script is made for a machine that is discarded after the job: the server keeps running. To test locally, run it in a virtual machine, pass the address under which the tests reach that machine as `SMB_HOST`, and copy the lines that it appends into your own secrets file. The conformance tests also run against the file sharing of macOS, but `SMBTests` doesn't, because that server offers no SMB 3.1.1 and replaces a file that is open.
+
 ## Running the Tests
 
 The tests are Swift Testing suites that run in parallel in one process, so the tests of a provider share its credentials and fixtures. A backend is a provider combined with a vault format (`plain`, `vf6`, `vf8`) and is named by a token like `pcloud-vf8`. The conformance tests in `CloudProviderConformanceTests.swift` run once per selected backend.
@@ -153,7 +165,7 @@ A conformance test takes `IntegrationBackend.selected` as its arguments, or a su
 
 - The read-only tree at `context.treeRoot` (`test 0…4.txt` and `testFolder` with `EmptySubfolder` and `test 0…4.txt`) is built once per backend and read by all of its tests in parallel, so it must not be changed.
 - A test that changes anything works in a folder of its own from `context.makeSandbox()` and creates its items with `createPrerequisiteFolder(at:)` and `uploadPrerequisite(_:to:)`, which wait until the item is visible. `sandboxPath()` returns a unique path without creating anything.
-- Remote calls come before the expectations, because a retried test keeps the issues it recorded. For the same reason, expected errors go through `expectCloudProviderError(_:sourceLocation:_:)`, which rethrows a transient error instead of recording it. Use `eventually(on:_:)` to wait out the visibility lag after a change.
+- Remote calls come before the expectations, because a retried test keeps the issues it recorded. For the same reason, expected errors go through `expectCloudProviderError(_:sourceLocation:_:)` or, for any other error type, `expectError(_:sourceLocation:_:)`, which rethrow a transient error instead of recording it. Use `eventually(on:_:)` to wait out the visibility lag after a change.
 
 A test that has to cross an upload threshold or a chunk boundary lowers that threshold or chunk length through the provider's internal init parameter, as far as the cloud allows, instead of transferring files of the default size. The permit budget (see Retries) includes the transfer, which a slow uplink can't finish for files of several MiB.
 
@@ -161,7 +173,7 @@ The conformance tests check only what `CloudProvider` promises. Behavior that th
 
 Record issues only inside a test's body. An issue that the run's teardown or a shared fixture build records counts against no test or against the wrong one (see [Issues Outside a Test](../../Scripts/integration-tests/README.md#issues-outside-a-test)).
 
-To add a provider, add a case to `IntegrationProvider` and create its providers in `IntegrationProvider+Factory.swift`. Read its secrets through `IntegrationTestSecrets`, add them to the sample above, and add each to the `env` of the step in `.github/workflows/build.yml` that writes the secrets file, with the prefix `SECRET_`.
+To add a provider, add a case to `IntegrationProvider` and create its providers in `IntegrationProvider+Factory.swift`. Read its secrets through `IntegrationTestSecrets`, add them to the sample above, and add each to the `env` of the step in `.github/workflows/build.yml` that writes the secrets file, with the prefix `SECRET_`. A provider whose server CI starts itself (SMB) needs none there.
 
 ## Retries
 

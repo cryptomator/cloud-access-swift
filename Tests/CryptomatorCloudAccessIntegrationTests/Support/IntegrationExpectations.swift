@@ -11,12 +11,17 @@ import CryptomatorCloudAccessTestSupport
 import Foundation
 import Testing
 
+/// `expectError(_:sourceLocation:_:)` for a `CloudProviderError`, which a test can then write without its type, e.g., `.unauthorized`.
+func expectCloudProviderError(_ expected: CloudProviderError, sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async throws {
+	try await expectError(expected, sourceLocation: sourceLocation, operation)
+}
+
 /**
  Expects the operation to throw the given error.
 
  A transient error is rethrown instead of recorded, so that the test runner retries the test.
  */
-func expectCloudProviderError(_ expected: CloudProviderError, sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async throws {
+func expectError<ExpectedError: Error & Equatable>(_ expected: ExpectedError, sourceLocation: SourceLocation = #_sourceLocation, _ operation: () async throws -> some Any) async throws {
 	do {
 		_ = try await operation()
 		Issue.record("Expected \(expected), but nothing was thrown", sourceLocation: sourceLocation)
@@ -24,7 +29,7 @@ func expectCloudProviderError(_ expected: CloudProviderError, sourceLocation: So
 		if isTransientIntegrationError(error) {
 			throw error
 		}
-		#expect((error as? CloudProviderError) == expected, "Expected \(expected), but \(error) was thrown", sourceLocation: sourceLocation)
+		#expect((error as? ExpectedError) == expected, "Expected \(expected), but \(error) was thrown", sourceLocation: sourceLocation)
 	}
 }
 

@@ -18,6 +18,7 @@ enum IntegrationProvider: String, CaseIterable, Codable, Sendable {
 	case pCloud = "pcloud"
 	case s3
 	case webDAV = "webdav"
+	case smb
 	case localFileSystem = "localfilesystem"
 
 	/// How many test attempts and fixture build steps may talk to this provider's account at the same time.
@@ -26,7 +27,7 @@ enum IntegrationProvider: String, CaseIterable, Codable, Sendable {
 		case .dropbox, .pCloud:
 			// Dropbox contends for write locks, pCloud times out under load
 			return 2
-		case .localFileSystem:
+		case .smb, .localFileSystem:
 			return 8
 		default:
 			return 4

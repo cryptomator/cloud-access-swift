@@ -225,6 +225,13 @@ jobs:
           SECRET_WEBDAV_BASE_URL: ${{ secrets.WEBDAV_BASE_URL }}
           SECRET_WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME }}
           SECRET_WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
+      - name: Start SMB test server
+        if: ${{ !inputs.backends || contains(inputs.backends, 'smb') }}
+        # Without the server, only the SMB tests fail.
+        continue-on-error: true
+        run: |
+          brew install samba
+          ./Scripts/start-samba-test-server.sh
       - name: Run integration tests
         run: |
           # A missing list means that the previous attempt didn't finish its main pass, and --only rejects an empty one, so either way everything runs.

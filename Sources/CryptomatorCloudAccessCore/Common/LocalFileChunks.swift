@@ -24,13 +24,13 @@ struct LocalFileChunk {
  It reads through one file handle, so it is used within one task.
  */
 final class LocalFileChunks {
+	private let localFile: LocalUploadFile
 	private let fileHandle: FileHandle
-	private let size: Int64
 
 	/// Opens the file for reading.
 	init(_ localFile: LocalUploadFile) throws {
+		self.localFile = localFile
 		self.fileHandle = try FileHandle(forReadingFrom: localFile.url)
-		self.size = localFile.size
 	}
 
 	deinit {
@@ -47,24 +47,12 @@ final class LocalFileChunks {
 	 - Throws: `CloudProviderError.uploadSourceSizeMismatch` if the file holds fewer bytes than the chunk needs, or if its length differs from the measured size once the chunk was copied. No temporary file is left behind then.
 	 */
 	func chunk(at offset: Int64, maxLength: Int64, onBytes: (Data) -> Void = { _ in }) throws -> LocalFileChunk {
-		precondition(maxLength > 0 && ((0 ..< size).contains(offset) || offset == 0))
-		let length = min(maxLength, size - offset)
-		try fileHandle.seek(toOffset: UInt64(offset))
-		var copiedLength: Int64 = 0
+		precondition(maxLength > 0 && ((0 ..< localFile.size).contains(offset) || offset == 0))
+		let length = min(maxLength, localFile.size - offset)
 		let url = try HTTPClientSupport.writeTemporaryFile { chunkHandle in
-			while copiedLength < length {
-				let readLength = try fileHandle.readChunk(upToCount: Int(min(Int64(HTTPClientSupport.temporaryFileBufferLength), length - copiedLength))) { data in
-					try chunkHandle.write(contentsOf: data)
-					onBytes(data)
-				}
-				guard readLength > 0 else {
-					break
-				}
-				copiedLength += Int64(readLength)
-			}
-			// The next chunk seeks to its own offset, so moving to the end is harmless.
-			guard copiedLength == length, try fileHandle.seekToEnd() == UInt64(size) else {
-				throw CloudProviderError.uploadSourceSizeMismatch
+			try localFile.readRange(at: offset, length: length, from: fileHandle, bufferLength: HTTPClientSupport.temporaryFileBufferLength) { data in
+				try chunkHandle.write(contentsOf: data)
+				onBytes(data)
 			}
 		}
 		return LocalFileChunk(url: url, length: length)

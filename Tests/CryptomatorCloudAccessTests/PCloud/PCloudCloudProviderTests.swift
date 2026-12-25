@@ -745,6 +745,7 @@ extension UnitTests {
 			let overwritten = TestSignal("file overwrote the folder of its name")
 			let replaced = DispatchSemaphore(value: 0)
 			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				// The listing writes an item to the identifier cache before it saves it here, so by the third save the file `x` has overwritten the folder `x`.
 				guard count == 3 else {
 					return
 				}
@@ -1072,42 +1073,5 @@ private final class PausingTokenSource: PCloudTokenSource {
 			}
 		}
 		return try PCloudCredential.stubTokenSource.login()
-	}
-}
-
-/// Forwards to a cache, and runs a hook with the element's 1-based number before saving it. By then the listing has written the element's item to the identifier cache.
-private final class SaveCountingDirectoryContentCache: DirectoryContentCache {
-	let cache: DirectoryContentDBCache
-	private let saves = OSAllocatedUnfairLock(initialState: 0)
-	private let onSave: @Sendable (_ count: Int) -> Void
-
-	var saveCount: Int {
-		return saves.withLock { $0 }
-	}
-
-	init(cache: DirectoryContentDBCache, onSave: @escaping @Sendable (_ count: Int) -> Void) {
-		self.cache = cache
-		self.onSave = onSave
-	}
-
-	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
-		let count = saves.withLock {
-			$0 += 1
-			return $0
-		}
-		onSave(count)
-		try cache.save(element, in: snapshot, index: index)
-	}
-
-	func discard(_ snapshot: DirectoryContentSnapshot) throws {
-		try cache.discard(snapshot)
-	}
-
-	func publish(_ snapshot: DirectoryContentSnapshot) throws -> CloudItemList {
-		return try cache.publish(snapshot)
-	}
-
-	func getPage(for folderPath: CloudPath, pageToken: String) throws -> CloudItemList {
-		return try cache.getPage(for: folderPath, pageToken: pageToken)
 	}
 }

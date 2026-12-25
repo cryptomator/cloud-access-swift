@@ -129,10 +129,25 @@ extension UnitTests {
 			FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil)
 			let hiddenFileURL = tmpDirURL.appending(component: ".hiddenFile", directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: hiddenFileURL.path, contents: nil, attributes: nil)
+			var flaggedFileURL = try makeLocalFile(in: tmpDirURL, named: "flaggedFile", content: "")
+			var resourceValues = URLResourceValues()
+			resourceValues.isHidden = true
+			try flaggedFileURL.setResourceValues(resourceValues)
 			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
 			let items = itemList.items.sorted { $0.name < $1.name }
 			#expect(items.map(\.name) == ["dir", "file"])
 			#expect(items.map(\.cloudPath) == [CloudPath("/dir"), CloudPath("/file")])
+		}
+
+		@Test
+		func fetchItemListKeepsSpecialCharactersOfNames() async throws {
+			let names = Set(["a\nb", "a\r\nb", "a\u{2028}b", "e\u{301}", "%20", "a:b", "🔐"])
+			for name in names {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(Set(itemList.items.map(\.name)) == names)
+			#expect(itemList.items.count == names.count)
 		}
 
 		@Test
@@ -697,6 +712,76 @@ extension UnitTests {
 			recorder.isOperationFinished = { true }
 
 			try assertDirectoryContentCacheIsEmpty(provider.cache)
+		}
+
+		@Test
+		func fetchItemListWithCancellationDuringFillStopsAtNextChild() async throws {
+			for name in ["file 0", "file 1", "file 2"] {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			let temporaryFiles = try uuidNamedTemporaryFiles()
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { _ in
+				withUnsafeCurrentTask { $0?.cancel() }
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let listing = Task {
+				try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
+
+			#expect(cache.saveCount == 1)
+			try assertDirectoryContentCacheIsEmpty(cache.cache)
+			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
+		}
+
+		/// The listing saves the first item only after it enumerated the whole folder, so the memory at that save includes every child that the listing keeps in memory. An array of the names would already take more than the bytes of their suffixes.
+		@Test
+		func fetchItemListKeepsNoChildrenInMemory() async throws {
+			let fileCount = 5000
+			let nameSuffix = String(repeating: "x", count: 240)
+			for index in 0 ..< fileCount {
+				FileManager.default.createFile(atPath: tmpDirURL.appending(component: "\(index)\(nameSuffix)", directoryHint: .notDirectory).path, contents: nil)
+			}
+			let footprintAtFirstSave = OSAllocatedUnfairLock<Int?>(initialState: nil)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: 1)) { _ in
+				let footprint = try? memoryFootprint()
+				footprintAtFirstSave.withLock { $0 = footprint }
+				withUnsafeCurrentTask { $0?.cancel() }
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let footprintBefore = try memoryFootprint()
+			let listing = Task {
+				try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
+
+			let growth = try #require(footprintAtFirstSave.withLock { $0 }) - footprintBefore
+			#expect(growth < fileCount * nameSuffix.utf8.count)
+		}
+
+		/// The listing suspends for no hidden item, so the memory that they leave behind adds up until the access to the folder is stopped.
+		@Test
+		func fetchItemListKeepsNoMemoryOfHiddenItems() async throws {
+			let fileCount = 5000
+			for index in 0 ..< fileCount {
+				FileManager.default.createFile(atPath: tmpDirURL.appending(component: ".\(index)", directoryHint: .notDirectory).path, contents: nil)
+			}
+			let recorder = SecurityScopedAccessRecorder()
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: recorder.securityScopedAccess)
+			let footprintAfterFill = OSAllocatedUnfairLock<Int?>(initialState: nil)
+			recorder.isOperationFinished = {
+				let footprint = try? memoryFootprint()
+				footprintAfterFill.withLock { $0 = footprint }
+				return true
+			}
+			let footprintBefore = try memoryFootprint()
+
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			recorder.isOperationFinished = { true }
+
+			#expect(itemList.items.isEmpty)
+			let growth = try #require(footprintAfterFill.withLock { $0 }) - footprintBefore
+			#expect(growth < fileCount * 1024)
 		}
 
 		@Test

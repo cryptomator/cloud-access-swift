@@ -242,7 +242,7 @@ func expectFileNotKeptInMemory(in directoryURL: URL, sourceLocation: SourceLocat
 }
 
 /// Returns the memory of this process that iOS counts against its limit.
-private func memoryFootprint() throws -> Int {
+func memoryFootprint() throws -> Int {
 	var info = task_vm_info_data_t()
 	var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
 	let result = withUnsafeMutablePointer(to: &info) { pointer in

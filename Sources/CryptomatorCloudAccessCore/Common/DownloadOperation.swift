@@ -8,7 +8,7 @@
 
 import Foundation
 
-enum DownloadOperation {
+package enum DownloadOperation {
 	/**
 	 Downloads into a staging file and creates the destination only after the transfer and its metadata succeeded.
 
@@ -18,7 +18,7 @@ enum DownloadOperation {
 	 - Returns: The name, cloud path, last modified date and alias marker that `transfer` returned, along with the size of the downloaded file.
 	 - Throws: `CancellationError` if the task was cancelled before the destination is created, and `CloudProviderError.itemAlreadyExists` if an item already exists at `destination` by then.
 	 */
-	static func download(to destination: URL, transfer: (URL) async throws -> CloudItemMetadata) async throws -> CloudItemMetadata {
+	package static func download(to destination: URL, transfer: (URL) async throws -> CloudItemMetadata) async throws -> CloudItemMetadata {
 		let stagingFile = try StagingFile()
 		do {
 			let itemMetadata = try await transfer(stagingFile.url)

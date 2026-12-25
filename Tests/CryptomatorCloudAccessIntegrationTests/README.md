@@ -1,6 +1,6 @@
 # Integration Tests
 
-Test the individual `CloudProvider` implementations against the live API of the respective cloud.
+Test the individual `CloudProvider` implementations against the live API of the respective cloud. The SFTP tests run against servers that a script starts (see [SFTP](#sftp)).
 
 ## Secrets
 
@@ -39,13 +39,15 @@ export SMB_SHARE=...
 export SMB_ENCRYPTED_SHARE=...
 export SMB_USERNAME=...
 export SMB_PASSWORD=...
+# printed by Scripts/start-sftp-test-server.sh
+export SFTP_...=...
 ```
 
 The tests read this file when they run, so a build needs no secrets and a changed secret needs no rebuild. They don't run the file as a script but read only its `export KEY=value` lines, skipping empty lines and lines starting with `#`. A line whose value a shell would expand, unescape or split (a `$`, a backslash, an unquoted space or `~`) fails every test that needs a secret, and the error names the line's number. Put a value in single quotes if it holds anything but letters, digits and `_./:+=@%,-`.
 
 CI writes every value in single quotes, so a secret that CI passes can't hold a single quote.
 
-The tests find the file through the path of their own source, so they have to run on the machine that built them. CI writes the file from its secrets before it runs the tests.
+The tests find the file through the path of their own source, so they have to run on the machine that built them. Before it runs the tests, CI writes the file from its secrets and appends what `Scripts/start-sftp-test-server.sh` prints.
 
 ### How to Get the Secrets
 
@@ -138,6 +140,21 @@ To get the access token and API host name for pCloud, sign in once in a debug bu
 The SMB tests need a Samba server with two shares of the same folder, of which `SMB_ENCRYPTED_SHARE` requires encryption (`server smb encrypt = required`). It must offer SMB 2.0.2 to 3.1.1 and must not lock the account after wrong passwords, because the tests send some.
 
 CI starts such a server itself with `Scripts/start-samba-test-server.sh`, which needs Homebrew's `samba`. It serves a temporary folder and appends the variables to `.integration-test-secrets.sh`, so CI has no secrets for SMB. The script is made for a machine that is discarded after the job: the server keeps running. To test locally, run it in a virtual machine, pass the address under which the tests reach that machine as `SMB_HOST`, and copy the lines that it appends into your own secrets file. The conformance tests also run against the file sharing of macOS, but `SMBTests` doesn't, because that server offers no SMB 3.1.1 and replaces a file that is open.
+
+#### SFTP
+
+The SFTP tests need no account. `Scripts/start-sftp-test-server.sh` starts the servers on the machine that runs it and prints all their secrets, which you append to the secrets file:
+
+```sh
+venv="$(mktemp -d)"
+python3 -m venv "$venv"
+"$venv/bin/pip" install --require-hashes -r Scripts/sftp-test-server/requirements.txt
+Scripts/start-sftp-test-server.sh --with-python "$venv/bin/python3" >> .integration-test-secrets.sh
+```
+
+`Scripts/start-sftp-test-server.sh --stop` ends them and deletes their files. Then remove the lines from the secrets file, because the next start prints new ones. Without `--with-python`, the tests that sign in with a password fail.
+
+The servers give whoever has a printed key or the password access to your user account. They listen only on this machine unless you pass `--listen`. To keep them off your machine, run the script in a macOS virtual machine or on another Mac with `--listen <its address>`, and copy what it prints into the secrets file here.
 
 ## Running the Tests
 

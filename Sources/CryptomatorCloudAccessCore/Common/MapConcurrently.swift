@@ -14,7 +14,7 @@ import Foundation
  - Returns: The values of the operations, in the order of their elements.
  - Throws: The first error that an operation throws, or else `CancellationError` if the task is cancelled before every operation started. Before throwing, cancels the running operations and waits until they finished.
  */
-func mapConcurrently<Element: Sendable, Value: Sendable>(_ elements: [Element], limit: Int, _ operation: @escaping @Sendable (Element) async throws -> Value) async throws -> [Value] {
+package func mapConcurrently<Element: Sendable, Value: Sendable>(_ elements: [Element], limit: Int, _ operation: @escaping @Sendable (Element) async throws -> Value) async throws -> [Value] {
 	return try await withThrowingTaskGroup(of: (Int, Value).self) { group in
 		var values = [Value?](repeating: nil, count: elements.count)
 		for (index, element) in elements.enumerated() {

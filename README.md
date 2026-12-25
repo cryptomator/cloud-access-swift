@@ -7,7 +7,7 @@
 
 This library defines the cloud access API used by Cryptomator for iOS. Every cloud is accessed through one protocol, `CloudProvider`, and a vault provider on top of any of them gives a cleartext view of a Cryptomator vault stored there.
 
-Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft Graph), pCloud, S3, WebDAV, SMB, and the local file system, which includes iCloud Drive.
+Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft Graph), pCloud, S3, WebDAV, SMB, SFTP, and the local file system, which includes iCloud Drive.
 
 ## Requirements
 
@@ -22,10 +22,11 @@ Add the package with [Swift Package Manager](https://swift.org/package-manager/ 
 .package(url: "https://github.com/cryptomator/cloud-access-swift.git", .upToNextMinor(from: "5.3.0"))
 ```
 
-It has two products, and an app that uses both imports both modules:
+It has three products, and an app imports the module of each one that it uses:
 
-- `CryptomatorCloudAccessCore` holds the providers, credentials and vault providers. It's safe to use in app extensions.
+- `CryptomatorCloudAccessCore` holds the vault providers, and all providers and credentials but those of SFTP. It's safe to use in app extensions.
 - `CryptomatorCloudAccess` adds the interactive sign-in of Box, Dropbox, Google Drive, Microsoft Graph and pCloud. It uses API that app extensions can't use, e.g., `UIApplication.shared`, so link it in the app only.
+- `CryptomatorCloudAccessSFTP` adds the SFTP provider. It's safe to use in app extensions. It compiles [libssh2 and OpenSSL](https://github.com/cryptomator/libssh2-swiftpm) from source, which the other two products don't need.
 
 ## Quick Start
 
@@ -60,8 +61,8 @@ Every provider conforms to `CloudProvider`, whose methods fetch metadata and lis
 A network provider is created in three steps:
 
 1. Create the setup, if the provider has one, once per process, e.g., in the app delegate and in each extension. Pass equal values in every process. The library keeps no global configuration, so pass the setup wherever a credential or a login is created.
-2. Sign in, or create the credential. Persist what re-creates it: the `userID` of a Box, Dropbox, Google Drive or pCloud credential, the `identifier` and type of a Microsoft Graph credential, or the S3, WebDAV or SMB credential itself, which holds a secret.
-3. Create the provider with its `init(credential:)`. To run downloads and uploads on a background URL session, e.g., in a File Provider extension, use `withBackgroundSession(credential:sessionIdentifier:sharedContainerIdentifier:)` instead. Its other requests still run on a foreground session. The SMB provider has no such variant, so its transfers run only while the process does.
+2. Sign in, or create the credential. Persist what re-creates it: the `userID` of a Box, Dropbox, Google Drive or pCloud credential, the `identifier` and type of a Microsoft Graph credential, or the S3, WebDAV, SMB or SFTP credential itself, which holds a secret.
+3. Create the provider with its `init(credential:)`. To run downloads and uploads on a background URL session, e.g., in a File Provider extension, use `withBackgroundSession(credential:sessionIdentifier:sharedContainerIdentifier:)` instead. Its other requests still run on a foreground session. The SMB and SFTP providers have no such variant, because they use no URL session. Their transfers run only while the process does.
 
 Keep one provider per account for the life of the process, because each provider caches what it has looked up. A listing returns one page at a time. In a File Provider extension, pass a `maxPageSize` such as 500 to stay within the extension's memory limit, and return each page as it arrives. To sign out of Box, Dropbox, Google Drive, Microsoft Graph or pCloud, call the credential's `deauthenticate()`.
 
@@ -75,6 +76,7 @@ Keep one provider per account for the life of the process, because each provider
 | S3 | `S3Credential`, checked with `S3Authenticator.verifyCredential(_:)` | Persist the credential that the check returns. It can carry a corrected region or addressing style. |
 | WebDAV | `WebDAVCredential`, checked with `WebDAVAuthenticator.verifyCredential(_:)` | To trust a self-signed server, pass the `data` of the certificate that `TLSCertificateValidator` fetches as `allowedCertificate`. |
 | SMB | `SMBCredential`, checked with `SMBAuthenticator.verifyCredential(_:)` | Names one share, which the user types or picks from `SMBAuthenticator.listShares(host:port:username:password:domain:)`. Declare `NSLocalNetworkUsageDescription`, because iOS asks the user before an app reaches a server in the local network. |
+| SFTP | `SFTPCredential`, checked with `SFTPAuthenticator.verifyCredential(_:)` | Get the server's key with `SFTPAuthenticator.fetchHostKey(host:port:)`, let the user confirm its fingerprint, and pass the key as `hostKey`. For servers in the local network, declare `NSLocalNetworkUsageDescription` in the app's `Info.plist`, also if only an extension connects. |
 | Local file system | None: `LocalFileSystemProvider(rootURL:)` | Also reaches iCloud Drive. |
 
 ### OAuth Persistence

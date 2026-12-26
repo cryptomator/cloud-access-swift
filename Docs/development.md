@@ -27,7 +27,7 @@ CI fails on any compiler warning in the package's own targets, deprecations incl
 CLOUD_ACCESS_WARNINGS_AS_ERRORS=1 xcodebuild build-for-testing -scheme CryptomatorCloudAccess-Package -destination 'name=iPhone 18 Pro' -derivedDataPath ~/Library/Developer/Xcode/DerivedData/strict-cloud-access-swift
 ```
 
-Build in that folder (about 1.5 GB) only with the variable set, because an incremental build doesn't recompile when the variable changes. If it was ever built without the variable, add `clean` once. Set the variable on that command only, not exported for the shell, because an app you build from the same shell would otherwise compile this package with warnings as errors too.
+Build in that folder (about 1.9 GB) only with the variable set, because an incremental build doesn't recompile when the variable changes. If it was ever built without the variable, add `clean` once. Set the variable on that command only, not exported for the shell, because an app you build from the same shell would otherwise compile this package with warnings as errors too.
 
 ## Unit Tests
 

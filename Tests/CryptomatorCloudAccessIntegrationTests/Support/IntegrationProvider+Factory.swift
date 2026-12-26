@@ -6,6 +6,7 @@
 //  Copyright © 2026 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCloudAccessSFTP
 import Foundation
 @testable import CryptomatorCloudAccessCore
 
@@ -24,6 +25,7 @@ extension IntegrationProvider {
 	/// The folder that the local file system provider works in, removed at the end of the run.
 	static let localFileSystemRootURL = FileManager.default.temporaryDirectory.appending(component: "iOS-IntegrationTests-\(UUID().uuidString)", directoryHint: .isDirectory)
 
+	// swiftlint:disable:next cyclomatic_complexity
 	func makeProvider(maxPageSize: Int = .max) async throws -> CloudProvider {
 		switch self {
 		case .box:
@@ -44,6 +46,8 @@ extension IntegrationProvider {
 			return try WebDAVCloudProvider(credential: IntegrationTestSecrets.webDAVCredential, maxPageSize: maxPageSize)
 		case .smb:
 			return try SMBCloudProvider(credential: IntegrationTestSecrets.smbCredential, maxPageSize: maxPageSize)
+		case .sftp:
+			return try SFTPCloudProvider(credential: IntegrationTestSecrets.sftpCredential(), maxPageSize: maxPageSize)
 		case .localFileSystem:
 			try FileManager.default.createDirectory(at: IntegrationProvider.localFileSystemRootURL, withIntermediateDirectories: true)
 			return try LocalFileSystemProvider(rootURL: IntegrationProvider.localFileSystemRootURL, maxPageSize: maxPageSize)
@@ -51,6 +55,7 @@ extension IntegrationProvider {
 	}
 
 	/// Creates a provider with its own invalid credential, which leaves the shared credential untouched.
+	// swiftlint:disable:next cyclomatic_complexity
 	func makeUnauthorizedProvider() async throws -> CloudProvider {
 		switch self {
 		case .box:
@@ -75,6 +80,8 @@ extension IntegrationProvider {
 			return try WebDAVCloudProvider(credential: invalidCredential)
 		case .smb:
 			return try SMBCloudProvider(credential: IntegrationTestSecrets.smbCredential.withWrongPassword())
+		case .sftp:
+			return try SFTPCloudProvider(credential: IntegrationTestSecrets.sftpCredential(authentication: .privateKey(SFTPTestKey.unknownToServer, passphrase: nil)))
 		case .localFileSystem:
 			preconditionFailure("The local file system has no credential")
 		}

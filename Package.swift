@@ -27,7 +27,8 @@ let package = Package(
 	],
 	products: [
 		.library(name: "CryptomatorCloudAccess", targets: ["CryptomatorCloudAccess"]),
-		.library(name: "CryptomatorCloudAccessCore", targets: ["CryptomatorCloudAccessCore"])
+		.library(name: "CryptomatorCloudAccessCore", targets: ["CryptomatorCloudAccessCore"]),
+		.library(name: "CryptomatorCloudAccessSFTP", targets: ["CryptomatorCloudAccessSFTP"])
 	],
 	dependencies: [
 		.package(url: "https://github.com/AzureAD/microsoft-authentication-library-for-objc.git", .upToNextMinor(from: "2.19.2")),
@@ -35,7 +36,8 @@ let package = Package(
 		.package(url: "https://github.com/CocoaLumberjack/CocoaLumberjack.git", .upToNextMinor(from: "3.10.0")),
 		.package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMinor(from: "7.12.0")),
 		.package(url: "https://github.com/openid/AppAuth-iOS.git", .upToNextMinor(from: "3.1.0")),
-		.package(url: "https://github.com/cryptomator/JOSESwift.git", exact: "3.0.0-cryptomator.2")
+		.package(url: "https://github.com/cryptomator/JOSESwift.git", exact: "3.0.0-cryptomator.2"),
+		.package(url: "https://github.com/cryptomator/libssh2-swiftpm.git", .upToNextMinor(from: "0.1.0"))
 	],
 	targets: [
 		.target(
@@ -56,6 +58,14 @@ let package = Package(
 			swiftSettings: swiftSettings
 		),
 		.target(
+			name: "CryptomatorCloudAccessSFTP",
+			dependencies: [
+				"CryptomatorCloudAccessCore",
+				.product(name: "CLibSSH2", package: "libssh2-swiftpm")
+			],
+			swiftSettings: swiftSettings
+		),
+		.target(
 			name: "CryptomatorCloudAccessTestSupport",
 			path: "Tests/CryptomatorCloudAccessTestSupport",
 			swiftSettings: swiftSettings
@@ -65,6 +75,7 @@ let package = Package(
 			dependencies: [
 				"CryptomatorCloudAccess",
 				"CryptomatorCloudAccessCore",
+				"CryptomatorCloudAccessSFTP",
 				"CryptomatorCloudAccessTestSupport",
 				.product(name: "AppAuth", package: "AppAuth-iOS"),
 				.product(name: "CocoaLumberjackSwift", package: "CocoaLumberjack"),
@@ -84,7 +95,9 @@ let package = Package(
 			name: "CryptomatorCloudAccessIntegrationTests",
 			dependencies: [
 				"CryptomatorCloudAccessCore",
+				"CryptomatorCloudAccessSFTP",
 				"CryptomatorCloudAccessTestSupport",
+				.product(name: "CLibSSH2", package: "libssh2-swiftpm"),
 				.product(name: "CryptomatorCryptoLib", package: "cryptolib-swift"),
 				.product(name: "MSAL", package: "microsoft-authentication-library-for-objc")
 			],

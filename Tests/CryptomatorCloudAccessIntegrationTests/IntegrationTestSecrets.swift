@@ -7,6 +7,7 @@
 //
 
 import CryptomatorCloudAccessCore
+import CryptomatorCloudAccessSFTP
 import Foundation
 
 enum IntegrationTestSecretsError: Error, Equatable {
@@ -14,7 +15,7 @@ enum IntegrationTestSecretsError: Error, Equatable {
 	case unsupportedLine(Int)
 	case missingValue(String)
 	case invalidURL(String)
-	case invalidPort(String)
+	case invalidValue(String)
 }
 
 /// The secrets in `.integration-test-secrets.sh` in the repository's root, read when a test first needs one. The tests run on the simulator of the machine that built them, so they find the file through the path of this source file.
@@ -109,10 +110,34 @@ enum IntegrationTestSecrets {
 	}
 
 	private static func smbCredential(share: String) throws -> SMBCredential {
-		guard let port = try UInt16(value(for: "SMB_PORT")) else {
-			throw IntegrationTestSecretsError.invalidPort("SMB_PORT")
+		return try SMBCredential(host: value(for: "SMB_HOST"), port: port(for: "SMB_PORT"), share: share, username: value(for: "SMB_USERNAME"), password: value(for: "SMB_PASSWORD"))
+	}
+
+	/// - Parameter authentication: The login, or `nil` for the client's Ed25519 key.
+	static func sftpCredential(authentication: SFTPAuthentication? = nil) throws -> SFTPCredential {
+		return try SFTPCredential(
+			host: value(for: "SFTP_HOST"),
+			port: port(of: .standard),
+			username: value(for: "SFTP_USERNAME"),
+			authentication: authentication ?? sftpAuthentication(with: .ed25519),
+			basePath: CloudPath(value(for: "SFTP_BASE_PATH")),
+			hostKey: SFTPHostKey(data: data(for: "SFTP_HOST_KEY"))
+		)
+	}
+
+	static func sftpAuthentication(with key: SFTPTestKey) throws -> SFTPAuthentication {
+		guard let privateKey = try String(data: data(for: key.rawValue), encoding: .utf8) else {
+			throw IntegrationTestSecretsError.invalidValue(key.rawValue)
 		}
-		return try SMBCredential(host: value(for: "SMB_HOST"), port: port, share: share, username: value(for: "SMB_USERNAME"), password: value(for: "SMB_PASSWORD"))
+		return try .privateKey(privateKey, passphrase: value(for: "SFTP_KEY_PASSPHRASE"))
+	}
+
+	static func port(of server: SFTPTestServer) throws -> UInt16 {
+		return try port(for: server.rawValue)
+	}
+
+	static var sftpPassword: String {
+		get throws { try value(for: "SFTP_PASSWORD") }
 	}
 
 	private static let values = Result {
@@ -155,6 +180,20 @@ enum IntegrationTestSecrets {
 			throw IntegrationTestSecretsError.missingValue(key)
 		}
 		return value
+	}
+
+	private static func port(for key: String) throws -> UInt16 {
+		guard let port = try UInt16(value(for: key)) else {
+			throw IntegrationTestSecretsError.invalidValue(key)
+		}
+		return port
+	}
+
+	private static func data(for key: String) throws -> Data {
+		guard let data = try Data(base64Encoded: value(for: key)) else {
+			throw IntegrationTestSecretsError.invalidValue(key)
+		}
+		return data
 	}
 
 	private static func url(for key: String) throws -> URL {

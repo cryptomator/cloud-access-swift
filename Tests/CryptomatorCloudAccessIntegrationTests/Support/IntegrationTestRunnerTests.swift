@@ -11,6 +11,7 @@ import Foundation
 import os
 import Testing
 @testable import CryptomatorCloudAccessCore
+@testable import CryptomatorCloudAccessSFTP
 
 /// Checks the test runner's retry policy, permits and error classification, and that a failed removal of an attempt's temporary folder is recorded. It also checks the run-root naming, the parsing of the secrets file, and the wiring of the fixtures on the local file system, which needs no network.
 extension IntegrationTests {
@@ -214,7 +215,8 @@ extension IntegrationTests {
 				S3Error(statusCode: 400, code: "InvalidArgument"),
 				PCloudError.apiError(code: 2009, message: nil),
 				SMBError.status(SMBStatus.accessDenied.rawValue),
-				SMBError.signatureMismatch
+				SMBError.signatureMismatch,
+				SFTPError.status(4)
 			]
 			for error in errors {
 				#expect(!isTransientIntegrationError(error), "\(error)")

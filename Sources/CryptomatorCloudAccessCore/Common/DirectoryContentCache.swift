@@ -14,12 +14,12 @@ import GRDB
 
  Nothing exists in the cache for a snapshot until its first element is saved. No page token resolves to it until it is published.
  */
-struct DirectoryContentSnapshot: Sendable {
+package struct DirectoryContentSnapshot: Sendable {
 	let id = UUID()
-	let folderEnumerationPath: CloudPath
+	package let folderEnumerationPath: CloudPath
 }
 
-protocol DirectoryContentCache: Sendable {
+package protocol DirectoryContentCache: Sendable {
 	/**
 	 - Parameter index: The element's position in the snapshot. Positions start at 1 and must have no gaps, because pages are cut by position and end at the snapshot's element count.
 	 */
@@ -46,7 +46,7 @@ protocol DirectoryContentCache: Sendable {
 	func getPage(for folderPath: CloudPath, pageToken: String) throws -> CloudItemList
 }
 
-extension DirectoryContentCache {
+package extension DirectoryContentCache {
 	/**
 	 Fills a new snapshot of the folder, publishes it and returns its first page. If filling or publishing throws, or if the task is cancelled before the snapshot is published, the snapshot is discarded instead.
 	 */
@@ -63,7 +63,7 @@ extension DirectoryContentCache {
 	}
 }
 
-struct DirectoryContentDBCache: DirectoryContentCache {
+package struct DirectoryContentDBCache: DirectoryContentCache {
 	let dbWriter: any DatabaseWriter
 	/// Declared after the database, so that the database is closed before the folder is deleted.
 	let temporaryDirectory: TemporaryDirectory
@@ -72,7 +72,7 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 	/// How many published snapshots of a folder that didn't fit on their first page stay readable. A snapshot that fits on its first page is deleted when it is published.
 	static let retainedSnapshotsPerFolder = 4
 
-	private static let insertSQL = "INSERT INTO entries (snapshotID, cacheIndex, name, itemType, lastModified, size, folderEnumerationPath) VALUES (?, ?, ?, ?, ?, ?, ?)"
+	private static let insertSQL = "INSERT INTO entries (snapshotID, cacheIndex, name, itemType, lastModified, size, isAlias, folderEnumerationPath) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 
 	private static var migrator: DatabaseMigrator {
 		var migrator = DatabaseMigrator()
@@ -92,36 +92,37 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 				table.column("itemType", .text).notNull()
 				table.column("lastModified", .double)
 				table.column("size", .integer)
+				table.column("isAlias", .boolean).notNull()
 				table.uniqueKey(["snapshotID", "cacheIndex"])
 			})
 		}
 		return migrator
 	}
 
-	init(in temporaryDirectory: TemporaryDirectory, maxPageSize: Int) throws {
+	package init(in temporaryDirectory: TemporaryDirectory, maxPageSize: Int) throws {
 		self.dbWriter = try DatabaseQueue.withoutDurability(in: temporaryDirectory, named: "db.sqlite")
 		self.temporaryDirectory = temporaryDirectory
 		self.maxPageSize = max(1, maxPageSize)
 		try DirectoryContentDBCache.migrator.migrate(dbWriter)
 	}
 
-	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
+	package func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
 		try autoreleasepool {
 			_ = try dbWriter.write { db in
 				let statement = try db.cachedStatement(sql: DirectoryContentDBCache.insertSQL)
-				try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, snapshot.folderEnumerationPath])
+				try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, element.isAlias, snapshot.folderEnumerationPath])
 			}
 		}
 	}
 
-	func discard(_ snapshot: DirectoryContentSnapshot) throws {
+	package func discard(_ snapshot: DirectoryContentSnapshot) throws {
 		try dbWriter.write { db in
 			try DirectoryContentDBCache.deleteSnapshot(withID: snapshot.id.uuidString, db)
 		}
 	}
 
 	/// Inserts the snapshot, reads its first page and deletes or prunes in one transaction, so that a concurrent publication can't prune the snapshot before its first page is read.
-	func publish(_ snapshot: DirectoryContentSnapshot) throws -> CloudItemList {
+	package func publish(_ snapshot: DirectoryContentSnapshot) throws -> CloudItemList {
 		let snapshotID = snapshot.id.uuidString
 		return try dbWriter.write { db in
 			try db.execute(sql: "INSERT INTO snapshots (id, folderEnumerationPath) VALUES (?, ?)", arguments: [snapshotID, snapshot.folderEnumerationPath])
@@ -135,7 +136,7 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 		}
 	}
 
-	func getPage(for folderPath: CloudPath, pageToken: String) throws -> CloudItemList {
+	package func getPage(for folderPath: CloudPath, pageToken: String) throws -> CloudItemList {
 		let components = pageToken.split(separator: ":", omittingEmptySubsequences: false)
 		guard components.count == 2, let id = UUID(uuidString: String(components[0])), let offset = Int(components[1]), offset > 0 else {
 			throw CloudProviderError.pageTokenInvalid
@@ -197,6 +198,7 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 		}
 
 		let size: Int?
+		let isAlias: Bool
 		let folderEnumerationPath: CloudPath
 	}
 }
@@ -204,12 +206,12 @@ struct DirectoryContentDBCache: DirectoryContentCache {
 extension DirectoryContentDBCache.CacheElement: FetchableRecord, PersistableRecord {
 	static let databaseTableName = "entries"
 	enum Columns: String, ColumnExpression {
-		case id, snapshotID, cacheIndex, name, itemType, lastModified, size, folderEnumerationPath
+		case id, snapshotID, cacheIndex, name, itemType, lastModified, size, isAlias, folderEnumerationPath
 	}
 }
 
 private extension CloudItemMetadata {
 	init(cachedElement: DirectoryContentDBCache.CacheElement) {
-		self.init(name: cachedElement.name, cloudPath: cachedElement.cloudPath, itemType: cachedElement.itemType, lastModifiedDate: cachedElement.lastModifiedDate, size: cachedElement.size)
+		self.init(name: cachedElement.name, cloudPath: cachedElement.cloudPath, itemType: cachedElement.itemType, lastModifiedDate: cachedElement.lastModifiedDate, size: cachedElement.size, isAlias: cachedElement.isAlias)
 	}
 }

@@ -32,7 +32,7 @@ public protocol CloudProvider: Sendable {
 	 - Returns: The metadata for a file or folder.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the file or folder does not exist at `cloudPath`.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.
@@ -51,7 +51,7 @@ public protocol CloudProvider: Sendable {
 	 - Returns: The item list for a folder (at page token if specified). If the lookup of a single item failed, the list can lack that item (see `CloudItemList.hasItemLookupFailures`).
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the folder does not exist at `cloudPath`.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemTypeMismatch` if the cloud provider finds a file instead of a folder at `cloudPath`.
 	   - `CloudProviderError.pageTokenInvalid` if the `pageToken` is invalid.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
@@ -69,7 +69,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the file to download.
 	 - Parameter localURL: The local URL of the desired download location.
 	 - Parameter progress: (Optional) A fresh `Progress` that the caller owns in order to observe the download. The provider is its exclusive writer and sets its unit counts. It completes only when this method returns, not already when all bytes are transferred. If this method throws, it stays incomplete.
-	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionDownloadTask`, if the provider downloads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionDownloadTask`. Every provider that transfers over HTTP calls it, also through a vault provider. The local file system and SMB providers never do.
+	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionDownloadTask`, if the provider downloads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionDownloadTask`. Every provider that transfers over HTTP calls it, also through a vault provider. The local file system, SMB and SFTP providers never do.
 	 - Precondition: `localURL` must be a file URL.
 	 - Postcondition: The file is stored at `localURL`.
 	 - Postcondition: The returned metadata has the item type `.file`, and its `size` property is set to the size of the file stored at `localURL`.
@@ -77,7 +77,7 @@ public protocol CloudProvider: Sendable {
 	 - Returns: The metadata of the downloaded file.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the file does not exist at `cloudPath`.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemAlreadyExists` if a file or folder already exists at the `localURL`.
 	   - `CloudProviderError.itemTypeMismatch` if the cloud provider finds a folder instead of a file at `cloudPath`.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
@@ -94,19 +94,19 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the desired upload location.
 	 - Parameter replaceExisting: If true, overwrite the existing file at `cloudPath`.
 	 - Parameter progress: (Optional) A fresh `Progress` that the caller owns in order to observe the upload. The provider is its exclusive writer and sets its unit counts. It completes only when this method returns, not already when all bytes are transferred. If this method throws, it stays incomplete.
-	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionUploadTask`, if the provider uploads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionUploadTask`, unless the upload passed its commit point before it created the task. Every provider that transfers over HTTP calls it, also through a vault provider, unless it uploads the file in chunks (see the provider's `uploadFile`). Through a vault provider, the encrypted file's size decides. The local file system and SMB providers never do.
+	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionUploadTask`, if the provider uploads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionUploadTask`, unless the upload passed its commit point before it created the task. Every provider that transfers over HTTP calls it, also through a vault provider, unless it uploads the file in chunks (see the provider's `uploadFile`). Through a vault provider, the encrypted file's size decides. The local file system, SMB and SFTP providers never do.
 	 - Precondition: `localURL` must be a file URL.
 	 - Postcondition: The file is stored at `cloudPath`.
 	 - Postcondition: The `size` property of the returned metadata is set to the size of the uploaded file in the cloud and must not be `nil`.
 	 - Returns: The metadata of the uploaded file.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if no file exists at `localURL`, or if a symbolic link there points to a missing target.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemAlreadyExists` if the file already exists at the `cloudPath` with `!replaceExisting` or the cloud provider finds a folder instead of a file at `cloudPath` with `replaceExisting`. Even with `!replaceExisting`, the Microsoft Graph provider replaces an empty file at `cloudPath` if the uploaded file has more than 5 MiB, because an interrupted upload can leave such an empty file behind (see its `uploadFile`).
 	   - `CloudProviderError.itemTypeMismatch` if the local file system finds a folder instead of a file at `localURL` or as the target of a symbolic link there.
 	   - `CloudProviderError.quotaInsufficient` if the quota of the cloud provider is insufficient to fulfill the request.
 	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist.
-	   - `CloudProviderError.uploadSourceSizeMismatch` if the provider detects that the local file's size changed during the upload, in which case no file is created or replaced at `cloudPath`. The S3, Dropbox and Box providers check it for the files that they upload in chunks, and the Microsoft Graph and SMB providers for every file.
+	   - `CloudProviderError.uploadSourceSizeMismatch` if the provider detects that the local file's size changed during the upload, in which case no file is created or replaced at `cloudPath`. The S3, Dropbox and Box providers check it for the files that they upload in chunks, and the Microsoft Graph, SMB and SFTP providers for every file.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.
@@ -120,7 +120,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the folder to create.
 	 - Throws:
 	   - `CloudProviderError.itemAlreadyExists` if a file or folder already exists at `cloudPath`.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist.
 	   - `CloudProviderError.quotaInsufficient` if the quota of the cloud provider is insufficient to fulfill the request.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
@@ -136,9 +136,9 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the file to delete.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the file does not exist at `cloudPath`.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemTypeMismatch` if `cloudPath` is the root, which every provider refuses without a request, or if the cloud provider finds a folder instead of a file at `cloudPath`. The Dropbox and WebDAV providers delete an item of the wrong type instead. The local file system provider's check can miss a writer that doesn't use file coordination. A vault provider throws it for an item of the wrong type only where the provider below it sees the wrong type. A VF7 or VF8 item with a shortened name is a folder there whatever its type, so the wrong operation isn't refused for it.
-	   - `CloudProviderError.deletionIncomplete` if the cloud refused to delete the file, wholly or in part. A file in a vault can consist of several cloud items. The S3, WebDAV, pCloud and SMB providers throw it.
+	   - `CloudProviderError.deletionIncomplete` if the cloud refused to delete the file, wholly or in part. A file in a vault can consist of several cloud items. The S3, WebDAV, pCloud, SMB and SFTP providers throw it.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.
@@ -152,9 +152,9 @@ public protocol CloudProvider: Sendable {
 	 - Parameter cloudPath: The cloud path of the folder to delete.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the folder does not exist at `cloudPath`. A vault provider also throws it if the folder or a folder inside it exists but can't be listed, e.g., because a name file is missing. The folder then still exists.
-	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemTypeMismatch` if `cloudPath` is the root, which every provider refuses without a request, or if the cloud provider finds a file instead of a folder at `cloudPath`. The Dropbox and WebDAV providers delete an item of the wrong type instead. The local file system provider's check can miss a writer that doesn't use file coordination. A vault provider refuses a file before deleting anything if the item's metadata reports a file of its name, or, for a VF7 or VF8 item with a shortened name, if the item's folder holds the file's content. Otherwise, e.g., for a VF7 or VF8 file that a stale cached ID reaches under another name, it throws it only where the provider below it sees the wrong type.
-	   - `CloudProviderError.deletionIncomplete` if the cloud refused to delete the folder, wholly or in part. The S3, WebDAV, pCloud and SMB providers throw it.
+	   - `CloudProviderError.deletionIncomplete` if the cloud refused to delete the folder, wholly or in part. The S3, WebDAV, pCloud, SMB and SFTP providers throw it.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.
@@ -169,7 +169,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter targetCloudPath: The cloud path of the desired destination.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the file does not exist at `sourceCloudPath`.
-	   - `CloudProviderError.invalidPath` if `sourceCloudPath` or `targetCloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
+	   - `CloudProviderError.invalidPath` if `sourceCloudPath` or `targetCloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
 	   - `CloudProviderError.itemTypeMismatch` if `sourceCloudPath` is the root, which every provider refuses without a request, or if the cloud provider finds a folder instead of a file at `sourceCloudPath`. The Dropbox and WebDAV providers move an item of the wrong type instead. The local file system provider's check can miss a writer that doesn't use file coordination. A vault provider throws it for an item of the wrong type only where the provider below it sees the wrong type. A VF7 or VF8 item with a shortened name is a folder there whatever its type, so the wrong operation isn't refused for it. A vault provider on S3 does refuse a move of a shortened folder to another shortened name.
 	   - `CloudProviderError.moveCompletedWithSourceRemaining` if the file is complete at `targetCloudPath`, but leftovers remain at `sourceCloudPath`. The S3 provider throws it.
 	   - `CloudProviderError.itemAlreadyExists` if a file or folder already exists at `targetCloudPath`. If the source doesn't exist either, a provider may throw this or `itemNotFound`, so this doesn't imply that the source exists. To tell a taken name from an earlier move that already completed, a caller checks the source and the target itself.
@@ -189,7 +189,7 @@ public protocol CloudProvider: Sendable {
 	 - Parameter targetCloudPath: The cloud path of the desired destination.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the folder does not exist at `sourceCloudPath`.
-	   - `CloudProviderError.invalidPath` if `sourceCloudPath` or `targetCloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system provider also throws it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. The S3 and SMB providers and a vault provider also throw it if `targetCloudPath` lies below `sourceCloudPath`. No request is sent.
+	   - `CloudProviderError.invalidPath` if `sourceCloudPath` or `targetCloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. The S3, SMB and SFTP providers and a vault provider also throw it if `targetCloudPath` lies below `sourceCloudPath`. No request is sent.
 	   - `CloudProviderError.itemTypeMismatch` if `sourceCloudPath` is the root, which every provider refuses without a request, or if the cloud provider finds a file instead of a folder at `sourceCloudPath`. The Dropbox and WebDAV providers move an item of the wrong type instead. The local file system provider's check can miss a writer that doesn't use file coordination. A vault provider throws it for an item of the wrong type only where the provider below it sees the wrong type. A VF7 or VF8 item with a shortened name is a folder there whatever its type, so the wrong operation isn't refused for it.
 	   - `CloudProviderError.moveCompletedWithSourceRemaining` if the folder is complete at `targetCloudPath`, but leftovers remain at `sourceCloudPath`. The S3 provider throws it. Through a vault provider, the leftovers can still refer to the moved folder's directory, so deleting the source, or a folder that contains it, deletes the moved folder's content.
 	   - `CloudProviderError.itemAlreadyExists` if a file or folder already exists at `targetCloudPath`. If the source doesn't exist either, a provider may throw this or `itemNotFound`, so this doesn't imply that the source exists. To tell a taken name from an earlier move that already completed, a caller checks the source and the target itself.

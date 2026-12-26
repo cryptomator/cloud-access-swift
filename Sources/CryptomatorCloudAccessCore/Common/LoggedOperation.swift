@@ -13,7 +13,7 @@ import Foundation
 
  - Parameter logPrefix: The name of the provider that the log lines start with.
  */
-func performLogged<T>(_ operation: String, by logPrefix: String, convert: (Error) -> Error, describe: (Error) -> String = { "\($0)" }, _ body: () async throws -> T) async throws -> T {
+package func performLogged<T>(_ operation: String, by logPrefix: String, convert: (Error) -> Error, describe: (Error) -> String = { "\($0)" }, _ body: () async throws -> T) async throws -> T {
 	CloudAccessDDLogDebug("\(logPrefix): \(operation) called")
 	do {
 		return try await body()

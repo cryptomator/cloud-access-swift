@@ -29,11 +29,19 @@ struct SFTPItem {
 	}
 
 	func metadata(at cloudPath: CloudPath, isAlias: Bool) -> CloudItemMetadata {
-		return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: attributes.lastModifiedDate, size: attributes.size.map(Int.init(clamping:)), isAlias: isAlias)
+		return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: attributes.lastModifiedDate, size: attributes.size.map(Int.init(clamping:)), version: attributes.version, isAlias: isAlias)
 	}
 }
 
 extension SFTPAttributes {
+	/// The size and the date of a file. It is `nil` for anything but a file and if the server didn't report both.
+	var version: CloudItemVersion? {
+		guard itemType == .file, let size, let modificationTime else {
+			return nil
+		}
+		return CloudItemVersion("\(size)-\(modificationTime)")
+	}
+
 	/// Whether the attributes belong to the same item, as far as its type, its date and a file's size can prove that. Attributes that the server didn't report prove nothing.
 	func isProvablySame(as other: SFTPAttributes) -> Bool {
 		guard itemType == other.itemType, let modificationTime, modificationTime == other.modificationTime else {

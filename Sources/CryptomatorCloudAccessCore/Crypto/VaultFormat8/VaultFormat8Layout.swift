@@ -18,9 +18,9 @@ private extension CloudPath {
 }
 
 private extension CloudProvider {
-	func silentlyUploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool) async throws {
+	func silentlyUploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode) async throws {
 		do {
-			_ = try await uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
+			_ = try await uploadFile(from: localURL, to: cloudPath, mode: mode)
 		} catch where !(error is CancellationError) {
 			// The upload is optional.
 		}
@@ -38,6 +38,6 @@ struct VaultFormat8Layout: C9RVaultLayout {
 
 	/// This step is optional and creates a `dirid.c9r` file for recovery purposes, see https://github.com/cryptomator/cloud-access-swift/issues/10
 	func didCreateDirectory(at dirPath: CloudPath, preparedFileURL: URL, in decorator: VaultFormat8ProviderDecorator) async throws {
-		try await decorator.delegate.silentlyUploadFile(from: preparedFileURL, to: dirPath.appendingDirIdFileComponent(), replaceExisting: false)
+		try await decorator.delegate.silentlyUploadFile(from: preparedFileURL, to: dirPath.appendingDirIdFileComponent(), mode: .createOnly)
 	}
 }

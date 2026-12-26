@@ -15,12 +15,16 @@ import Foundation
 
  The upload succeeds if the server confirms the last rename. If the connection ends before that, it succeeds only if one look through a new connection shows two things: the temporary file is gone, and the file at the target has the date and size of the uploaded one, which the old file didn't have.
 
+ With `CloudUploadMode.replaceVersion(_:)`, it looks at the target again right before the first rename, on the channel that renames. If the target is another version, it deletes the temporary file.
+
  Once the connection ended during the commit, the upload changes nothing on the server anymore. It doesn't rename again, put anything back or delete anything. Each of these could overwrite a newer file, or collide with the lost request, which can still be running.
  */
 struct SFTPUpload {
 	struct Target {
 		/// The real path, without a link at its end.
 		let path: [UInt8]
+		/// The path of the link through which the caller names the target, or `nil` if the caller names the target itself.
+		let linkPath: [UInt8]?
 		/// The attributes of the file that the upload replaces, or `nil` if the name was free.
 		let attributes: SFTPAttributes?
 	}
@@ -37,20 +41,24 @@ struct SFTPUpload {
 
 	private let client: SFTPClient
 	private let target: Target
-	private let replacesExisting: Bool
+	private let mode: CloudUploadMode
 	private let temporaryName = TemporaryUploadName.make()
 	private let backupName = TemporaryUploadName.make()
 	private let temporaryPath: [UInt8]
 	private let backupPath: [UInt8]
 
+	private var replacesExisting: Bool {
+		return mode != .createOnly
+	}
+
 	private var oldPermissions: UInt32? {
 		return target.attributes?.permissions.map { $0 & 0o777 }
 	}
 
-	init(client: SFTPClient, target: Target, replacesExisting: Bool) {
+	init(client: SFTPClient, target: Target, mode: CloudUploadMode) {
 		self.client = client
 		self.target = target
-		self.replacesExisting = replacesExisting
+		self.mode = mode
 		let folder = target.path.lastIndex(of: UInt8(ascii: "/")).map { Array(target.path[...$0]) } ?? []
 		self.temporaryPath = folder + Array(temporaryName.utf8)
 		self.backupPath = folder + Array(backupName.utf8)
@@ -88,8 +96,12 @@ struct SFTPUpload {
 			}
 			throw error
 		}
-		try await withoutCancellation {
-			try await commit(attributes, operation)
+		if mode.expectedVersion != nil {
+			try await commitAfterLastLook(attributes, operation)
+		} else {
+			try await withoutCancellation {
+				try await commit(attributes, operation)
+			}
 		}
 		return attributes
 	}
@@ -148,16 +160,59 @@ struct SFTPUpload {
 	private func commit(_ attributes: SFTPAttributes, _ operation: SFTPOperation) async throws {
 		do {
 			try await operation.withChannel { try await putInPlace(on: $0) }
-		} catch let error as SwapNotUndone {
-			throw error.error
-		} catch let error where error.leavesOutcomeUnknown {
-			guard await isInPlace(attributes) else {
-				throw error
-			}
 		} catch {
+			try await finishFailedCommit(after: error, attributes)
+		}
+	}
+
+	/// Checks the version of the target and then commits. It waits for the channel while the upload can still be cancelled, because that can take as long as another transfer.
+	private func commitAfterLastLook(_ attributes: SFTPAttributes, _ operation: SFTPOperation) async throws {
+		var isCommitting = false
+		do {
+			try await operation.withChannel { channel in
+				guard try await isTargetCurrent(on: channel) else {
+					throw CloudProviderError.itemAlreadyExists
+				}
+				try Task.checkCancellation()
+				isCommitting = true
+				try await withoutCancellation { try await putInPlace(on: channel) }
+			}
+		} catch where !isCommitting {
 			await removeTemporaryFile()
 			throw error
+		} catch {
+			// A cancelled task gets no channel, so an upload that took effect would look failed.
+			try await withoutCancellation { try await finishFailedCommit(after: error, attributes) }
 		}
+	}
+
+	/// Whether the caller's path still leads to the target, and the target is still the version that the mode names.
+	private func isTargetCurrent(on channel: SFTPChannel) async throws -> Bool {
+		if let linkPath = target.linkPath {
+			do {
+				guard try await channel.resolve(linkPath) == target.path else {
+					return false
+				}
+			} catch SFTPError.status(SFTPStatus.noSuchFile) {
+				return false
+			}
+		}
+		return try await channel.attributesIfExisting(at: target.path)?.isReplaceable(in: mode) == true
+	}
+
+	/// Returns if the last rename took effect after all, and otherwise throws the error of the upload. It needs a channel, so the one of the commit must be released.
+	private func finishFailedCommit(after error: any Error, _ attributes: SFTPAttributes) async throws {
+		if let error = error as? SwapNotUndone {
+			throw error.error
+		}
+		if error.leavesOutcomeUnknown {
+			if await isInPlace(attributes) {
+				return
+			}
+		} else {
+			await removeTemporaryFile()
+		}
+		throw error
 	}
 
 	private func putInPlace(on channel: SFTPChannel) async throws {
@@ -180,16 +235,20 @@ struct SFTPUpload {
 		do {
 			return try await channel.rename(temporaryPath, to: target.path)
 		} catch let SFTPError.status(status) {
-			guard status == SFTPStatus.failure, try await channel.diagnosing({ try await channel.attributesIfExisting(at: target.path)?.itemType == .file }) == true else {
+			guard status == SFTPStatus.failure, let attributes = try await channel.diagnosing({ try await channel.attributesIfExisting(at: target.path) }) ?? nil, attributes.itemType == .file else {
 				throw try await channel.creationError(for: status, at: target.path, replacesFile: true)
+			}
+			guard attributes.isReplaceable(in: mode) else {
+				throw CloudProviderError.itemAlreadyExists
 			}
 		}
 		try await channel.creatingItem(at: target.path, replacesFile: true) {
 			try await channel.rename(target.path, to: backupPath)
 		}
 		do {
-			// Another client can have put a folder there right before the rename.
-			guard try await channel.attributes(ofItemAt: backupPath, followsLink: false).itemType == .file else {
+			// Another client can have put a folder or another version there right before the rename.
+			let backupAttributes = try await channel.attributes(ofItemAt: backupPath, followsLink: false)
+			guard backupAttributes.itemType == .file, backupAttributes.isReplaceable(in: mode) else {
 				throw CloudProviderError.itemAlreadyExists
 			}
 			try await channel.rename(temporaryPath, to: target.path)
@@ -226,5 +285,15 @@ struct SFTPUpload {
 			return false
 		}
 		return await client.provesRename(of: attributes, from: temporaryPath, to: target.path)
+	}
+}
+
+extension SFTPAttributes {
+	/// Whether an upload in the mode may replace the file, as far as the version that the mode names can tell.
+	func isReplaceable(in mode: CloudUploadMode) -> Bool {
+		guard let expectedVersion = mode.expectedVersion else {
+			return true
+		}
+		return version == expectedVersion
 	}
 }

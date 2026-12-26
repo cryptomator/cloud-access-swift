@@ -22,5 +22,12 @@ extension IntegrationTests.ProviderSpecific {
 				#expect(!accessToken.isEmpty)
 			}
 		}
+
+		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(IntegrationBackend(.googleDrive, .plain)) { context in
+				try await expectSingleRequestUploadToLoseRace(in: context)
+			}
+		}
 	}
 }

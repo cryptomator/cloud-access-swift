@@ -49,6 +49,7 @@ struct IdentifierCacheProbe {
 	let commitMutationOfItemThatLeft: (_ item: ProbeItem, _ parent: ProbeItem) throws -> Void
 	let commitMove: (_ source: ProbeItem, _ targetPath: String, _ target: ProbeItem?, _ parent: ProbeItem, _ mark: ChangeMark) throws -> Void
 	let invalidateItem: (_ item: ProbeItem) throws -> Void
+	let invalidatePath: (_ path: String) throws -> Void
 
 	init<Item: IdentifierCacheItem>(makeItem: @escaping (_ cloudPath: CloudPath, _ identifier: Int, _ itemType: CloudItemType) -> Item) throws {
 		let cache = try IdentifierCache<Item>()
@@ -65,6 +66,7 @@ struct IdentifierCacheProbe {
 		self.commitMutationOfItemThatLeft = { try cache.commitMutation(ofItemThatLeft: build($0), ifStillBelow: build($1)) }
 		self.commitMove = { try cache.commitMove(of: build($0), to: CloudPath($1), as: $2.map(build), ifStillBelow: build($3), unchangedSince: $4) }
 		self.invalidateItem = { try cache.invalidate(build($0)) }
+		self.invalidatePath = { try cache.invalidatePath(CloudPath($0)) }
 	}
 
 	func seed(_ items: ProbeItem...) throws {
@@ -779,6 +781,42 @@ extension UnitTests {
 				#expect(cache.containsNothing(path), "\(path)")
 			}
 			#expect(cache.holds(unrelated))
+		}
+
+		/// Unlike an item's invalidation, it changes only the path, so the item keeps its row at another path, and an older read can still cache the item elsewhere.
+		@Test(arguments: CacheKind.allCases)
+		func invalidatePathRemovesOnlyRowsAtAndBelowPathAndRefusesOlderReadThere(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let item = ProbeItem.folder("/p/a", 1)
+			let itemAtOtherPath = ProbeItem.folder("/p/b", 1)
+			let childAtOtherPath = ProbeItem.file("/p/b/x", 5)
+			try cache.seed(parent, item, .file("/p/a/x", 5), itemAtOtherPath, childAtOtherPath)
+			let mark = try cache.changeMark()
+
+			try cache.invalidatePath(item.path)
+
+			#expect(cache.containsNothing("/p/a"))
+			#expect(cache.containsNothing("/p/a/x"))
+			#expect(cache.holds(parent))
+			#expect(cache.holds(itemAtOtherPath))
+			#expect(cache.holds(childAtOtherPath))
+			#expect(try !cache.writeRead(item, parent, mark))
+			#expect(cache.containsNothing("/p/a"))
+			#expect(try cache.writeRead(.folder("/p/c", 1), parent, mark))
+			#expect(try cache.writeRead(.file("/p/a", 2), parent, cache.changeMark()))
+		}
+
+		@Test(arguments: CacheKind.allCases)
+		func invalidatePathOfRootKeepsEveryRow(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			try cache.seed(parent)
+
+			try cache.invalidatePath("/")
+
+			#expect(cache.containsRootItem())
+			#expect(cache.holds(parent))
 		}
 
 		/// Box and pCloud number the root folder like any other, so a row can share its identity.

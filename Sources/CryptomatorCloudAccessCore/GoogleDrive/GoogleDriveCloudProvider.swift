@@ -11,11 +11,12 @@ import Foundation
 public final class GoogleDriveCloudProvider: CloudProvider {
 	private typealias Preflight = IdentifierAddressedPreflight<GoogleDriveItem>
 
-	private static let metadataFields = "name,modifiedTime,size,mimeType"
-	private static let listingFields = "nextPageToken,files(id,name,modifiedTime,size,mimeType,shortcutDetails)"
-	private static let shortcutTargetFields = "modifiedTime,size,mimeType"
+	private static let metadataFields = "name,modifiedTime,size,headRevisionId,mimeType"
+	private static let listingFields = "nextPageToken,files(id,name,modifiedTime,size,headRevisionId,mimeType,shortcutDetails)"
+	private static let shortcutTargetFields = "modifiedTime,size,headRevisionId,mimeType"
 	private static let lookupFields = "nextPageToken,files(id,name,mimeType,shortcutDetails)"
 	private static let moveFields = "id,name,modifiedTime,mimeType,shortcutDetails"
+	private static let versionCheckFields = "etag,headRevisionId,labels(trashed)"
 
 	private let client: GoogleDriveClient
 	private let identifierCache: IdentifierCache<GoogleDriveItem>
@@ -77,15 +78,22 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		return metadata
 	}
 
+	/**
+	 With `.replaceVersion`, an additional request compares the version before the transfer, and Google Drive checks when it stores the file that it hasn't changed since. Because Google Drive also counts a change of the metadata, a file that is renamed in between is refused, too. An upload session that expired looks like a file that is gone, so it is also reported as `CloudProviderError.itemAlreadyExists`.
+
+	 If another client moves the file to the trash in between, Google Drive stores the content in the trashed file. The upload throws `CloudProviderError.itemAlreadyExists` then, too.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
-		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
-		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await uploadFile(upload, to: cloudPath, progress: phases[0], onTaskCreation: onTaskCreation)
-		phases.completeTransfer()
-		return metadata
+		return try await preflight.performUpload(to: cloudPath, mode: mode) {
+			let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, mode: mode)
+			let phases = Progress.phases(of: progress, 999)
+			let metadata = try await uploadFile(upload, to: cloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+			phases.completeTransfer()
+			return metadata
+		}
 	}
 
 	@concurrent
@@ -190,15 +198,38 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		})
 	}
 
-	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		let parentItem = upload.parent
 		let localFile = upload.file
-		return try await perform("uploadFile(for: \(parentItem.identifier), from: \(localFile.url), to: \(cloudPath.path))") {
-			let file = try await client.upload(from: localFile, name: cloudPath.lastPathComponent, parentID: parentItem.resolvedIdentifier, existingFileID: upload.existing?.resolvedIdentifier, progress: progress, onTaskCreation: onTaskCreation)
+		return try await performUpload("uploadFile(for: \(parentItem.identifier), from: \(localFile.url), to: \(cloudPath.path))", mode: mode) {
+			let file = if let version = mode.expectedVersion {
+				try await uploadFile(from: localFile, replacing: version, of: upload.existing, progress: progress, onTaskCreation: onTaskCreation)
+			} else {
+				try await client.upload(from: localFile, name: cloudPath.lastPathComponent, parentID: parentItem.resolvedIdentifier, existingFileID: upload.existing?.resolvedIdentifier, progress: progress, onTaskCreation: onTaskCreation)
+			}
 			// The cache keeps a replaced shortcut at its path, so that deleting the path deletes the shortcut, not the target that received the content.
 			try identifierCache.commitMutation(upload.existing ?? GoogleDriveItem(cloudPath: cloudPath, file: file), ifStillBelow: parentItem, unchangedSince: upload.changeMark)
-			return try convertToCloudItemMetadata(file, at: cloudPath)
+			return try convertToCloudItemMetadata(file, at: cloudPath).replacingVersion(with: nil)
 		}
+	}
+
+	/// Uploads the file as new content of the existing file, or of a shortcut's target, if it is still the version. The version is the revision of the content, but Drive takes only an `etag` as the condition of an upload, so one request reads both together.
+	private func uploadFile(from localFile: LocalUploadFile, replacing version: CloudItemVersion, of existingItem: GoogleDriveItem?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> GoogleDriveFile {
+		guard let fileID = existingItem?.resolvedIdentifier else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		let currentFile = try await client.v2File(id: fileID, fields: GoogleDriveCloudProvider.versionCheckFields)
+		guard !currentFile.isTrashed, currentFile.headRevisionId == version.value else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		guard let eTag = currentFile.etag else {
+			throw GoogleDriveError.unexpectedContent
+		}
+		let uploadedFile = try await client.uploadFileVersion(from: localFile, fileID: fileID, ifMatch: eTag, progress: progress, onTaskCreation: onTaskCreation)
+		guard !uploadedFile.isTrashed else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		return GoogleDriveFile(uploadedFile)
 	}
 
 	private func createFolder(_ creation: Preflight.CreateFolder, with name: String) async throws {
@@ -308,12 +339,27 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	}
 
 	private func convertToCloudItemMetadata(_ file: GoogleDriveFile, at cloudPath: CloudPath, isAlias: Bool = false) throws -> CloudItemMetadata {
-		return try CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: file.cloudItemType, lastModifiedDate: file.lastModifiedDate, size: file.sizeValue, isAlias: isAlias)
+		return try CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: file.cloudItemType, lastModifiedDate: file.lastModifiedDate, size: file.sizeValue, version: file.headRevisionId.map { CloudItemVersion($0) }, isAlias: isAlias)
 	}
 
 	/// Logs the operation and converts the errors that it throws.
 	private func perform<T>(_ operation: String, _ body: () async throws -> T) async throws -> T {
 		try await performLogged(operation, by: "GoogleDriveCloudProvider", convert: Self.convertStandardError, body)
+	}
+
+	/// Logs an upload and converts the errors that it throws (see `convertUploadError(_:mode:)`).
+	private func performUpload<T>(_ operation: String, mode: CloudUploadMode, _ body: () async throws -> T) async throws -> T {
+		try await performLogged(operation, by: "GoogleDriveCloudProvider", convert: { Self.convertUploadError($0, mode: mode) }, body)
+	}
+
+	/// Converts an error of an upload's requests. If the upload replaces only a version, a 412 means that the file has changed and a 404 that it is gone, so both are `CloudProviderError.itemAlreadyExists`. An expired upload session also answers 404 and can't be told apart from that.
+	private static func convertUploadError(_ error: Error, mode: CloudUploadMode) -> Error {
+		switch (mode, error) {
+		case (.replaceVersion, GoogleDriveError.apiError(statusCode: 404, _, _)), (.replaceVersion, GoogleDriveError.apiError(statusCode: 412, _, _)):
+			return CloudProviderError.itemAlreadyExists
+		default:
+			return convertStandardError(error)
+		}
 	}
 
 	static func convertStandardError(_ error: Error) -> Error {

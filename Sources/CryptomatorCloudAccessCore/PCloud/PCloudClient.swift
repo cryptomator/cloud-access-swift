@@ -56,8 +56,9 @@ final class PCloudClient: SplitSessionClient, Sendable {
 		return try PCloudFolderListing(folder: PCloudJSON.folder(fromFields: summary.folderFields), hasContents: summary.contents == .objects, fileURL: fileURL)
 	}
 
-	func stat(fileID: UInt64) async throws -> PCloudMetadata {
-		return try await PCloudJSON.metadata(in: call("stat", parameters: [("fileid", String(fileID))] + PCloudClient.formatParameters, isIdempotent: true))
+	/// - Parameter isRepeatable: Whether a transient failure is retried as in `call(_:parameters:isIdempotent:)`.
+	func stat(fileID: UInt64, isRepeatable: Bool = true) async throws -> PCloudMetadata {
+		return try await PCloudJSON.metadata(in: call("stat", parameters: [("fileid", String(fileID))] + PCloudClient.formatParameters, isIdempotent: isRepeatable))
 	}
 
 	/// - Throws: `PCloudError.fileLinkNotFound` if the link has no host.
@@ -91,15 +92,23 @@ final class PCloudClient: SplitSessionClient, Sendable {
 
 	// MARK: - Transfers
 
-	/// Uploads the file as `name` into the folder, replacing a file of that name.
-	func upload(fromFile fileURL: URL, parentID: UInt64, name: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> PCloudMetadata {
+	/**
+	 Uploads the file as `name` into the folder, replacing a file of that name.
+
+	 pCloud doesn't document `ifhash`. Its own sync client `pclsync` sends it. If the file of that name has another hash, pCloud keeps it, stores the upload as a conflicted copy beside it and reports success (see `PCloudUploadedFile.conflictedCopyID(insteadOf:)`). If there is no file of that name, pCloud creates it. A server that ignored the parameter would replace the file whatever its hash.
+
+	 - Parameter hash: The `PCloudMetadata.hash` that the replaced file must still have, or `nil` to replace it whatever its hash.
+	 */
+	// swiftlint:disable:next function_parameter_count
+	func upload(fromFile fileURL: URL, parentID: UInt64, name: String, ifHash hash: UInt64?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> PCloudUploadedFile {
 		let login = try tokenSource.login()
-		let parameters = [("access_token", login.accessToken), ("folderid", String(parentID)), ("filename", name), ("nopartial", "1")] + PCloudClient.formatParameters
+		let condition = hash.map { [("ifhash", String($0))] } ?? []
+		let parameters = [("access_token", login.accessToken), ("folderid", String(parentID)), ("filename", name), ("nopartial", "1")] + condition + PCloudClient.formatParameters
 		var request = try HTTPClientSupport.request("POST", HTTPClientSupport.url(host: login.apiHost, percentEncodedPath: "/uploadfile", parameters: parameters))
 		request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
-			return try PCloudJSON.uploadedMetadata(in: PCloudClient.successfulBody(of: outcome))
+			return try PCloudJSON.uploadedFile(in: PCloudClient.successfulBody(of: outcome))
 		} catch {
 			PCloudClient.logFailure(of: "uploadfile", with: error)
 			throw PCloudClient.converted(error)

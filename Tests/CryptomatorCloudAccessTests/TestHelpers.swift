@@ -315,7 +315,7 @@ func assertThrowsCancellationErrorInCancelledTask(_ provider: CloudProvider, sou
 		("fetchItemMetadata", { _ = try await provider.fetchItemMetadata(at: cloudPath) }),
 		("fetchItemList", { _ = try await provider.fetchItemList(forFolderAt: cloudPath, withPageToken: nil) }),
 		("downloadFile", { _ = try await provider.downloadFile(from: cloudPath, to: localURL, progress: nil, onTaskCreation: nil) }),
-		("uploadFile", { _ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true, progress: nil, onTaskCreation: nil) }),
+		("uploadFile", { _ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace, progress: nil, onTaskCreation: nil) }),
 		("createFolder", { try await provider.createFolder(at: cloudPath) }),
 		("deleteFile", { try await provider.deleteFile(at: cloudPath) }),
 		("deleteFolder", { try await provider.deleteFolder(at: cloudPath) }),

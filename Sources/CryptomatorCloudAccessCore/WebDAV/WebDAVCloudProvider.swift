@@ -16,9 +16,22 @@ enum WebDAVProviderError: Error {
 	case responseTooLarge
 }
 
+private extension CloudItemVersion {
+	/// The ETag of a `getetag` property if it is a single strong one, i.e., one quoted string of visible ASCII characters. A server compares `If-Match` only with a strong ETag (RFC 9110, section 13.1.1).
+	init?(eTag: String) {
+		let quote = UInt8(ascii: "\"")
+		let bytes = eTag.utf8
+		guard bytes.count >= 2, bytes.first == quote, bytes.last == quote, bytes.dropFirst().dropLast().allSatisfy({ (0x21 ... 0x7E).contains($0) && $0 != quote }) else {
+			return nil
+		}
+		self.init(eTag)
+	}
+}
+
 extension CloudItemMetadata {
 	init(_ propfindResponseElement: PropfindResponseElement, cloudPath: CloudPath) {
-		self.init(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: propfindResponseElement.collection ? .folder : .file, lastModifiedDate: propfindResponseElement.lastModified, size: propfindResponseElement.contentLength)
+		let version = propfindResponseElement.collection ? nil : propfindResponseElement.eTag.flatMap { CloudItemVersion(eTag: $0) }
+		self.init(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: propfindResponseElement.collection ? .folder : .file, lastModifiedDate: propfindResponseElement.lastModified, size: propfindResponseElement.contentLength, version: version)
 	}
 }
 
@@ -26,7 +39,7 @@ extension CloudItemMetadata {
  Cloud provider for WebDAV.
  */
 public final class WebDAVCloudProvider: CloudProvider {
-	private static let defaultPropertyNames = ["getlastmodified", "getcontentlength", "resourcetype"]
+	private static let defaultPropertyNames = ["getlastmodified", "getcontentlength", "getetag", "resourcetype"]
 
 	private let client: WebDAVClient
 	let directoryContentCache: DirectoryContentCache
@@ -152,8 +165,9 @@ public final class WebDAVCloudProvider: CloudProvider {
 		}
 	}
 
+	/// With `CloudUploadMode.replaceVersion(_:)`, the provider compares the file's ETag before the transfer, and the server compares it again when it stores the file (`If-Match`). A server that ignores the header replaces a version that was saved after the first comparison.
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
@@ -161,17 +175,14 @@ public final class WebDAVCloudProvider: CloudProvider {
 		let url = try resolvedURL(for: cloudPath)
 		let phases = Progress.phases(of: progress, 999)
 		do {
-			// A PUT request on an existing file succeeds regardless of `replaceExisting`, so the metadata is fetched first to make that distinction.
-			do {
-				let metadata = try await getItemMetadata(at: cloudPath)
-				if !replaceExisting || metadata.itemType == .folder {
-					throw CloudProviderError.itemAlreadyExists
-				}
-			} catch CloudProviderError.itemNotFound {
-				// no-op
-			}
+			let expectedETag = mode.expectedVersion?.value
+			try await checkUploadTarget(at: cloudPath, mode: mode)
 			try Task.checkCancellation()
-			_ = try await client.PUT(url: url, fileURL: localFile.url, progress: phases[0], onTaskCreation: onTaskCreation)
+			do {
+				_ = try await client.PUT(url: url, fileURL: localFile.url, ifMatch: expectedETag, progress: phases[0], onTaskCreation: onTaskCreation)
+			} catch WebDAVError.httpError(statusCode: 412) where expectedETag != nil {
+				throw CloudProviderError.itemAlreadyExists
+			}
 		} catch {
 			switch error {
 			case WebDAVError.httpError(statusCode: 409), WebDAVError.httpError(statusCode: 404):
@@ -184,7 +195,16 @@ public final class WebDAVCloudProvider: CloudProvider {
 		}
 		let metadata = try await getItemMetadata(at: cloudPath)
 		phases.completeTransfer()
-		return metadata
+		return metadata.replacingVersion(with: nil)
+	}
+
+	/// Checks that the mode allows an upload to the path. A PUT request without a condition replaces an existing file regardless of the mode, so the metadata is fetched first.
+	private func checkUploadTarget(at cloudPath: CloudPath, mode: CloudUploadMode) async throws {
+		do {
+			try await mode.checkTarget(getItemMetadata(at: cloudPath))
+		} catch CloudProviderError.itemNotFound {
+			try mode.checkTarget(nil)
+		}
 	}
 
 	@concurrent

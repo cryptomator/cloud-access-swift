@@ -180,8 +180,7 @@ struct SMBDirectoryEntry {
 	/// `nil` if the name isn't valid UTF-16.
 	let name: String?
 	let itemType: CloudItemType
-	let lastWriteTime: SMBFileTime
-	let size: UInt64
+	let version: SMBFileVersion
 
 	/// Decodes the output of one `QUERY_DIRECTORY` and passes each entry but those of the folder itself and its parent to `body`.
 	static func decode(_ output: Data, _ body: (SMBDirectoryEntry) throws -> Void) throws {
@@ -209,9 +208,9 @@ struct SMBDirectoryEntry {
 	private init(from reader: inout SMBByteReader) throws {
 		// The index, the creation time and the access time.
 		try reader.skip(4 + 16)
-		self.lastWriteTime = try SMBFileTime(rawValue: reader.readUInt64())
-		try reader.skip(8)
-		self.size = try SMBResponse.checkedSize(reader.readUInt64())
+		let lastWriteTime = try SMBFileTime(rawValue: reader.readUInt64())
+		let changeTime = try SMBFileTime(rawValue: reader.readUInt64())
+		self.version = try SMBFileVersion(size: SMBResponse.checkedSize(reader.readUInt64()), lastWriteTime: lastWriteTime, changeTime: changeTime)
 		try reader.skip(8)
 		let attributes = try SMBFileAttributes(rawValue: reader.readUInt32())
 		let nameLength = try Int(reader.readUInt32())

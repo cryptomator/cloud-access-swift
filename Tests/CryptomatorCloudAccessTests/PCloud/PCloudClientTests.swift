@@ -96,10 +96,10 @@ extension UnitTests {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 42), onRequest: requests.record)]
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 
-			let metadata = try await client.upload(fromFile: fileURL, parentID: 3, name: "a+b.txt", progress: nil, onTaskCreation: nil)
+			let uploadedFile = try await client.upload(fromFile: fileURL, parentID: 3, name: "a+b.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
 
 			let request = try #require(requests.requests.first)
-			#expect(metadata.identifier == 42)
+			#expect(uploadedFile.metadata.identifier == 42)
 			#expect(request.httpMethod == "POST")
 			#expect(request.url?.path == "/uploadfile")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
@@ -172,7 +172,7 @@ extension UnitTests {
 			]
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 
-			await #expect(throws: CloudProviderError.noInternetConnection) { try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil) }
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await client.download(PCloudMockResponse.link, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil) }
 		}
 
@@ -185,7 +185,7 @@ extension UnitTests {
 			URLProtocolMock.requestHandler = Array(repeating: { _ in throw URLError(.cancelled) }, count: 3)
 			let operations: [@Sendable () async throws -> Void] = [
 				{ _ = try await client.listFolder(0, to: listingURL) },
-				{ _ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", progress: nil, onTaskCreation: nil) },
+				{ _ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil) },
 				{ try await client.download(PCloudMockResponse.link, to: downloadURL, progress: nil, onTaskCreation: nil) }
 			]
 
@@ -408,7 +408,7 @@ extension UnitTests {
 
 			_ = try await backgroundClient.listFolder(0, to: listingURL())
 			try await backgroundClient.download(PCloudMockResponse.link, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
-			_ = try await backgroundClient.upload(fromFile: fileURL, parentID: 0, name: "a.txt", progress: nil, onTaskCreation: nil)
+			_ = try await backgroundClient.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
 
 			#expect(markers.withLock { $0 } == ["metadata", "transfer", "transfer"])
 		}
@@ -429,7 +429,7 @@ extension UnitTests {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 
 			_ = try await client.getFileLink(fileID: 5)
-			_ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", progress: nil, onTaskCreation: nil)
+			_ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
 			try await client.download(PCloudMockResponse.link, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
 
 			let log = logCapture.joinedMessages
@@ -454,7 +454,7 @@ extension UnitTests {
 			var errors = [Error]()
 
 			do {
-				_ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", progress: nil, onTaskCreation: nil)
+				_ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
 			} catch {
 				errors.append(error)
 			}
@@ -531,6 +531,9 @@ extension PCloudClient {
 enum PCloudMockResponse {
 	static let link = PCloudFileLink(hosts: ["c1.pcloud.com"], path: "/SECRETPATH/file.txt", dwltag: "SECRETTAG")
 
+	/// A hash above `Int64.max`.
+	static let hash: UInt64 = 9_876_543_210_987_654_321
+
 	static func result(_ code: Int) -> String {
 		return #"{"result":\#(code),"error":"Error \#(code)."}"#
 	}
@@ -539,20 +542,31 @@ enum PCloudMockResponse {
 		return #"{"result":0,"metadata":{"isfolder":true,"name":"\#(name)","folderid":\#(id),"modified":1792056600,"contents":[\#(contents.joined(separator: ","))]}}"#
 	}
 
-	static func fileEntry(id: UInt64, name: String, size: Int = 7) -> String {
-		return #"{"isfolder":false,"name":"\#(name)","fileid":\#(id),"modified":1792056600,"size":\#(size)}"#
+	static func fileEntry(id: UInt64, name: String, size: Int = 7, hash: UInt64 = hash) -> String {
+		return #"{"isfolder":false,"name":"\#(name)","fileid":\#(id),"modified":1792056600,"size":\#(size),"hash":\#(hash)}"#
 	}
 
 	static func folderEntry(id: UInt64, name: String) -> String {
 		return #"{"isfolder":true,"name":"\#(name)","folderid":\#(id),"modified":1792056600}"#
 	}
 
-	static func file(id: UInt64, name: String = "file.txt", size: Int = 7) -> String {
-		return #"{"result":0,"metadata":\#(fileEntry(id: id, name: name, size: size))}"#
+	static func file(id: UInt64, name: String = "file.txt", size: Int = 7, hash: UInt64 = hash) -> String {
+		return #"{"result":0,"metadata":\#(fileEntry(id: id, name: name, size: size, hash: hash))}"#
 	}
 
 	static func uploadedFile(id: UInt64, name: String = "file.txt", size: Int = 7) -> String {
 		return #"{"result":0,"fileids":[\#(id)],"metadata":[\#(fileEntry(id: id, name: name, size: size))]}"#
+	}
+
+	/// The response of an upload whose metadata has the key `conflicted`, as pCloud marks a copy that it stored beside the file of the name.
+	static func conflictedFile(id: UInt64, name: String = "file [conflicted].txt", hash: UInt64? = hash, conflicted: String = "true") -> String {
+		let hashMember = hash.map { #","hash":\#($0)"# } ?? ""
+		return #"{"result":0,"fileids":[\#(id)],"metadata":[{"isfolder":false,"name":"\#(name)","fileid":\#(id),"parentfolderid":0,"modified":1792056600,"size":7\#(hashMember),"conflicted":\#(conflicted)}]}"#
+	}
+
+	/// The metadata of the copy that `conflictedFile(id:)` reports.
+	static func conflictedCopy(id: UInt64, name: String = "file [conflicted].txt", parentFolderID: UInt64 = 0, hash: UInt64 = hash) -> String {
+		return #"{"result":0,"metadata":{"isfolder":false,"name":"\#(name)","fileid":\#(id),"parentfolderid":\#(parentFolderID),"modified":1792056600,"size":7,"hash":\#(hash)}}"#
 	}
 
 	static func fileLink() -> String {

@@ -500,7 +500,7 @@ extension UnitTests {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "upload.txt")
 
 			try await client.download(key: "file.txt", listedETag: nil, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
-			try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil)
+			try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", ifMatch: nil, progress: nil, onTaskCreation: nil)
 
 			let sentRequests = requests.requests
 			#expect(sentRequests.map(\.httpMethod) == ["GET", "PUT"])
@@ -512,6 +512,22 @@ extension UnitTests {
 			}
 			#expect(try #require(sentRequests.last?.url?.query).contains("X-Amz-SignedHeaders=content-type%3Bhost"))
 			#expect(try Data("content".utf8) == Data(contentsOf: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)))
+		}
+
+		/// S3 rejects a presigned request whose signed header has another value than the one it was signed with.
+		@Test
+		func conditionalUploadSendsIfMatchAsSigned() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(onRequest: requests.record)]
+
+			try await client.upload(key: "file.txt", fromFile: makeLocalFile(in: tmpDirURL, named: "upload.txt"), contentType: "text/plain", ifMatch: "\"v1\"", progress: nil, onTaskCreation: nil)
+
+			let request = try #require(requests.requests.first)
+			let eTag = try #require(request.value(forHTTPHeaderField: "If-Match"))
+			let date = try #require(URLProtocolMock.queryParameter("X-Amz-Date", of: request).flatMap(S3ClientTests.dateFormatter.date(from:)))
+			let presignedURL = S3Signer(credential: .stub).presignedURL(method: "PUT", url: client.endpoint.url(forKey: "file.txt"), headers: ["Content-Type": "text/plain", "If-Match": eTag], expiresIn: 3000, date: date)
+			#expect(eTag == "\"v1\"")
+			#expect(request.url == presignedURL)
 		}
 
 		@Test
@@ -531,7 +547,7 @@ extension UnitTests {
 
 			_ = try await backgroundClient.listObjectsV2(prefix: "", delimiter: "/", continuationToken: nil, maxKeys: 1)
 			try await backgroundClient.download(key: "file.txt", listedETag: nil, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
-			try await backgroundClient.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil)
+			try await backgroundClient.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", ifMatch: nil, progress: nil, onTaskCreation: nil)
 
 			#expect(markers.withLock { $0 } == ["metadata", "transfer", "transfer"])
 		}
@@ -565,7 +581,7 @@ extension UnitTests {
 				{ _ = try await client.listObjectsV2(prefix: "", delimiter: "/", continuationToken: nil, maxKeys: 1) },
 				{ try await client.download(key: "file.txt", listedETag: nil, to: downloadURL, progress: nil, onTaskCreation: nil) },
 				{ try await client.download(key: "file.txt", listedETag: nil, to: downloadURL, progress: nil, onTaskCreation: nil) },
-				{ try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil) }
+				{ try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", ifMatch: nil, progress: nil, onTaskCreation: nil) }
 			]
 			var errors = [Error]()
 

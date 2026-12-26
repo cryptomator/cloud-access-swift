@@ -114,7 +114,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 	}
 
 	@concurrent
-	func uploadFile(from cleartextLocalURL: URL, to cleartextCloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from cleartextLocalURL: URL, to cleartextCloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(cleartextLocalURL.isFileURL)
 		try Task.checkCancellation()
 		let cleartextFile = try LocalUploadFile(cleartextLocalURL)
@@ -135,7 +135,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			throw CloudProviderError.itemTypeMismatch
 		}
 		try Task.checkCancellation()
-		let ciphertextMetadata = try await delegate.uploadFile(from: ciphertextLocalURL, to: ciphertextCloudPath, replaceExisting: replaceExisting, progress: phases[0], onTaskCreation: onTaskCreation)
+		let ciphertextMetadata = try await delegate.uploadFile(from: ciphertextLocalURL, to: ciphertextCloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
 		let cleartextMetadata = try cleartextMetadata(ciphertextMetadata, cleartextParentPath: cleartextCloudPath.deletingLastPathComponent(), parentDirId: parentDirId)
 		phases.completeTransfer()
 		return cleartextMetadata
@@ -386,7 +386,9 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		let cleartextName = try cryptor.decryptFileName(ciphertextBaseName, dirId: parentDirId, encoding: layout.fileNameEncoding)
 		let cleartextPath = cleartextParentPath.appendingPathComponent(cleartextName)
 		let cleartextSize = try cleartextSize(ciphertextMetadata.size, itemType: itemType)
-		return CloudItemMetadata(name: cleartextName, cloudPath: cleartextPath, itemType: itemType, lastModifiedDate: ciphertextMetadata.lastModifiedDate, size: cleartextSize)
+		// A folder's or symlink's metadata can be that of its ciphertext file, which has a version.
+		let version = itemType == .file ? ciphertextMetadata.version : nil
+		return CloudItemMetadata(name: cleartextName, cloudPath: cleartextPath, itemType: itemType, lastModifiedDate: ciphertextMetadata.lastModifiedDate, size: cleartextSize, version: version)
 	}
 
 	private func cleartextSize(_ ciphertextSize: Int?, itemType: CloudItemType) throws -> Int? {

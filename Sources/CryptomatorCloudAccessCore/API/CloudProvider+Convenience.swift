@@ -33,8 +33,8 @@ public extension CloudProvider {
 	 Convenience wrapper for `uploadFile()` that ignores the progress and the underlying task.
 	 */
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool) async throws -> CloudItemMetadata {
-		try await uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil)
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode) async throws -> CloudItemMetadata {
+		try await uploadFile(from: localURL, to: cloudPath, mode: mode, progress: nil, onTaskCreation: nil)
 	}
 
 	/**

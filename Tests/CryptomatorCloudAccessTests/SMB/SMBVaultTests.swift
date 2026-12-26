@@ -34,7 +34,7 @@ extension UnitTests {
 		@Test
 		func shortenedFileIsListedUnderNewNameAfterDroppedMove() async throws {
 			let vault = try makeVault()
-			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, replaceExisting: false)
+			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, mode: .createOnly)
 			let newPath = CloudPath("/\(String(repeating: "b", count: 200))")
 			server.reactOnce(to: { if case let .rename(_, target, _) = $0 { target.hasSuffix(".c9s") } else { false } }, with: { _ in .cut(applied: true) })
 
@@ -52,7 +52,7 @@ extension UnitTests {
 				try await vault.createFolder(at: longPath)
 				try await vault.deleteFolder(at: longPath)
 			} else {
-				_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, replaceExisting: false)
+				_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, mode: .createOnly)
 				try await vault.deleteFile(at: longPath)
 			}
 
@@ -70,7 +70,7 @@ extension UnitTests {
 		@Test
 		func cancelledDeletionOfShortenedFileIsFinished() async throws {
 			let vault = try makeVault()
-			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, replaceExisting: false)
+			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath, mode: .createOnly)
 			let folder = try #require(server.paths.first { $0.hasSuffix(".c9s\\") })
 			server.withTree { tree in (0 ..< 20).forEach { tree.addFile("\(folder)extra \($0)") } }
 			let canceller = TaskCanceller<Void>()
@@ -90,7 +90,7 @@ extension UnitTests {
 			let paths = server.paths
 			try await vault.createFolder(at: longPath)
 			try await vault.createFolder(at: longPath.appendingPathComponent("sub"))
-			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath.appendingPathComponent("sub/file"), replaceExisting: false)
+			_ = try await vault.uploadFile(from: makeLocalFile(in: tmpDirURL), to: longPath.appendingPathComponent("sub/file"), mode: .createOnly)
 
 			try await vault.deleteFolder(at: longPath)
 

@@ -326,7 +326,7 @@ actor IntegrationFixtures {
 			case let .folder(cloudPath):
 				try await provider.createFolder(at: cloudPath)
 			case let .file(localURL, cloudPath):
-				_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+				_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 			}
 		}
 	}

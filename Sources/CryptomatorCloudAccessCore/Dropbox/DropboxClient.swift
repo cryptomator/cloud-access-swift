@@ -13,16 +13,29 @@ import Foundation
 
  Requests are sent by a `BearerRequestSender`. A 429, a 5xx and a 409 for too many write operations are retried. A retry of a 429 waits for its `retry_after`, capped at 60 seconds. Transient transport errors are retried only for requests that are safe to repeat, because a repeated write could be applied twice.
 
- A folder creation or an `add` upload that is repeated after a 5xx can conflict with its own earlier attempt, so a taken name (`DropboxError.isNameTaken`) then throws the error of that 5xx. A repeated move or `overwrite` upload never conflicts with its own result, so its conflict is reported.
+ A folder creation or an `add` upload that is repeated after a 5xx can conflict with its own earlier attempt, so a taken name (`DropboxError.isNameTaken`) then throws the error of that 5xx. A repeated move or `overwrite` upload never conflicts with its own result, so its conflict is reported. So is that of an `update` upload, although it can conflict with its own result, because its caller compares the file again after any refusal.
 
  The `Dropbox-API-Arg` and `Dropbox-API-Result` headers are logged, because they hold paths and metadata but no credentials. Thrown errors never contain a request URL.
  */
 final class DropboxClient: SplitSessionClient, Sendable {
 	typealias TokenSource = any BearerTokenSource
 
-	enum WriteMode: String, Encodable, Sendable {
+	enum WriteMode: Equatable, Encodable, Sendable {
 		case add
 		case overwrite
+		/// Replaces the file only if it still has the given `rev`. Otherwise, also if no file exists at the path, Dropbox answers with a conflict (`DropboxError.isNameTaken`).
+		case update(rev: String)
+
+		func encode(to encoder: any Encoder) throws {
+			switch self {
+			case .add:
+				try "add".encode(to: encoder)
+			case .overwrite:
+				try "overwrite".encode(to: encoder)
+			case let .update(rev):
+				try [".tag": "update", "update": rev].encode(to: encoder)
+			}
+		}
 	}
 
 	private static let logLabel = "DropboxClient"

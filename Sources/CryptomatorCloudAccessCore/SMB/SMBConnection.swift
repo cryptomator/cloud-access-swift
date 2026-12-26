@@ -63,12 +63,19 @@ actor SMBConnection {
 		return session
 	}
 
-	/// Opens or creates an item. The caller closes it. It can sign in first, so don't call it in `withoutCancellation` before the commit point.
-	func open(_ path: String, _ options: SMBOpenOptions) async throws -> SMBOpenFile {
+	/**
+	 Opens or creates an item. The caller closes it. Without `session`, it can sign in first, so don't call it like that in `withoutCancellation` before the commit point.
+
+	 - Parameter session: The only session in which the item may be opened, or `nil` for the current one or a new one.
+	 */
+	func open(_ path: String, _ options: SMBOpenOptions, in session: SMBSession? = nil) async throws -> SMBOpenFile {
+		if let session {
+			return try await session.open(path, options)
+		}
 		do {
-			return try await session().open(path, options)
+			return try await self.session().open(path, options)
 		} catch let error as SMBConnectionLostError where !error.wasSent && !error.isTimeLimit && error.phase == .ready {
-			return try await session().open(path, options)
+			return try await self.session().open(path, options)
 		}
 	}
 

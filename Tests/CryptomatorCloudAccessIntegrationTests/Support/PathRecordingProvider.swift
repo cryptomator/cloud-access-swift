@@ -90,8 +90,8 @@ final class PathRecordingProvider: CloudProvider {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
-		let metadata = try await delegate.uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		let metadata = try await delegate.uploadFile(from: localURL, to: cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 		record(.uploadFile, cloudPath)
 		return metadata
 	}

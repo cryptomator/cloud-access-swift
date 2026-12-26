@@ -195,34 +195,44 @@ public final class SFTPCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		}
 	}
 
-	/// An upload whose connection ends fails with `CloudProviderError.noInternetConnection`, unless the file is provably in place.
+	/**
+	 An upload whose connection ends fails with `CloudProviderError.noInternetConnection`, unless the file is provably in place.
+
+	 With `CloudUploadMode.replaceVersion(_:)`, the provider compares the file's size and modification date before the transfer and again right before it renames the uploaded file. SFTP has no condition for a renaming, so a change between that last look and the renaming goes unnoticed. A change that keeps the size and the date goes unnoticed, too, and SFTP counts the date in whole seconds. On a server without OpenSSH's `posix-rename` extension, the provider also compares the old file after it moved it aside, and puts another version back. If the server refuses that, a version that was saved between the last look and the renaming stays in the folder under a temporary name, and so does the uploaded file.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
 		try cloudPath.checkAsTarget()
 		try checkResolvable(cloudPath)
 		let phases = Progress.phases(of: progress, 999)
-		return try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting))", onlyReads: false) { operation in
-			let target = try await operation.withChannel { try await self.findUploadTarget(at: operation.path(for: cloudPath), replaceExisting: replaceExisting, on: $0) }
-			let upload = SFTPUpload(client: self.client, target: target, replacesExisting: replaceExisting)
+		return try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode))", onlyReads: false) { operation in
+			let target = try await operation.withChannel { try await self.findUploadTarget(at: operation.path(for: cloudPath), mode: mode, on: $0) }
+			let upload = SFTPUpload(client: self.client, target: target, mode: mode)
 			let attributes = try await upload.run(localFile, progress: phases[0], operation)
 			phases.completeTransfer()
-			return SFTPItem(attributes: attributes).metadata(at: cloudPath, isAlias: false)
+			return SFTPItem(attributes: attributes).metadata(at: cloudPath, isAlias: false).replacingVersion(with: nil)
 		}
 	}
 
-	private func findUploadTarget(at path: [UInt8], replaceExisting: Bool, on channel: SFTPChannel) async throws -> SFTPUpload.Target {
+	private func findUploadTarget(at path: [UInt8], mode: CloudUploadMode, on channel: SFTPChannel) async throws -> SFTPUpload.Target {
 		do {
 			let item = try await channel.lookUp(path)
-			guard replaceExisting, item.itemType == .file else {
+			guard mode != .createOnly, item.itemType == .file, item.attributes.isReplaceable(in: mode) else {
 				throw CloudProviderError.itemAlreadyExists
 			}
 			// A rename onto a link would replace the link instead of its target.
-			return try await SFTPUpload.Target(path: item.isLink ? channel.resolve(path) : path, attributes: item.attributes)
+			return try await item.isLink ? SFTPUpload.Target(path: channel.resolve(path), linkPath: path, attributes: item.attributes) : SFTPUpload.Target(path: path, linkPath: nil, attributes: item.attributes)
 		} catch CloudProviderError.itemNotFound {
-			return SFTPUpload.Target(path: path, attributes: nil)
+			guard mode.expectedVersion == nil else {
+				throw CloudProviderError.itemAlreadyExists
+			}
+			return SFTPUpload.Target(path: path, linkPath: nil, attributes: nil)
+		} catch SFTPError.status(SFTPStatus.noSuchFile) where mode.expectedVersion != nil {
+			// The folder that a link leads to is gone, and the file with it. Another mode must not take the link's name for free, because the upload would replace the link.
+			throw CloudProviderError.itemAlreadyExists
 		}
 	}
 

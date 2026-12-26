@@ -34,12 +34,13 @@ extension UnitTests {
 			var random = SplitMix64(state: 11)
 			var outcomes = [UploadOutcome: Int]()
 			var falseSuccessCount = 0
+			var movedAsideCount = 0
 			for index in 0 ..< SFTPUploadRandomTests.runCount {
 				let run = UploadRun(random: SplitMix64(state: random.next()))
 				server.withState { run.prepare(&$0) }
 				let outcome: UploadOutcome
 				do {
-					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: run.replacesExisting, progress: nil, onTaskCreation: nil)
+					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: run.mode, progress: nil, onTaskCreation: nil)
 					outcome = .success
 				} catch CloudProviderError.itemAlreadyExists {
 					outcome = .itemAlreadyExists
@@ -54,16 +55,21 @@ extension UnitTests {
 				if outcome == .success, !run.wasPlaced {
 					falseSuccessCount += 1
 				}
+				if run.wasOtherVersionMovedAside {
+					movedAsideCount += 1
+				}
 				let violations = run.violations(outcome, server.files)
 				#expect(violations.isEmpty, "Run \(index), \(outcome): \(violations)")
-				// After a loss, the upload only looks.
+				// After a loss, the upload only looks. It may delete the temporary file only if the loss hit the last look, before any rename was sent.
 				let logAfterLoss = server.operationLog(afterConnectionWith: "close")
-				#expect(logAfterLoss.allSatisfy { $0.hasPrefix("lstat") }, "Run \(index): \(logAfterLoss)")
+				let isLossOfLastLook = run.mode.expectedVersion != nil && server.log(startingWith: "rename").isEmpty && server.log(startingWith: "replace").isEmpty
+				#expect(logAfterLoss.allSatisfy { $0.hasPrefix("lstat") || isLossOfLastLook && $0 == "removeFile /home/TEMP" }, "Run \(index): \(logAfterLoss)")
 				server.clearLog()
 			}
 			// Every outcome must have been met often enough to say something.
 			#expect(outcomes.count == 4 && outcomes.values.allSatisfy { $0 > 30 }, "\(outcomes)")
 			#expect(falseSuccessCount < 10)
+			#expect(movedAsideCount > 10, "\(movedAsideCount)")
 			#expect(server.leaks.isEmpty)
 		}
 	}
@@ -83,10 +89,10 @@ private final class UploadRun: @unchecked Sendable {
 	/// As long as the new content.
 	static let similarOldContent = "old content"
 
-	let replacesExisting: Bool
+	let mode: CloudUploadMode
 	private let supportsReplace: Bool
 	private let oldContent: String?
-	private let looksLikeNew: Bool
+	private let oldTime: UInt32
 	private let lossRate: Double
 	private let refusalRate: Double
 	private let otherClientRate: Double
@@ -98,25 +104,38 @@ private final class UploadRun: @unchecked Sendable {
 	private var lackedACompleteVersion = false
 	private var lastTargetContent: String?
 	private var replacedAnotherFile = false
+	/// The contents of the files that weren't the expected version after the last request. The upload can notice them, so it must not destroy them.
+	private var otherVersions = Set<Data>()
+	private var isAfterOtherClient = false
+	private var destroyedAnotherVersion = false
+	/// Whether the swap moved a file aside that another client had saved right before.
+	private(set) var wasOtherVersionMovedAside = false
 
 	init(random: SplitMix64) {
 		var random = random
-		self.replacesExisting = Double.random(in: 0 ..< 1, using: &random) < 0.7
+		let replacesExisting = Double.random(in: 0 ..< 1, using: &random) < 0.7
 		self.supportsReplace = Bool.random(using: &random)
-		self.looksLikeNew = Bool.random(using: &random)
+		let looksLikeNew = Bool.random(using: &random)
+		self.oldTime = looksLikeNew ? SFTPFileSystemFake().time : 500
 		let hasOldFile = replacesExisting && Double.random(in: 0 ..< 1, using: &random) < 0.85
 		self.oldContent = hasOldFile ? (looksLikeNew ? UploadRun.similarOldContent : "old") : nil
 		self.lossRate = [0, 0.1, 0.3, 0.5].randomElement(using: &random) ?? 0
 		self.refusalRate = [0, 0, 0, 0.2].randomElement(using: &random) ?? 0
 		self.otherClientRate = [0, 0, 0.2, 0.4].randomElement(using: &random) ?? 0
+		let namesVersion = Bool.random(using: &random)
 		self.random = random
+		if let oldContent, namesVersion, let version = SFTPNodeFake(.file(Data(oldContent.utf8)), modificationTime: oldTime, permissions: 0).attributes.version {
+			self.mode = .replaceVersion(version)
+		} else {
+			self.mode = replacesExisting ? .replace : .createOnly
+		}
 	}
 
 	func prepare(_ state: inout SFTPServerFake.State) {
 		state.files = SFTPFileSystemFake()
 		state.files.addFolder("/home")
 		if let oldContent {
-			state.files.addFile(UploadRun.target, oldContent, time: looksLikeNew ? state.files.time : 500)
+			state.files.addFile(UploadRun.target, oldContent, time: oldTime)
 		}
 		state.supportsReplace = supportsReplace
 		state.chooseFault = { self.chooseFault(for: $0) }
@@ -131,7 +150,10 @@ private final class UploadRun: @unchecked Sendable {
 		// The temporary file is complete once it is closed.
 		if request.hasPrefix("close /home/.cryptomator") {
 			isCommitting = true
-			return nil
+			return chooseOtherClientFault(rate: otherClientRate)
+		}
+		if request.hasPrefix("rename \(UploadRun.target) "), let fault = chooseOtherClientFault(rate: 0.5) {
+			return fault
 		}
 		guard isCommitting, ["rename", "replace", "lstat", "removeFile"].contains(where: request.hasPrefix) else {
 			return nil
@@ -149,10 +171,19 @@ private final class UploadRun: @unchecked Sendable {
 		return nil
 	}
 
+	/// Lets another client act before a request after which an upload that replaces a version still looks at the file.
+	private func chooseOtherClientFault(rate: Double) -> SFTPFault? {
+		guard mode.expectedVersion != nil, Double.random(in: 0 ..< 1, using: &random) < rate else {
+			return nil
+		}
+		return .otherClient(makeOtherClientAction())
+	}
+
 	private func makeOtherClientAction() -> @Sendable (inout SFTPFileSystemFake) -> Void {
 		let choice = Int.random(in: 0 ..< 6, using: &random)
 		return { files in
 			self.didOtherClientAct = true
+			self.isAfterOtherClient = true
 			switch choice {
 			case 0:
 				files.remove(UploadRun.target)
@@ -176,13 +207,32 @@ private final class UploadRun: @unchecked Sendable {
 
 	private func observe(_ files: SFTPFileSystemFake) {
 		let targetContent = files.content(UploadRun.target)
+		observeOtherVersions(files)
 		wasPlaced = wasPlaced || targetContent == UploadRun.newContent
-		if !replacesExisting, let lastTargetContent, lastTargetContent != UploadRun.newContent, targetContent == UploadRun.newContent {
+		if mode == .createOnly, let lastTargetContent, lastTargetContent != UploadRun.newContent, targetContent == UploadRun.newContent {
 			replacedAnotherFile = true
 		}
 		lastTargetContent = targetContent
 		if isCommitting, !didOtherClientAct, oldContent != nil, !hasCompleteVersion(files) {
 			lackedACompleteVersion = true
+		}
+	}
+
+	private func observeOtherVersions(_ files: SFTPFileSystemFake) {
+		guard let expectedVersion = mode.expectedVersion, isCommitting else {
+			return
+		}
+		let versions = Set(files.nodes.values.filter { $0.attributes.version != expectedVersion }.compactMap(\.data))
+		if isAfterOtherClient {
+			// What it just saved can be replaced by the request that follows at once, which no look can prevent.
+			otherVersions.formIntersection(versions)
+			isAfterOtherClient = false
+			return
+		}
+		destroyedAnotherVersion = destroyedAnotherVersion || !otherVersions.subtracting([Data(UploadRun.newContent.utf8)]).isSubset(of: versions)
+		otherVersions = versions
+		wasOtherVersionMovedAside = wasOtherVersionMovedAside || files.nodes.contains { path, node in
+			path != Array(UploadRun.target.utf8) && node.attributes.version != expectedVersion && node.data != nil && node.data != Data(UploadRun.newContent.utf8)
 		}
 	}
 
@@ -205,6 +255,9 @@ private final class UploadRun: @unchecked Sendable {
 		}
 		if replacedAnotherFile {
 			violations.append("another client's file was replaced without being asked to")
+		}
+		if destroyedAnotherVersion {
+			violations.append("another version was destroyed, although the upload could notice it")
 		}
 		guard !didOtherClientAct else {
 			return violations

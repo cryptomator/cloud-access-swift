@@ -11,7 +11,7 @@ import Foundation
 /**
  Sends Box API requests for one account on a `SplitURLSession`.
 
- Requests are sent by a `BearerRequestSender`. A 429, a server error and a 202 with `Retry-After` are retried, mutations included. Such a 202 means that a download or an upload isn't processed yet. Because Box may have applied a mutation that it answered with a server error, a taken name after such an attempt is reported as that server error. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
+ Requests are sent by a `BearerRequestSender`. A 429, a server error and a 202 with `Retry-After` are retried, mutations included. Such a 202 means that a download or an upload isn't processed yet. Because Box may have applied a mutation that it answered with a server error, a taken name after such an attempt is reported as that server error, unless the request requires an `etag`. Transient transport errors are retried only for a `GET`, because a repeated mutation could be applied twice.
 
  The bodies of metadata responses and of single-request uploads aren't logged, because they name the account, e.g., by its login email. Downloads redirect to a pre-authenticated URL on another host, which the log shows only as its origin. Thrown errors never contain a request URL.
  */
@@ -100,12 +100,18 @@ final class BoxClient: SplitSessionClient, Sendable {
 
 	/// Uploads the file as `name` into the folder in a single request.
 	func uploadNewFile(from fileURL: URL, name: String, parentID: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
-		return try await uploadMultipart(BoxClient.uploadURL("/files/content"), attributes: BoxItemRequest(name: name, parent: BoxParentReference(id: parentID)), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
+		return try await uploadMultipart(HTTPClientSupport.request("POST", BoxClient.uploadURL("/files/content")), attributes: BoxItemRequest(name: name, parent: BoxParentReference(id: parentID)), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
-	/// Uploads the file as a new version of an existing file in a single request. It sends no name, because Box would rename the file to it, which undoes a move that landed after the file was resolved.
-	func uploadFileVersion(from fileURL: URL, fileID: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
-		return try await uploadMultipart(BoxClient.uploadURL(BoxClient.filePath(id: fileID) + "/content"), attributes: BoxVersionAttributes(), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
+	/**
+	 Uploads the file as a new version of an existing file in a single request. It sends no name, because Box would rename the file to it, which undoes a move that landed after the file was resolved.
+
+	 - Parameter eTag: The `etag` that the existing file must still have, or `nil` for any. Box answers 412 if the file has another one.
+	 */
+	func uploadFileVersion(from fileURL: URL, fileID: String, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
+		var request = try HTTPClientSupport.request("POST", BoxClient.uploadURL(BoxClient.filePath(id: fileID) + "/content"))
+		request.setValue(eTag, forHTTPHeaderField: "If-Match")
+		return try await uploadMultipart(request, attributes: BoxVersionAttributes(), from: fileURL, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
 	func createUploadSession(parentID: String, name: String, fileSize: Int64) async throws -> BoxUploadSession {
@@ -143,11 +149,13 @@ final class BoxClient: SplitSessionClient, Sendable {
 
 	 - Parameter url: The `commit` endpoint of the upload session.
 	 - Parameter digest: The `digest` header, `sha=` followed by the base64 SHA-1 of the file.
+	 - Parameter eTag: The `etag` that the file must still have if the session uploads a new version, or `nil` for any. Box answers 412 if the file has another one.
 	 - Throws: `BoxError.fileNotReady` if Box was still processing the upload after the last attempt.
 	 */
-	func commit(url: String, parts: [BoxPart], digest: String) async throws -> BoxFiles {
+	func commit(url: String, parts: [BoxPart], digest: String, ifMatch eTag: String?) async throws -> BoxFiles {
 		var request = try HTTPClientSupport.request("POST", HTTPClientSupport.uploadSessionURL(url, onDomain: "box.com", orThrow: BoxError.unexpectedContent), json: BoxCommitRequest(parts: parts))
 		request.setValue(digest, forHTTPHeaderField: "digest")
+		request.setValue(eTag, forHTTPHeaderField: "If-Match")
 		return try await BoxJSON.decode(BoxFiles.self, from: data(request))
 	}
 
@@ -193,7 +201,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 
 	// MARK: - Bodies
 
-	private func uploadMultipart(_ url: URL, attributes: some Encodable, from fileURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
+	private func uploadMultipart(_ request: URLRequest, attributes: some Encodable, from fileURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxFiles {
 		let boundary = "Boundary-\(UUID().uuidString)"
 		let attributesData = try JSONEncoder().encode(attributes)
 		// The body is written once, so that every attempt uploads it from the same file.
@@ -216,7 +224,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 		defer {
 			try? FileManager.default.removeItem(at: bodyFileURL)
 		}
-		var request = HTTPClientSupport.request("POST", url)
+		var request = request
 		request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 		request.setValue("application/json", forHTTPHeaderField: "Accept")
 		return try await BoxJSON.decode(BoxFiles.self, from: BoxClient.successfulBody(of: request) { policy in
@@ -241,7 +249,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 	 Sends a request and returns the body of its successful response.
 
 	 - Parameter send: Sends the request with the retry policy.
-	 - Throws: The errors of `successfulBody(of:_:for:)`. If the name is taken and Box answered an earlier attempt with a 5xx, after which that attempt's own result may hold the name, the error has the status of that 5xx.
+	 - Throws: The errors of `successfulBody(of:_:for:)`. If the name is taken and Box answered an earlier attempt with a 5xx, after which that attempt's own result may hold the name, the error has the status of that 5xx. A request with `If-Match` keeps the error for the taken name, because its caller compares the file again after any refusal.
 	 */
 	private static func successfulBody(of request: URLRequest, send: (RetryPolicy) async throws -> (HTTPURLResponse, SplitURLSession.Outcome)) async throws -> Data {
 		var ambiguousStatusCode: Int?
@@ -250,7 +258,7 @@ final class BoxClient: SplitSessionClient, Sendable {
 			return try successfulBody(of: response, outcome, for: request)
 		} catch let error as BoxError where error.isNameTaken {
 			// Replaced only here, so that the failure log keeps the 409.
-			guard let ambiguousStatusCode else {
+			guard let ambiguousStatusCode, request.value(forHTTPHeaderField: "If-Match") == nil else {
 				throw error
 			}
 			throw BoxError.apiError(statusCode: ambiguousStatusCode, code: nil, message: nil)

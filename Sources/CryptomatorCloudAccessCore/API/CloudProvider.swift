@@ -92,27 +92,31 @@ public protocol CloudProvider: Sendable {
 
 	 - Parameter localURL: The local URL of the file to upload. A symbolic link is followed, so its target is uploaded.
 	 - Parameter cloudPath: The cloud path of the desired upload location.
-	 - Parameter replaceExisting: If true, overwrite the existing file at `cloudPath`.
+	 - Parameter mode: What to do with a file that already exists at `cloudPath`.
 	 - Parameter progress: (Optional) A fresh `Progress` that the caller owns in order to observe the upload. The provider is its exclusive writer and sets its unit counts. It completes only when this method returns, not already when all bytes are transferred. If this method throws, it stays incomplete.
 	 - Parameter onTaskCreation: (Optional) Gets called at most once with the suspended `URLSessionUploadTask`, if the provider uploads the whole file with a single one. The provider awaits the closure before it resumes the task, so the closure must not resume the task. If the calling task is cancelled while the closure runs, the provider never resumes the `URLSessionUploadTask`, unless the upload passed its commit point before it created the task. Every provider that transfers over HTTP calls it, also through a vault provider, unless it uploads the file in chunks (see the provider's `uploadFile`). Through a vault provider, the encrypted file's size decides. The local file system, SMB and SFTP providers never do.
 	 - Precondition: `localURL` must be a file URL.
 	 - Postcondition: The file is stored at `cloudPath`.
 	 - Postcondition: The `size` property of the returned metadata is set to the size of the uploaded file in the cloud and must not be `nil`.
+	 - Postcondition: The `version` property of the returned metadata is `nil`, because some providers read the metadata after the upload, when another writer may already have replaced the file. Before a later upload with `.replaceVersion`, fetch the metadata and compare it.
 	 - Returns: The metadata of the uploaded file.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if no file exists at `localURL`, or if a symbolic link there points to a missing target.
 	   - `CloudProviderError.invalidPath` if `cloudPath` isn't absolute or has an empty, `.` or `..` component below the root. The local file system and SFTP providers also throw it for a path that contains a NUL character, and the SMB provider for one that contains a NUL character, a backslash or a colon, or a name of more than 255 UTF-16 code units. No request is sent.
-	   - `CloudProviderError.itemAlreadyExists` if the file already exists at the `cloudPath` with `!replaceExisting` or the cloud provider finds a folder instead of a file at `cloudPath` with `replaceExisting`. Even with `!replaceExisting`, the Microsoft Graph provider replaces an empty file at `cloudPath` if the uploaded file has more than 5 MiB, because an interrupted upload can leave such an empty file behind (see its `uploadFile`).
+	   - `CloudProviderError.itemAlreadyExists`, depending on `mode`:
+	     - With `.createOnly`, if a file or folder already exists at `cloudPath`. Even then, the Microsoft Graph provider replaces an empty file at `cloudPath` if the uploaded file has more than 5 MiB, because an interrupted upload can leave such an empty file behind (see its `uploadFile`).
+	     - With `.replace`, if the cloud provider finds a folder instead of a file at `cloudPath`.
+	     - With `.replaceVersion`, if the file at `cloudPath` isn't the given version anymore, or if no file exists there. An earlier attempt of the same upload can be the cause. How reliably each provider notices a change is described at `CloudUploadMode.replaceVersion(_:)`.
 	   - `CloudProviderError.itemTypeMismatch` if the local file system finds a folder instead of a file at `localURL` or as the target of a symbolic link there.
 	   - `CloudProviderError.quotaInsufficient` if the quota of the cloud provider is insufficient to fulfill the request.
-	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist.
+	   - `CloudProviderError.parentFolderDoesNotExist` if the parent folder of `cloudPath` does not exist. With `.replaceVersion`, a provider may throw `itemAlreadyExists` instead.
 	   - `CloudProviderError.uploadSourceSizeMismatch` if the provider detects that the local file's size changed during the upload, in which case no file is created or replaced at `cloudPath`. The S3, Dropbox and Box providers check it for the files that they upload in chunks, and the Microsoft Graph, SMB and SFTP providers for every file.
 	   - `CloudProviderError.unauthorized` if the request lacks valid authentication credentials.
 	   - `CloudProviderError.noInternetConnection` if there is no internet connection to handle the request.
 	   - `CancellationError` if the task was cancelled, or if the underlying SDK or the system cancelled a request.
 	 */
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata
 
 	/**
 	 Creates a folder.

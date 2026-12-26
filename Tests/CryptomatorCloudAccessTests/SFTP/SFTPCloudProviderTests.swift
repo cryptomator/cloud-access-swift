@@ -365,6 +365,33 @@ extension UnitTests {
 			let metadata = try await provider.downloadFile(from: CloudPath("/file"), to: localURL)
 			#expect(try Data(contentsOf: localURL) == Data("older".utf8))
 			#expect(metadata.lastModifiedDate == nil)
+			#expect(metadata.version == nil)
+		}
+
+		/// A small file is judged by its lookup and a large one by the open file.
+		@Test(arguments: [3, 100_000])
+		func versionOfAnUnchangedFile(size: Int) async throws {
+			let server = SFTPServerFake {
+				$0.files.addFile("/home/file", String(repeating: "a", count: size))
+				$0.files.addLink("/home/link", to: "file")
+				$0.files.addFolder("/home/folder")
+				$0.files.addLink("/home/dead-link", to: "missing")
+			}
+			let provider = try server.makeProvider()
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/file")).version)
+			let items = try await provider.fetchItemListExhaustively(forFolderAt: .root).items
+			#expect(items.reduce(into: [:]) { $0[$1.name] = $1.version } == ["file": version, "link": version])
+			#expect(try await provider.downloadFile(from: CloudPath("/file"), to: downloadURL).version == version)
+			for path in ["/folder", "/dead-link"] {
+				#expect(try await provider.fetchItemMetadata(at: CloudPath(path)).version == nil, "\(path)")
+			}
+			server.withState { $0.reportsDate = false }
+			#expect(try await provider.fetchItemMetadata(at: CloudPath("/file")).version == nil)
+			server.withState {
+				$0.reportsDate = true
+				$0.reportsSize = false
+			}
+			#expect(try await provider.fetchItemMetadata(at: CloudPath("/file")).version == nil)
 		}
 
 		@Test
@@ -832,20 +859,22 @@ extension UnitTests {
 		@Test
 		func shortenedFileLosesItsNameLast() async throws {
 			let server = SFTPServerFake {
-				// One channel deletes the files in the order in which they are sent.
-				$0.maxChannelCount = 1
 				$0.files.addFolder("/home/d")
 				$0.files.addFolder("/home/d/2")
 				$0.files.addFolder("/home/d/2/30")
 			}
 			let shortening = try VaultFormat7ShorteningProviderDecorator(delegate: server.makeProvider(), vaultPath: .root)
 			let cloudPath = CloudPath("/d/2/30/\(String(repeating: "n", count: 230)).c9r")
-			_ = try await shortening.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+			_ = try await shortening.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 			let namePath = try #require(server.files.paths().first { $0.hasSuffix("/name.c9s") })
 			server.withState { $0.files.addFile(namePath.replacing("name.c9s", with: "z")) }
 			server.clearLog()
 			try await shortening.deleteFile(at: cloudPath)
-			#expect(server.log(startingWith: "removeFile").map { $0.split(separator: "/").last } == ["contents.c9r", "z", "name.c9s"])
+			// The other files are deleted at the same time, so their order isn't fixed.
+			let deletedNames = server.log(startingWith: "removeFile").compactMap { $0.split(separator: "/").last }
+			#expect(deletedNames.count == 3)
+			#expect(Set(deletedNames.prefix(2)) == ["contents.c9r", "z"])
+			#expect(deletedNames.last == "name.c9s")
 			#expect(server.files.paths(below: "/home/d/2/30").isEmpty)
 		}
 
@@ -859,7 +888,7 @@ extension UnitTests {
 			try await provider.createFolder(at: CloudPath("/d/2"))
 			try await provider.createFolder(at: CloudPath("/d/2/30"))
 			let cloudPath = CloudPath("/d/2/30/\(String(repeating: "n", count: 230)).c9r")
-			_ = try await shortening.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+			_ = try await shortening.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 			server.fail("removeFile", .hold)
 			let task = Task { try await shortening.deleteFile(at: cloudPath) }
 			await server.waitForRequests("removeFile", count: 1)

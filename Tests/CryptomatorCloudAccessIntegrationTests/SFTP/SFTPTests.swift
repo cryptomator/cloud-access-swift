@@ -175,7 +175,7 @@ extension IntegrationTests.ProviderSpecific {
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("file.bin")
 				let versions = (0 ..< 20).map { patternedData(length: 100_000 + $0, seed: UInt32($0)) }
 				let reader = try SFTPCloudProvider(credential: IntegrationTestSecrets.sftpCredential())
-				_ = try await context.provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: versions[0]), to: cloudPath, replaceExisting: false)
+				_ = try await context.provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: versions[0]), to: cloudPath, mode: .createOnly)
 				// Signs in before the first replacement.
 				_ = try await reader.fetchItemMetadata(at: cloudPath)
 				let reading = Task {
@@ -189,7 +189,7 @@ extension IntegrationTests.ProviderSpecific {
 				}
 				do {
 					for version in versions.dropFirst() {
-						_ = try await context.provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: version), to: cloudPath, replaceExisting: true)
+						_ = try await context.provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: version), to: cloudPath, mode: .replace)
 					}
 				} catch {
 					reading.cancel()
@@ -219,12 +219,20 @@ extension IntegrationTests.ProviderSpecific {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, data: patternedData(length: 3 * 1024 * 1024, seed: 1))
 				let downloadURL = context.tmpDirURL.appending(component: "download", directoryHint: .notDirectory)
 
-				await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true) }
+				await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace) }
 				_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
 				let names = try await SFTPRawClient(credential: credential).names(inFolderAt: sandbox)
 
 				#expect(try Data(contentsOf: downloadURL) == Data("old content".utf8))
 				#expect(names == ["file.bin"])
+			}
+		}
+
+		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(SFTPTests.backend) { context in
+				let client = try SFTPRawClient(credential: IntegrationTestSecrets.sftpCredential())
+				try await expectUploadThroughTemporaryFileToLoseRace(in: context) { try await client.names(inFolderAt: $0) }
 			}
 		}
 
@@ -265,11 +273,11 @@ extension IntegrationTests.ProviderSpecific {
 				let sandbox = try await SFTPTests.makeLinks(in: context)
 				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "new content")
 				let downloadURL = context.tmpDirURL.appending(component: "download", directoryHint: .notDirectory)
-				_ = try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("file-link"), replaceExisting: true)
+				_ = try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("file-link"), mode: .replace)
 				_ = try await context.provider.downloadFile(from: sandbox.appendingPathComponent("file"), to: downloadURL)
 				let items = try await context.provider.fetchItemListExhaustively(forFolderAt: sandbox).items
-				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("dead-link"), replaceExisting: true) }
-				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("folder-link"), replaceExisting: true) }
+				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("dead-link"), mode: .replace) }
+				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: sandbox.appendingPathComponent("folder-link"), mode: .replace) }
 
 				#expect(try Data(contentsOf: downloadURL) == Data("new content".utf8))
 				#expect(items.first { $0.name == "file-link" }?.isAlias == true)

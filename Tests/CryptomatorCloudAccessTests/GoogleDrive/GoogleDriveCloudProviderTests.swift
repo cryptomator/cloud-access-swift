@@ -17,6 +17,9 @@ extension UnitTests {
 		private static let rootWithFile = GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "F", name: "file.txt")])
 		private static let rootWithFolder = GoogleDriveMockResponse.files([GoogleDriveMockResponse.folder(id: "D", name: "folder")])
 		private static let emptyFolder = GoogleDriveMockResponse.files([])
+		private static let fileShortcut = GoogleDriveMockResponse.shortcut(id: "S", name: "link.txt", targetID: "T", targetMimeType: "text/plain")
+		private static let gone = URLProtocolMock.handler(statusCode: 404, body: GoogleDriveMockResponse.error(status: 404, reason: "notFound"))
+		private static let outdated = URLProtocolMock.handler(statusCode: 412, body: GoogleDriveMockResponse.error(status: 412, reason: "conditionNotMet"))
 
 		private let provider: GoogleDriveCloudProvider
 		private let tmpDirURL: URL
@@ -92,7 +95,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 403, body: GoogleDriveMockResponse.error(status: 403, reason: "insufficientFilePermissions"))
 			]
 
-			await #expect(throws: GoogleDriveError.apiError(statusCode: 403, reason: "insufficientFilePermissions", message: "Error")) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: GoogleDriveError.apiError(statusCode: 403, reason: "insufficientFilePermissions", message: "Error")) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -302,7 +305,7 @@ extension UnitTests {
 
 			let shortcutMetadata = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
 			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/folder"), withPageToken: nil)
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/folder/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/folder/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			_ = try await provider.downloadFile(from: CloudPath("/link.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
 			try await provider.moveFile(from: CloudPath("/link.txt"), to: CloudPath("/folder/link.txt"))
 			try await provider.createFolder(at: CloudPath("/folder/new"))
@@ -336,7 +339,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 204, onRequest: record)
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/link.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/link.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 			try await provider.deleteFile(at: CloudPath("/link.txt"))
 
 			let sent = requests.requests
@@ -352,8 +355,236 @@ extension UnitTests {
 				URLProtocolMock.handler(body: GoogleDriveMockResponse.files([GoogleDriveMockResponse.shortcut(id: "S", name: "folder", targetID: "T", targetMimeType: GoogleDriveJSON.folderMimeType)]))
 			]
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/folder"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/folder"), mode: .replace, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Versions
+
+		/// A folder and a Google Docs file have no revision. A shortcut's target is requested on its own.
+		@Test
+		func listingReportsRevisionsOfFilesAndShortcutTargets() async throws {
+			let requests = RequestRecorder()
+			let document = #"{"id":"G","name":"document","mimeType":"application/vnd.google-apps.document","modifiedTime":"\#(GoogleDriveMockResponse.modifiedTime)"}"#
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.files([
+					GoogleDriveMockResponse.file(id: "F", name: "file.txt", revision: "R1"),
+					GoogleDriveCloudProviderTests.fileShortcut,
+					GoogleDriveMockResponse.folder(id: "D", name: "folder"),
+					document
+				]), onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "T", name: "target.txt", revision: "R2"), onRequest: requests.record)
+			]
+
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+
+			#expect(itemList.items.map(\.version) == [CloudItemVersion("R1"), CloudItemVersion("R2"), nil, nil])
+			#expect(requests.requests.map(\.url?.path) == ["/drive/v3/files", "/drive/v3/files/T"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("fields", of: $0) } == ["nextPageToken,files(id,name,modifiedTime,size,headRevisionId,mimeType,shortcutDetails)", "modifiedTime,size,headRevisionId,mimeType"])
+		}
+
+		/// The version of a download comes from the metadata request before it, so it is never newer than the content.
+		@Test(arguments: [false, true])
+		func lookupAndDownloadReportRevisionOfResolvedFile(isShortcut: Bool) async throws {
+			let requests = RequestRecorder()
+			let fileID = isShortcut ? "T" : "F"
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: isShortcut ? GoogleDriveMockResponse.files([GoogleDriveCloudProviderTests.fileShortcut]) : GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "F", name: "link.txt")])),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: "target.txt", revision: "R1"), onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: "target.txt", revision: "R2"), onRequest: requests.record),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/link.txt"))
+			let downloadMetadata = try await provider.downloadFile(from: CloudPath("/link.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect([metadata.version, downloadMetadata.version] == [CloudItemVersion("R1"), CloudItemVersion("R2")])
+			#expect(requests.requests.map(\.url?.path) == Array(repeating: "/drive/v3/files/\(fileID)", count: 2))
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("fields", of: $0) } == Array(repeating: "name,modifiedTime,size,headRevisionId,mimeType", count: 2))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Uploads of a Version
+
+		/// Version 3 of the API ignores `If-Match`, so the upload goes to version 2. The condition is the `etag` that Drive returned together with the caller's version.
+		@Test(arguments: [false, true])
+		func uploadOfVersionReplacesResolvedFileUnderCondition(isShortcut: Bool) async throws {
+			let requests = RequestRecorder()
+			let fileID = isShortcut ? "T" : "F"
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: isShortcut ? GoogleDriveMockResponse.files([GoogleDriveCloudProviderTests.fileShortcut]) : GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "F", name: "link.txt")])),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E1", revision: "R1"), onRequest: requests.record),
+				GoogleDriveMockResponse.session(onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.v2UploadedFile(id: fileID, title: "target.txt", size: 12), onRequest: requests.record)
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/link.txt"), mode: .replaceVersion(CloudItemVersion("R1")), progress: nil, onTaskCreation: nil)
+
+			#expect(CloudItemMetadata(name: "link.txt", cloudPath: CloudPath("/link.txt"), itemType: .file, lastModifiedDate: GoogleDriveDate.date(fromRFC3339: GoogleDriveMockResponse.modifiedTime), size: 12) == metadata)
+			let sent = requests.requests
+			try #require(sent.count == 3)
+			#expect(sent.map(\.httpMethod) == ["GET", "PUT", "PUT"])
+			#expect(sent.prefix(2).map(\.url?.path) == ["/drive/v2/files/\(fileID)", "/upload/drive/v2/files/\(fileID)"])
+			#expect(try sent.prefix(2).map(URLProtocolMock.queryParameters(of:)) == [
+				["supportsAllDrives": "true", "fields": "etag,headRevisionId,labels(trashed)"],
+				["uploadType": "resumable", "supportsAllDrives": "true", "fields": "id,title,modifiedDate,fileSize,mimeType,labels(trashed)"]
+			])
+			#expect(sent[1].value(forHTTPHeaderField: "If-Match") == #""E1""#)
+			#expect(sent[1].value(forHTTPHeaderField: "X-Upload-Content-Type") == "application/octet-stream")
+			#expect(sent[1].value(forHTTPHeaderField: "X-Upload-Content-Length") == "12")
+			#expect(try ([:] as NSDictionary) == (JSONSerialization.jsonObject(with: URLProtocolMock.body(of: sent[1])) as? NSDictionary))
+			#expect(sent[2].url?.absoluteString == GoogleDriveMockResponse.sessionURL)
+			#expect(Data("file content".utf8) == URLProtocolMock.body(of: sent[2]))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [CloudUploadMode.createOnly, .replace])
+		func uploadWithoutVersionIsUnconditional(mode: CloudUploadMode) async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: mode == .createOnly ? GoogleDriveCloudProviderTests.emptyFolder : GoogleDriveCloudProviderTests.rootWithFile, onRequest: requests.record),
+				GoogleDriveMockResponse.session(onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt", size: 12), onRequest: requests.record)
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(requests.requests.map(\.url?.path) == ["/drive/v3/files", mode == .createOnly ? "/upload/drive/v3/files" : "/upload/drive/v3/files/F", "/upload/drive/v3/files"])
+			#expect(requests.requests.allSatisfy { $0.value(forHTTPHeaderField: "If-Match") == nil })
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The queue's last response would answer a session request.
+		@Test
+		func outdatedVersionIsRefusedWithoutTransfer() async {
+			let cases = [
+				RefusalCase(name: "other revision", responses: [URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E2", revision: "R2"))]),
+				RefusalCase(name: "no revision", responses: [URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E2", revision: nil))]),
+				RefusalCase(name: "in the trash", responses: [URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E2", revision: "R1", isTrashed: true))]),
+				RefusalCase(name: "gone", responses: [GoogleDriveCloudProviderTests.gone])
+			]
+			for testCase in cases {
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile)] + testCase.responses + [GoogleDriveMockResponse.session()]
+
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(testCase.name)") { try await uploadVersion() }
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+			}
+		}
+
+		/// After a retryable failure of the `PUT`, the upload asks the session for its status, so a refusal can answer that request or the `PUT` that is sent again.
+		@Test
+		func refusedUploadOfVersionThrowsItemAlreadyExists() async {
+			let session = GoogleDriveMockResponse.session()
+			let serverError = URLProtocolMock.handler(statusCode: 503)
+			let nothingArrived = URLProtocolMock.handler(statusCode: 308)
+			let gone = GoogleDriveCloudProviderTests.gone
+			let outdated = GoogleDriveCloudProviderTests.outdated
+			let trashed = URLProtocolMock.handler(body: GoogleDriveMockResponse.v2UploadedFile(id: "F", title: "file.txt", isTrashed: true))
+			let cases = [
+				RefusalCase(name: "outdated at session creation", responses: [outdated]),
+				RefusalCase(name: "gone at session creation", responses: [gone]),
+				RefusalCase(name: "outdated at upload", responses: [session, outdated]),
+				RefusalCase(name: "gone at upload", responses: [session, gone]),
+				RefusalCase(name: "trashed at upload", responses: [session, trashed]),
+				RefusalCase(name: "outdated at status query", responses: [session, serverError, outdated]),
+				RefusalCase(name: "gone at status query", responses: [session, serverError, gone]),
+				RefusalCase(name: "trashed at status query", responses: [session, serverError, trashed]),
+				RefusalCase(name: "outdated at repeated upload", responses: [session, serverError, nothingArrived, outdated])
+			]
+			for testCase in cases {
+				URLProtocolMock.requestHandler = versionUploadPreparation() + testCase.responses
+
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(testCase.name)") { try await uploadVersion() }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		/// Without a version, a 404 and a 412 are no refusals.
+		@Test
+		func failedReplacingUploadKeepsItsError() async throws {
+			let session = GoogleDriveMockResponse.session()
+			let cases = [
+				UploadErrorCase(name: "gone at session creation", responses: [GoogleDriveCloudProviderTests.gone], expectedError: CloudProviderError.itemNotFound),
+				UploadErrorCase(name: "gone at upload", responses: [session, GoogleDriveCloudProviderTests.gone], expectedError: CloudProviderError.itemNotFound),
+				UploadErrorCase(name: "outdated at upload", responses: [session, GoogleDriveCloudProviderTests.outdated], expectedError: GoogleDriveError.apiError(statusCode: 412, reason: "conditionNotMet", message: "Error"))
+			]
+			for testCase in cases {
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile)] + testCase.responses
+
+				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil) }
+				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
+			}
+		}
+
+		/// Without an `etag`, the upload would replace the file unconditionally.
+		@Test
+		func failedVersionCheckKeepsItsErrorAndEndsUpload() async throws {
+			let cases = [
+				UploadErrorCase(name: "forbidden", responses: [URLProtocolMock.handler(statusCode: 403, body: GoogleDriveMockResponse.error(status: 403, reason: "insufficientFilePermissions"))], expectedError: GoogleDriveError.apiError(statusCode: 403, reason: "insufficientFilePermissions", message: "Error")),
+				UploadErrorCase(name: "missing scope", responses: [URLProtocolMock.handler(statusCode: 403, body: GoogleDriveMockResponse.error(status: 403, reason: "insufficientPermissions"))], expectedError: CloudProviderError.unauthorized),
+				UploadErrorCase(name: "no etag", responses: [URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: nil, revision: "R1"))], expectedError: GoogleDriveError.unexpectedContent)
+			]
+			for testCase in cases {
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile)] + testCase.responses + [GoogleDriveMockResponse.session()]
+
+				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await uploadVersion() }
+				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+			}
+		}
+
+		@Test
+		func failedVersionCheckIsRetried() async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(statusCode: 503),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E1", revision: "R1")),
+				GoogleDriveMockResponse.session(),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.v2UploadedFile(id: "F", title: "file.txt"))
+			]
+
+			_ = try await uploadVersion()
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func uploadOfVersionFromMissingLocalFileThrowsItemNotFound() async {
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: tmpDirURL.appending(component: "missing.txt", directoryHint: .notDirectory), to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion("R1")), progress: nil, onTaskCreation: nil) }
+		}
+
+		/// Another file takes the path before the upload, whose lookup then finds it, or during the transfer, after the file was changed, deleted or moved to the trash.
+		@Test
+		func lookupAfterRefusalReportsFileThatTookPath() async throws {
+			let otherFile = GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "G", name: "file.txt")])
+			let session = GoogleDriveMockResponse.session()
+			let cases = [
+				RefusalCase(name: "before the upload", responses: [URLProtocolMock.handler(body: otherFile), URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E2", revision: "R2"))]),
+				RefusalCase(name: "missing before the upload", responses: [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder)]),
+				RefusalCase(name: "changed", responses: versionUploadPreparation() + [session, GoogleDriveCloudProviderTests.outdated]),
+				RefusalCase(name: "deleted", responses: versionUploadPreparation() + [session, GoogleDriveCloudProviderTests.gone]),
+				RefusalCase(name: "trashed", responses: versionUploadPreparation() + [session, URLProtocolMock.handler(body: GoogleDriveMockResponse.v2UploadedFile(id: "F", title: "file.txt", isTrashed: true))])
+			]
+			for testCase in cases {
+				let provider = try GoogleDriveCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				URLProtocolMock.requestHandler = [
+					URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile),
+					URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt", revision: "R1"))
+				] + testCase.responses + [
+					URLProtocolMock.handler(body: otherFile, onRequest: requests.record),
+					URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "G", name: "file.txt", revision: "R2"), onRequest: requests.record)
+				]
+				let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version, "\(testCase.name)")
+
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(testCase.name)") { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), mode: .replaceVersion(version), progress: nil, onTaskCreation: nil) }
+				let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+				#expect(metadata.version == CloudItemVersion("R2"), "\(testCase.name)")
+				#expect(requests.requests.map(\.url?.path) == ["/drive/v3/files", "/drive/v3/files/G"], "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
 		}
 
 		// MARK: - Moves
@@ -497,7 +728,7 @@ extension UnitTests {
 			]
 
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.deleteFolder(at: CloudPath("/link")) }
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/link"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/link"), mode: .replace, progress: nil, onTaskCreation: nil) }
 			try await provider.deleteFile(at: CloudPath("/link"))
 
 			#expect(requests.requests.map { [$0.httpMethod, $0.url?.path] } == [["DELETE", "/drive/v3/files/S"]])
@@ -545,7 +776,7 @@ extension UnitTests {
 			]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 
 			#expect(requests.requests.map { [$0.httpMethod, $0.url?.path] } == [["POST", "/upload/drive/v3/files"]])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
@@ -556,7 +787,7 @@ extension UnitTests {
 			URLProtocolMock.requestHandler = downloadPreparation() + [URLProtocolMock.handler(body: GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "G", name: "file.txt")]))]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -591,7 +822,7 @@ extension UnitTests {
 			]
 
 			let metadata = try await cancellingValue(of: Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: probe.onTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: probe.onTaskCreation())
 			})
 
 			probe.expectAwaited()
@@ -623,7 +854,7 @@ extension UnitTests {
 			]
 
 			await expectCancelledBeforeResume {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 		}
 
@@ -659,7 +890,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt", size: 12))
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			assertTransferProgress(fractions.withLock { $0 })
 		}
@@ -699,7 +930,7 @@ extension UnitTests {
 				})
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "file content"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			try assertRetryHalvesProgress(fractions.withLock { $0 }, fractionAtRetry: fractionAtRetry.withLock { $0 })
 		}
@@ -963,11 +1194,36 @@ extension UnitTests {
 			return try LateMutationCase(kind: kind, localURL: makeLocalFile(in: tmpDirURL), preparation: kind == .move ? [source, emptyFolder] : [emptyFolder], renameResponses: [URLProtocolMock.handler(body: GoogleDriveMockResponse.files([entry("new")])), emptyFolder, URLProtocolMock.handler(body: entry("moved"))], mutationResponses: mutationResponses)
 		}
 
+		/// Uploads a file to `/file.txt` that replaces only the revision `R1`.
+		private func uploadVersion() async throws -> CloudItemMetadata {
+			return try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion("R1")), progress: nil, onTaskCreation: nil)
+		}
+
+		/// The responses of the name lookup and the version check of `/file.txt`, before its upload with the revision `R1`.
+		private func versionUploadPreparation() -> [MockResponse] {
+			return [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile), URLProtocolMock.handler(body: GoogleDriveMockResponse.v2Version(eTag: "E1", revision: "R1"))]
+		}
+
 		/// The responses of the name lookup and the metadata request of `/file.txt`, before its download.
 		private func downloadPreparation() -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
 			return [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile), URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt"))]
 		}
 	}
+}
+
+private typealias MockResponse = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)
+
+private struct RefusalCase {
+	let name: String
+	/// The responses to the requests of the upload, of which the last one refuses it.
+	let responses: [MockResponse]
+}
+
+private struct UploadErrorCase {
+	let name: String
+	/// The responses to the requests after the upload's name lookup.
+	let responses: [MockResponse]
+	let expectedError: any Error
 }
 
 private struct GoogleDriveMutationCase {

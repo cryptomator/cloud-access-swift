@@ -201,7 +201,7 @@ extension UnitTests {
 		@Test
 		func testUploadFile() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly)
 			#expect(metadata.name == "file")
 			#expect(metadata.cloudPath.path == "/file")
 			#expect(metadata.itemType == .file)
@@ -212,7 +212,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithReplaceExistingOnMissingRemoteFile() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: true)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .replace)
 			#expect(metadata.name == "file")
 			#expect(metadata.cloudPath.path == "/file")
 			#expect(metadata.itemType == .file)
@@ -224,7 +224,7 @@ extension UnitTests {
 		func uploadFileWithReplaceExistingOnExistingRemoteFile() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
 			_ = try makeLocalFile(in: tmpDirURL, named: "file", content: "foo bar")
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: true)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .replace)
 			#expect(metadata.name == "file")
 			#expect(metadata.cloudPath.path == "/file")
 			#expect(metadata.itemType == .file)
@@ -232,12 +232,195 @@ extension UnitTests {
 			#expect(metadata.size == 11)
 		}
 
+		/// A file system name holds at most 255 bytes, so a temporary name that extends the file's name wouldn't fit for the longer ones.
+		@Test(arguments: [218, 219, 255])
+		func uploadFileWithReplaceExistingOnLongName(length: Int) async throws {
+			let name = String(repeating: "a", count: length)
+			let folderURL = try makeFolder(withFileNamed: name)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/dir/\(name)"), mode: .replace)
+			#expect(try snapshot(of: folderURL) == ["/\(name)": Data("hello world".utf8)])
+		}
+
+		/// The process can end at any time during the copy, so until then the original has to be complete under its name.
+		@Test
+		func uploadFileWithReplaceExistingKeepsOriginalUntilCopyIsComplete() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let contents = OSAllocatedUnfairLock(initialState: [String: String]())
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { _ in false }, stop: { _ in })) { _ in
+				let items = try? FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil)
+				for itemURL in items ?? [] {
+					let name = TemporaryUploadName.matches(itemURL.lastPathComponent) ? "copy" : itemURL.lastPathComponent
+					contents.withLock { $0[name] = try? String(contentsOf: itemURL, encoding: .utf8) }
+				}
+			}
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace)
+			#expect(contents.withLock { $0 } == ["file": "foo bar", "copy": "hello world"])
+			#expect(try snapshot(of: folderURL) == ["/file": Data("hello world".utf8)])
+		}
+
+		/// Something else can take the name after the check of the item type. A folder can't be replaced, so the last step fails.
+		@Test
+		func uploadFileWithReplaceExistingLeavesNoCopyIfReplacingFails() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { _ in false }, stop: { _ in })) { fileURL in
+				removeItemRecordingFailure(at: fileURL)
+				#expect(throws: Never.self) { try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: false) }
+			}
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
+			#expect(try snapshot(of: folderURL) == ["/file": nil])
+		}
+
+		@Test
+		func uploadFileWithReplaceExistingToFolderDeletedDuringCopy() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { _ in false }, stop: { _ in })) { _ in
+				removeItemRecordingFailure(at: folderURL)
+			}
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
+			#expect(!FileManager.default.fileExists(atPath: folderURL.path))
+		}
+
+		@Test
+		func uploadFileWithReplaceExistingKeepsLockedOriginal() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let filePath = folderURL.appending(component: "file", directoryHint: .notDirectory).path
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: filePath)
+			let error = await #expect(throws: CocoaError.self) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
+			try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: filePath)
+			#expect(error?.code == .fileWriteNoPermission)
+			#expect(try snapshot(of: folderURL) == ["/file": Data("foo bar".utf8)])
+		}
+
+		/// A copy keeps the lock of its source.
+		@Test(arguments: [FileAttributeKey.immutable, .appendOnly])
+		func uploadLockedFileWithReplaceExisting(lock: FileAttributeKey) async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			try FileManager.default.setAttributes([lock: true], ofItemAtPath: localURL.path)
+			#expect(try FileManager.default.attributesOfItem(atPath: localURL.path)[lock] as? Bool == true)
+			defer {
+				#expect(throws: Never.self) { try FileManager.default.setAttributes([lock: false], ofItemAtPath: localURL.path) }
+			}
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace)
+			#expect(try snapshot(of: folderURL) == ["/file": Data("hello world".utf8)])
+		}
+
+		/// The folder refuses new names, so no copy can be made, but lets its items be deleted, so a cleanup could delete the original.
+		@Test
+		func uploadFileWithReplaceExistingKeepsOriginalIfFolderTakesNoNewFile() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			try denyAddingFiles(to: folderURL)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
+			#expect((error as? CocoaError)?.code == .fileWriteNoPermission, "\(error)")
+			#expect(try snapshot(of: folderURL) == ["/file": Data("foo bar".utf8)])
+		}
+
+		/// The local file disappears after the upload has checked it, so only the copy fails.
+		@Test
+		func uploadFileWithReplaceExistingKeepsOriginalIfCopyFails() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { url in
+				if url.lastPathComponent == "file" {
+					removeItemRecordingFailure(at: localURL)
+				}
+				return false
+			}, stop: { _ in }))
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
+			#expect(try snapshot(of: folderURL) == ["/file": Data("foo bar".utf8)])
+		}
+
+		@Test
+		func uploadFileWithVersionOfUnchangedFileReplacesIt() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let cloudPath = CloudPath("/dir/file")
+			let downloadURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+			let version = try #require(try await provider.fetchItemMetadata(at: cloudPath).version)
+			#expect(try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items.map(\.version) == [version])
+			#expect(try await provider.downloadFile(from: cloudPath, to: downloadURL).version == version)
+			#expect(try await provider.fetchItemMetadata(at: CloudPath("/dir")).version == nil)
+
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let metadata = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version))
+
+			#expect(metadata.version == nil)
+			#expect(try await provider.fetchItemMetadata(at: cloudPath).replacingVersion(with: nil) == metadata)
+			#expect(try snapshot(of: folderURL) == ["/file": Data("hello world".utf8)])
+		}
+
+		@Test(arguments: [("foo", 0), ("bar foo", 0.001)])
+		func uploadFileWithVersionOfChangedFileIsRefused(newContent: String, delay: TimeInterval) async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let fileURL = folderURL.appending(component: "file", directoryHint: .notDirectory)
+			let date = Date(timeIntervalSinceReferenceDate: 800_000_000.5)
+			try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: fileURL.path)
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/dir/file")).version)
+			try Data(newContent.utf8).write(to: fileURL)
+			try FileManager.default.setAttributes([.modificationDate: date + delay], ofItemAtPath: fileURL.path)
+
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replaceVersion(version)) }
+
+			#expect(try snapshot(of: folderURL) == ["/file": Data(newContent.utf8)])
+		}
+
+		/// The other writer saves when it learns of the upload's coordinated write, which waits for that. A comparison before the coordinated write would miss it.
+		@Test
+		func uploadFileWithVersionSeesChangeOfWriterThatItWaitsFor() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/dir/file")).version)
+			let writer = FilePresenterThatSaves("newer version", to: folderURL.appending(component: "file", directoryHint: .notDirectory))
+			NSFileCoordinator.addFilePresenter(writer)
+			defer { NSFileCoordinator.removeFilePresenter(writer) }
+
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replaceVersion(version)) }
+
+			#expect(try snapshot(of: folderURL) == ["/file": Data("newer version".utf8)])
+		}
+
+		/// A writer that doesn't use file coordination saves while the upload copies the file, which takes long on another volume.
+		@Test
+		func uploadFileWithVersionSeesChangeDuringCopy() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/dir/file")).version)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { _ in false }, stop: { _ in })) { fileURL in
+				#expect(throws: Never.self) { try Data("newer version".utf8).write(to: fileURL) }
+			}
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replaceVersion(version)) }
+			#expect(try snapshot(of: folderURL) == ["/file": Data("newer version".utf8)])
+		}
+
+		@Test(arguments: [false, true])
+		func uploadFileWithVersionOfMissingFileIsRefused(isFolder: Bool) async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let fileURL = folderURL.appending(component: "file", directoryHint: .notDirectory)
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/dir/file")).version)
+			try FileManager.default.removeItem(at: fileURL)
+			if isFolder {
+				try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: false)
+			}
+			let items = try snapshot(of: folderURL)
+
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replaceVersion(version)) }
+
+			#expect(try snapshot(of: folderURL) == items)
+		}
+
 		@Test
 		func uploadFileThroughSymbolicLinkCopiesTarget() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
 			let linkURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: localURL)
-			let metadata = try await provider.uploadFile(from: linkURL, to: CloudPath("/file"), replaceExisting: false)
+			let metadata = try await provider.uploadFile(from: linkURL, to: CloudPath("/file"), mode: .createOnly)
 			let fileURL = tmpDirURL.appending(component: "file", directoryHint: .notDirectory)
 			#expect(try fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false)
 			#expect(try String(contentsOf: fileURL, encoding: .utf8) == "hello world")
@@ -247,7 +430,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithNotFoundError() async {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly) }
 		}
 
 		@Test
@@ -256,14 +439,14 @@ extension UnitTests {
 			FileManager.default.createFile(atPath: localURL.path, contents: nil, attributes: nil)
 			let fileURL = tmpDirURL.appending(component: "file", directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil)
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly) }
 		}
 
 		@Test
 		func uploadFileWithTypeMismatchError() async throws {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			try FileManager.default.createDirectory(at: localURL, withIntermediateDirectories: false, attributes: nil)
-			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly) }
 		}
 
 		@Test
@@ -272,21 +455,21 @@ extension UnitTests {
 			FileManager.default.createFile(atPath: localURL.path, contents: nil, attributes: nil)
 			let fileURL = tmpDirURL.appending(component: "dir", directoryHint: .notDirectory)
 			try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: false, attributes: nil)
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir"), mode: .replace) }
 		}
 
 		@Test
 		func uploadFileWithParentFolderDoesNotExistError() async {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			FileManager.default.createFile(atPath: localURL.path, contents: nil, attributes: nil)
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .createOnly) }
 		}
 
-		@Test(arguments: ["/file/child", "/file/child/grandchild"], [false, true])
-		func uploadFileBelowFile(path: String, replaceExisting: Bool) async throws {
+		@Test(arguments: ["/file/child", "/file/child/grandchild"], [CloudUploadMode.createOnly, .replace])
+		func uploadFileBelowFile(path: String, mode: CloudUploadMode) async throws {
 			try makeFile()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath(path), replaceExisting: replaceExisting) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath(path), mode: mode) }
 		}
 
 		@Test
@@ -546,7 +729,7 @@ extension UnitTests {
 		func uploadFileWithReadPermissionError() async throws {
 			try makeLockedFolder()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/locked/file"), replaceExisting: true) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/locked/file"), mode: .replace) }
 			#expect((error as? CocoaError)?.code == .fileReadNoPermission, "\(error)")
 		}
 
@@ -565,7 +748,7 @@ extension UnitTests {
 			let fileExists: @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
 
 			recorder.isOperationFinished = { fileExists(filePath) }
-			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly)
 			#expect([.start(filePath), .stop(filePath, isOperationFinished: true)] == recorder.takeEvents())
 
 			recorder.isOperationFinished = { true }
@@ -610,7 +793,7 @@ extension UnitTests {
 			_ = recorder.takeEvents()
 			let progress = Progress(totalUnitCount: 1)
 			recorder.isOperationFinished = { progress.fractionCompleted == 1 }
-			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			#expect([.start(filePath), .stop(filePath, isOperationFinished: true)] == recorder.takeEvents())
 		}
 
@@ -685,11 +868,33 @@ extension UnitTests {
 			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: recorder.securityScopedAccess)
 			recorder.cancelsTaskOnStart = true
 			let upload = Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file"), replaceExisting: false)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file"), mode: .createOnly)
 			}
 			let metadata = try await cancellingValue(of: upload)
 			#expect(metadata.name == "file")
 			#expect(metadata.size == 11)
+		}
+
+		/// The original stays complete until the copy replaces it, so the upload can be cancelled until then.
+		@Test(arguments: [false, true])
+		func uploadFileWithReplaceExistingAndCancellationDuringCopy(namesVersion: Bool) async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let version = try #require(try await provider.fetchItemMetadata(at: CloudPath("/dir/file")).version)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let copied = TestSignal("The file is copied")
+			let released = DispatchSemaphore(value: 0)
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: (start: { _ in false }, stop: { _ in })) { _ in
+				copied.fulfill()
+				_ = released.wait(timeout: testWaitDeadline())
+			}
+			let upload = Task {
+				try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: namesVersion ? .replaceVersion(version) : .replace)
+			}
+			await copied.wait()
+			upload.cancel()
+			released.signal()
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
+			#expect(try snapshot(of: folderURL) == ["/file": Data("foo bar".utf8)])
 		}
 
 		@Test
@@ -855,6 +1060,22 @@ extension UnitTests {
 			_ = try makeLocalFile(in: tmpDirURL, named: "file", content: "hello world")
 		}
 
+		/// Creates the folder `/dir` that holds one file with the content `foo bar`.
+		private func makeFolder(withFileNamed fileName: String) throws -> URL {
+			let folderURL = tmpDirURL.appending(component: "dir", directoryHint: .isDirectory)
+			try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
+			_ = try makeLocalFile(in: folderURL, named: fileName, content: "foo bar")
+			return folderURL
+		}
+
+		/// Denies everyone to create a file in the folder or to rename one there. Its files can still be deleted, which POSIX permissions can't express.
+		private func denyAddingFiles(to folderURL: URL) throws {
+			// The UUID stands for the group `everyone`. On a folder, `write` is the permission to add files.
+			let accessControlList = try #require(acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::deny:write\n"))
+			defer { acl_free(UnsafeMutableRawPointer(accessControlList)) }
+			try #require(acl_set_file(folderURL.path, ACL_TYPE_EXTENDED, accessControlList) == 0, "errno \(errno)")
+		}
+
 		/// Creates the file `/locked/file` and the folder `/locked/dir`, and takes every permission from `/locked` until the test ends.
 		private func makeLockedFolder() throws {
 			let lockedURL = tmpDirURL.appending(component: "locked", directoryHint: .isDirectory)
@@ -870,10 +1091,36 @@ extension UnitTests {
 			let enumerator = try #require(FileManager.default.enumerator(at: folderURL, includingPropertiesForKeys: nil))
 			var items: [String: Data?] = [:]
 			for case let itemURL as URL in enumerator {
-				items[String(itemURL.resolvingSymlinksInPath().path.dropFirst(folderPath.count))] = try? Data(contentsOf: itemURL)
+				// A `nil` that is assigned to the subscript would remove the entry of a folder.
+				items.updateValue(try? Data(contentsOf: itemURL), forKey: String(itemURL.resolvingSymlinksInPath().path.dropFirst(folderPath.count)))
 			}
 			return items
 		}
+	}
+}
+
+/// Another writer that uses file coordination. It saves its version when somebody else wants to write the file.
+private final class FilePresenterThatSaves: NSObject, NSFilePresenter, Sendable {
+	let presentedItemOperationQueue = OperationQueue()
+	private let content: String
+	private let fileURL: URL
+
+	var presentedItemURL: URL? {
+		return fileURL
+	}
+
+	init(_ content: String, to fileURL: URL) {
+		self.content = content
+		self.fileURL = fileURL
+	}
+
+	func relinquishPresentedItem(toWriter writer: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+		do {
+			try Data(content.utf8).write(to: fileURL)
+		} catch {
+			Issue.record(error)
+		}
+		writer(nil)
 	}
 }
 

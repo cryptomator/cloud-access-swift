@@ -9,11 +9,11 @@
 import Foundation
 
 /**
- Resolves the paths of a provider that addresses its items by identifiers, and decides whether a mutation may proceed, before the provider sends its request. It also commits a move or a delete to the cache once its request returns or fails.
+ Resolves the paths of a provider that addresses its items by identifiers, and decides whether a mutation may proceed, before the provider sends its request. It also commits a move or a delete to the cache once its request returns or fails, and drops the cached item of an upload that was refused because the file isn't the expected version.
 
  A target is judged by a fresh lookup in the parent folder that the write goes to, not by the item that the cache holds at its path, because another client may have moved, renamed, trashed or replaced that item. The only exception is an upload's `fastPath`, which must confirm the cached item with a request. Each method returns the items that it judged, so that the request names exactly them.
 
- It checks for cancellation before every lookup that it sends, and each `prepare…` and `resolveSource` method checks once more before it returns. `commitMove` and `commitDelete` don't check, because the request is the commit point.
+ It checks for cancellation before every lookup that it sends, and each `prepare…` and `resolveSource` method checks once more before it returns. `commitMove` and `commitDelete` don't check, because the request is the commit point, and neither does `performUpload`, because `prepareUpload` and the transfer do.
  */
 struct IdentifierAddressedPreflight<Item: IdentifierCacheItem> {
 	/// The items that a move names: the source, the folder that it was found in and the folder that it moves into, with the mark taken before they were resolved.
@@ -158,24 +158,52 @@ struct IdentifierAddressedPreflight<Item: IdentifierCacheItem> {
 	}
 
 	/**
+	 Runs an upload, from its `prepareUpload(from:to:mode:fastPath:)` to its last request.
+
+	 If a `.replaceVersion` upload is refused, the file cached at the path can be another one than the cloud's, so this drops its row, and the next operation looks the path up. A refusal is `CloudProviderError.itemAlreadyExists`, or `CloudProviderError.parentFolderDoesNotExist` if the file's folder is gone too, whether the preflight or the service refused. Any other error, and any error of another mode, leaves the row as it is. The error is rethrown unchanged, and a failed write of the cache is only logged.
+
+	 - Parameter mode: The mode that the caller of the provider passed, also if `prepareUpload` gets another one.
+	 */
+	func performUpload<Result>(to cloudPath: CloudPath, mode: CloudUploadMode, _ upload: () async throws -> Result) async throws -> Result {
+		do {
+			return try await upload()
+		} catch let error as CloudProviderError where [.itemAlreadyExists, .parentFolderDoesNotExist].contains(error) {
+			if mode.expectedVersion != nil {
+				commitAfterFailedRequest(operation: "performUpload(to: \(cloudPath.path))") {
+					try cache.invalidatePath(cloudPath)
+				}
+			}
+			throw error
+		}
+	}
+
+	/**
 	 Reads the local file, resolves the target's parent folder and finds the file that the upload replaces, if any.
 
-	 - Parameter fastPath: Confirms the file that the cache holds at the target, given the parent folder, or returns `nil` if it can't. It is tried only for `replaceExisting`, and a `nil` falls back to the lookup.
-	 - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the target's name and either `replaceExisting` is false or the item is no file.
+	 - Parameter fastPath: Confirms the file that the cache holds at the target, given the parent folder, or returns `nil` if it can't. It isn't tried for `.createOnly`, and a `nil` falls back to the lookup.
+	 - Throws: `CloudProviderError.itemAlreadyExists` if an item holds the target's name and either `mode` is `.createOnly` or the item is no file, and also if `mode` is `.replaceVersion` and the name is free.
 	 */
-	func prepareUpload(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, fastPath: ((_ cachedItem: Item, _ parentItem: Item) async throws -> Item?)? = nil) async throws -> Upload {
+	func prepareUpload(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, fastPath: ((_ cachedItem: Item, _ parentItem: Item) async throws -> Item?)? = nil) async throws -> Upload {
 		let changeMark = try cache.changeMark()
 		let localFile = try LocalUploadFile(localURL)
 		let parentItem = try await resolveTargetParent(of: cloudPath)
 		var existingItem: Item?
-		if replaceExisting, let fastPath, let cachedItem = cache.get(cloudPath), cachedItem.effectiveItemType == .file {
+		if mode != .createOnly, let fastPath, let cachedItem = cache.get(cloudPath), cachedItem.effectiveItemType == .file {
 			try Task.checkCancellation()
 			existingItem = try await fastPath(cachedItem, parentItem)
 		}
 		if existingItem == nil {
 			existingItem = try await occupant(named: cloudPath.lastPathComponent, in: parentItem)
 		}
-		if let existingItem, !replaceExisting || existingItem.effectiveItemType != .file {
+		let isAllowed = switch mode {
+		case .createOnly:
+			existingItem == nil
+		case .replace:
+			existingItem == nil || existingItem?.effectiveItemType == .file
+		case .replaceVersion:
+			existingItem?.effectiveItemType == .file
+		}
+		guard isAllowed else {
 			throw CloudProviderError.itemAlreadyExists
 		}
 		try Task.checkCancellation()

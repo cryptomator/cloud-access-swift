@@ -561,8 +561,21 @@ enum GoogleDriveMockResponse {
 	static let modifiedTime = "2026-10-20T11:05:00.123Z"
 	static let sessionURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=SECRET-UPLOAD-ID"
 
-	static func file(id: String, name: String, size: Int = 7) -> String {
-		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"}"#
+	static func file(id: String, name: String, size: Int = 7, revision: String? = nil) -> String {
+		let revisionMember = revision.map { #","headRevisionId":"\#($0)""# } ?? ""
+		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"\#(revisionMember)}"#
+	}
+
+	/// The response of version 2 of the API to the request that precedes the upload of a version.
+	static func v2Version(eTag: String?, revision: String?, isTrashed: Bool = false) -> String {
+		let eTagMember = eTag.map { #""etag":"\"\#($0)\"","# } ?? ""
+		let revisionMember = revision.map { #""headRevisionId":"\#($0)","# } ?? ""
+		return #"{\#(eTagMember)\#(revisionMember)"labels":{"trashed":\#(isTrashed)}}"#
+	}
+
+	/// The response of version 2 of the API to the upload of a version.
+	static func v2UploadedFile(id: String, title: String, size: Int = 7, isTrashed: Bool = false) -> String {
+		return #"{"id":"\#(id)","title":"\#(title)","mimeType":"text/plain","modifiedDate":"\#(modifiedTime)","fileSize":"\#(size)","labels":{"trashed":\#(isTrashed)}}"#
 	}
 
 	static func folder(id: String, name: String) -> String {

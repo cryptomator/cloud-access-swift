@@ -271,7 +271,7 @@ extension UnitTests {
 			let fixture = try VaultTestFormat.vf7.makeCommittingFixture()
 			let dirFile = CloudPath(directory3DirFile(format: .vf7))
 			try await fixture.provider.deleteFile(at: dirFile)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: Data(count: vaultDirFileMaxLength + 1)), to: dirFile, replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: Data(count: vaultDirFileMaxLength + 1)), to: dirFile, mode: .createOnly)
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await fixture.decorator.moveFile(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/File 6 (Long)")) }
 			#expect(fixture.provider.moved.isEmpty)
 		}
@@ -346,7 +346,7 @@ extension UnitTests {
 				try await fixture.provider.deleteFile(at: nameFilePath)
 				switch nameFile {
 				case let .content(data):
-					_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: data), to: nameFilePath, replaceExisting: false)
+					_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: data), to: nameFilePath, mode: .createOnly)
 				case .missing:
 					break
 				case .folder:
@@ -368,8 +368,8 @@ extension UnitTests {
 			let c9sName = shortenedNameHash(of: shortName, encoding: .base64url) + ".c9s"
 			let target = rootDigest + [c9sName]
 			try await fixture.provider.createFolder(at: CloudPath(format.physicalPath(target)))
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir1-id"), to: CloudPath(format.dirFilePath(ofReference: target)), replaceExisting: false)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: shortName), to: CloudPath("\(format.physicalPath(target))/name.c9s"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir1-id"), to: CloudPath(format.dirFilePath(ofReference: target)), mode: .createOnly)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: shortName), to: CloudPath("\(format.physicalPath(target))/name.c9s"), mode: .createOnly)
 			let receipt = try VaultMoveReceipt(layout: .c9r, vaultBinding: String(repeating: "Z", count: 32), sourceReference: rootDigest + ["dir1.c9r"], targetReference: target, dirId: Data("dir1-id".utf8), targetAncestors: [])
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 			#expect(fixture.provider.deleted.isEmpty)
@@ -418,7 +418,7 @@ extension UnitTests {
 			let format = VaultTestFormat.vf7
 			let (fixture, receipt) = try await moveWithReceipt(format: format, from: source, to: "/Directory 2")
 			let container = format.physicalPath(receipt.sourceReference)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/\(item)"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/\(item)"), mode: .createOnly)
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .resolved)
 			#expect(fixture.provider.files["\(container)/dir.c9r"] == nil)
 			#expect(fixture.provider.files["\(container)/\(item)"] != nil)
@@ -431,7 +431,7 @@ extension UnitTests {
 			let format = VaultTestFormat.vf7
 			let (fixture, receipt) = try await moveWithReceipt(format: format, from: "/Directory 3 (Long)", to: "/Directory 2", maxPageSize: 1)
 			let container = format.physicalPath(receipt.sourceReference)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/symlink.c9r"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/symlink.c9r"), mode: .createOnly)
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .resolved)
 			#expect(fixture.provider.files["\(container)/dir.c9r"] == nil)
 			#expect(fixture.provider.files["\(container)/name.c9s"] != nil)
@@ -572,7 +572,7 @@ extension UnitTests {
 			let (fixture, receipt) = try await moveWithReceipt(format: format, to: target)
 			let nameFilePath = nameFilePath(of: receipt.targetAncestors.last?.reference ?? receipt.targetReference, format: format)
 			try await fixture.provider.deleteFile(at: nameFilePath)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "other"), to: nameFilePath, replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "other"), to: nameFilePath, mode: .createOnly)
 			let deletedBefore = fixture.provider.deleted
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 			#expect(fixture.provider.deleted == deletedBefore)
@@ -585,7 +585,7 @@ extension UnitTests {
 			for sourceDirId in ["dir1-id", nil, "other-id"] as [String?] where sourceDirId == "dir1-id" || target == "/Directory 4 (Long)" {
 				let (fixture, receipt) = try await moveWithReceipt(format: format, to: target, maxPageSize: 1)
 				let c9sPath = format.physicalPath(receipt.targetAncestors.last?.reference ?? receipt.targetReference)
-				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), replaceExisting: false)
+				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), mode: .createOnly)
 				try await rewriteDirFile(of: receipt.sourceReference, to: sourceDirId, in: fixture, format: format)
 				let deletedBefore = fixture.provider.deleted
 				#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
@@ -669,7 +669,7 @@ extension UnitTests {
 			let dirFile = CloudPath(format.dirFilePath(ofReference: reference))
 			try await fixture.provider.deleteFile(at: dirFile)
 			if let dirId {
-				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: dirId), to: dirFile, replaceExisting: false)
+				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: dirId), to: dirFile, mode: .createOnly)
 			}
 		}
 

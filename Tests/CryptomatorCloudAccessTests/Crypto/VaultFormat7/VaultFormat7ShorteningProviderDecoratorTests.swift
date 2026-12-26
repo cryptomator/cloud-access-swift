@@ -221,7 +221,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongName() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			#expect([rootFile6C9SDirPath] == provider.createdFolders)
 			#expect(provider.createdFiles.count == 2)
 			#expect(Data("ciphertext6".utf8) == provider.createdFiles["\(rootFile6C9SDirPath)/contents.c9r"])
@@ -236,7 +236,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameOverExistingFileWithReplaceExisting() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
-			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: true)
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replace)
 			#expect(["\(file4C9SDirPath)/contents.c9r": Data("ciphertext5".utf8)] == provider.createdFiles)
 			#expect(provider.createdFolders == [])
 			#expect(metadata.cloudPath.path == "/File 4 (Long)")
@@ -245,7 +245,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameOverExistingFileWithoutReplaceExistingThrowsItemAlreadyExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .createOnly) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -254,7 +254,7 @@ extension UnitTests {
 		func uploadFileWithLongNameAfterServerErrorDuringC9SCreation(path: String) async throws {
 			provider.folderCreationFailure = { _ in URLError(.badServerResponse) }
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
-			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath(path), replaceExisting: true)
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath(path), mode: .replace)
 			#expect(metadata.cloudPath.path == path)
 			let c9sDirPath = path == "/File 4 (Long)" ? file4C9SDirPath : rootFile6C9SDirPath
 			#expect(Data("ciphertext5".utf8) == provider.createdFiles["\(c9sDirPath)/contents.c9r"])
@@ -266,7 +266,7 @@ extension UnitTests {
 		func uploadFileWithLongNameToC9SHoldingOnlyNameFile() async throws {
 			try rebuildProvider(changingFiles: ["\(file4C9SDirPath)/contents.c9r": nil])
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext4")
-			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: false)
+			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .createOnly)
 			#expect(["\(file4C9SDirPath)/contents.c9r": Data("ciphertext4".utf8)] == provider.createdFiles)
 		}
 
@@ -274,7 +274,7 @@ extension UnitTests {
 		func uploadFileWithLongNameToEmptyC9SUploadsNameFile() async throws {
 			try rebuildProvider(changingFiles: ["\(file4C9SDirPath)/contents.c9r": nil, "\(file4C9SDirPath)/name.c9s": nil])
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext4")
-			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: false)
+			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .createOnly)
 			#expect(Data("ciphertext4".utf8) == provider.createdFiles["\(file4C9SDirPath)/contents.c9r"])
 			#expect(Data("\(String(repeating: "file4", count: 44)).c9r".utf8) == provider.createdFiles["\(file4C9SDirPath)/name.c9s"])
 		}
@@ -283,14 +283,23 @@ extension UnitTests {
 		func uploadFileWithLongNameOverExistingFileWithoutNameFileUploadsNameFile() async throws {
 			try rebuildProvider(changingFiles: ["\(file4C9SDirPath)/name.c9s": nil])
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext4")
-			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: true)
+			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replace)
 			#expect(Data("\(String(repeating: "file4", count: 44)).c9r".utf8) == provider.createdFiles["\(file4C9SDirPath)/name.c9s"])
+		}
+
+		/// The `.c9s` is left by a failed upload or a partial delete. Not even its missing name file is uploaded.
+		@Test
+		func uploadFileReplacingVersionWithLongNameToC9SWithoutContentsFileThrowsItemAlreadyExists() async throws {
+			try rebuildProvider(changingFiles: ["\(file4C9SDirPath)/contents.c9r": nil, "\(file4C9SDirPath)/name.c9s": nil])
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replaceVersion(CloudItemVersion("1"))) }
+			#expect(provider.uploads == [])
 		}
 
 		@Test
 		func uploadFileWithLongNameOverFolderThrowsItemAlreadyExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext4")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 3 (Long)"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 3 (Long)"), mode: .replace) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -299,7 +308,7 @@ extension UnitTests {
 		func uploadFileWithLongNameOverSymlinkThrowsItemAlreadyExists() async throws {
 			try rebuildProvider(changingFiles: ["\(file4C9SDirPath)/contents.c9r": nil, "\(file4C9SDirPath)/symlink.c9r": Data()], maxPageSize: 1)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext4")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replace) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -308,7 +317,7 @@ extension UnitTests {
 		func uploadFileWithLongNameOverFileAtC9SNameThrowsItemAlreadyExists() async throws {
 			try rebuildProvider(changingFiles: [rootFile6C9SDirPath: Data()])
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .replace) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -323,7 +332,7 @@ extension UnitTests {
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: true)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replace)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(!provider.calls.contains("uploadFile"))
@@ -338,7 +347,7 @@ extension UnitTests {
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: true)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .replace)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(Array(provider.createdFiles.keys) == ["\(file4C9SDirPath)/name.c9s"])
@@ -578,7 +587,7 @@ extension UnitTests {
 			let decorator: VaultFormat7ProviderDecorator = decorator
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
 			let metadata = try await valueCancelledAfterFirstRemoteChange(of: provider) {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			}
 			#expect([rootFile6C9SDirPath] == provider.createdFolders)
 			#expect(Data("\(String(repeating: "file6", count: 44)).c9r".utf8) == provider.createdFiles["\(rootFile6C9SDirPath)/name.c9s"])

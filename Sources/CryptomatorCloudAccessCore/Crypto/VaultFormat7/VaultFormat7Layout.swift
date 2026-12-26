@@ -107,7 +107,7 @@ extension C9RVaultLayout {
 
 	func createReference(at referencePath: CloudPath, dirIdFileURL: URL, in decorator: VaultProviderDecorator<Self>) async throws {
 		try await decorator.delegate.createFolder(at: referencePath)
-		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath.appendingDirFileComponent(), replaceExisting: false)
+		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath.appendingDirFileComponent(), mode: .createOnly)
 	}
 
 	func didCreateDirectory(at dirPath: CloudPath, preparedFileURL: URL, in decorator: VaultProviderDecorator<Self>) async throws {}

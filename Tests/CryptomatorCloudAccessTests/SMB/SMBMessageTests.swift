@@ -93,9 +93,11 @@ extension UnitTests {
 
 			#expect(entries.map(\.name) == ["file.txt"])
 			#expect(entries.map(\.itemType) == [.file])
-			#expect(entries.map(\.size) == [7])
-			let date = try #require(entries.first?.lastWriteTime.date)
-			#expect(abs(date.timeIntervalSince1970 - 1_798_204_000) < 100_000)
+			#expect(entries.map(\.version.size) == [7])
+			for time in [\SMBFileVersion.lastWriteTime, \.changeTime] {
+				let date = try #require(entries.first?.version[keyPath: time].date)
+				#expect(abs(date.timeIntervalSince1970 - 1_798_204_000) < 100_000)
+			}
 		}
 
 		@Test

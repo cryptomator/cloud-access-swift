@@ -20,5 +20,12 @@ extension IntegrationTests.ProviderSpecific {
 				#expect(certificate.fingerprint.split(separator: " ").count == 32)
 			}
 		}
+
+		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(IntegrationBackend(.webDAV, .plain)) { context in
+				try await expectSingleRequestUploadToLoseRace(in: context)
+			}
+		}
 	}
 }

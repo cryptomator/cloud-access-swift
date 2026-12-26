@@ -80,11 +80,11 @@ func patternedData(length: Int, seed: UInt32) -> Data {
  - Parameter initialLength: The length of the new file, if it differs from that of the file replacing it, e.g., so that an empty file replaces one with content.
  */
 func expectUploadRoundTrips(ofLength length: Int, initialLength: Int? = nil, to cloudPath: CloudPath, through provider: CloudProvider, in context: IntegrationTestContext) async throws {
-	for (replaceExisting, seed) in [(false, UInt32(1)), (true, UInt32(2))] {
-		let data = patternedData(length: replaceExisting ? length : initialLength ?? length, seed: seed)
+	for (mode, seed) in [(CloudUploadMode.createOnly, UInt32(1)), (.replace, UInt32(2))] {
+		let data = patternedData(length: mode == .replace ? length : initialLength ?? length, seed: seed)
 		let localURL = try makeLocalFile(in: context.tmpDirURL, data: data)
 
-		let metadata = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
+		let metadata = try await provider.uploadFile(from: localURL, to: cloudPath, mode: mode)
 		let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 		_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
 

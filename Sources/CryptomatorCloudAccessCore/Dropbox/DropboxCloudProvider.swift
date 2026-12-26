@@ -97,24 +97,33 @@ public final class DropboxCloudProvider: CloudProvider {
 	/**
 	 A file of 150 MiB or more is uploaded through an upload session, whose chunk tasks aren't passed to `onTaskCreation`.
 
+	 With `.replaceVersion`, Dropbox checks the version when it stores the file, for an upload session once all chunks are sent.
+
 	 - Warning: This function is not atomic, because the existence of the parent folder is checked first, otherwise Dropbox creates the missing folders automatically.
 	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
 		let phases = Progress.phases(of: progress, 999)
-		let mode: DropboxClient.WriteMode = replaceExisting ? .overwrite : .add
-		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode), fileSize: \(localFile.size))") {
+		let writeMode: DropboxClient.WriteMode = switch mode {
+		case .createOnly:
+			.add
+		case .replace:
+			.overwrite
+		case let .replaceVersion(version):
+			.update(rev: version.value)
+		}
+		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(writeMode), fileSize: \(localFile.size))") {
 			try await checkTarget(at: cloudPath)
 			try Task.checkCancellation()
 			let file = if localFile.size >= uploadSessionThreshold {
-				try await uploadLargeFile(from: localFile, to: cloudPath, mode: mode, progress: phases[0])
+				try await uploadLargeFile(from: localFile, to: cloudPath, mode: writeMode, progress: phases[0])
 			} else {
-				try await client.upload(from: localFile.url, path: cloudPath.path, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+				try await client.upload(from: localFile.url, path: cloudPath.path, mode: writeMode, progress: phases[0], onTaskCreation: onTaskCreation)
 			}
-			return try convertToCloudItemMetadata(file, at: cloudPath, untaggedAs: .file)
+			return try convertToCloudItemMetadata(file, at: cloudPath, untaggedAs: .file).replacingVersion(with: nil)
 		}
 		phases.completeTransfer()
 		return metadata
@@ -271,7 +280,7 @@ public final class DropboxCloudProvider: CloudProvider {
 		guard let size = metadata.size else {
 			throw DropboxError.unexpectedContent
 		}
-		return try CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: metadata.lastModifiedDate, size: Int(size))
+		return try CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: metadata.lastModifiedDate, size: Int(size), version: metadata.rev.map(CloudItemVersion.init))
 	}
 
 	/// Maps a 401 to `unauthorized`, except one for a suspended account, which signing in again can't lift.

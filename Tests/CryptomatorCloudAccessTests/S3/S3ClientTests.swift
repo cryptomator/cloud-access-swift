@@ -386,7 +386,7 @@ extension UnitTests {
 			]
 
 			_ = try await client.listObjectsV2(prefix: "", delimiter: "/", continuationToken: nil, maxKeys: 1)
-			try await client.download(key: "file.txt", to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+			try await client.download(key: "file.txt", listedETag: nil, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
 
 			let sentDates = try requests.requests.map { request in
 				let date = try request.value(forHTTPHeaderField: "x-amz-date") ?? URLProtocolMock.queryParameter("X-Amz-Date", of: request)
@@ -499,7 +499,7 @@ extension UnitTests {
 			]
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "upload.txt")
 
-			try await client.download(key: "file.txt", to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+			try await client.download(key: "file.txt", listedETag: nil, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
 			try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil)
 
 			let sentRequests = requests.requests
@@ -530,7 +530,7 @@ extension UnitTests {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "upload.txt")
 
 			_ = try await backgroundClient.listObjectsV2(prefix: "", delimiter: "/", continuationToken: nil, maxKeys: 1)
-			try await backgroundClient.download(key: "file.txt", to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+			try await backgroundClient.download(key: "file.txt", listedETag: nil, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
 			try await backgroundClient.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil)
 
 			#expect(markers.withLock { $0 } == ["metadata", "transfer", "transfer"])
@@ -563,8 +563,8 @@ extension UnitTests {
 			let downloadURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
 			let operations: [@Sendable () async throws -> Void] = [
 				{ _ = try await client.listObjectsV2(prefix: "", delimiter: "/", continuationToken: nil, maxKeys: 1) },
-				{ try await client.download(key: "file.txt", to: downloadURL, progress: nil, onTaskCreation: nil) },
-				{ try await client.download(key: "file.txt", to: downloadURL, progress: nil, onTaskCreation: nil) },
+				{ try await client.download(key: "file.txt", listedETag: nil, to: downloadURL, progress: nil, onTaskCreation: nil) },
+				{ try await client.download(key: "file.txt", listedETag: nil, to: downloadURL, progress: nil, onTaskCreation: nil) },
 				{ try await client.upload(key: "file.txt", fromFile: fileURL, contentType: "text/plain", progress: nil, onTaskCreation: nil) }
 			]
 			var errors = [Error]()
@@ -633,8 +633,9 @@ enum S3MockResponse {
 		return "<InitiateMultipartUploadResult><Bucket>exampleBucket</Bucket><Key>b.txt</Key><UploadId>\(uploadID)</UploadId></InitiateMultipartUploadResult>"
 	}
 
-	static func listBucketResult(keys: [String], commonPrefixes: [String] = [], nextContinuationToken: String? = nil, size: Int = defaultObjectSize, lastModified: String = defaultLastModified) -> String {
-		let contents = keys.map { "<Contents><Key>\($0)</Key><LastModified>\(lastModified)</LastModified><Size>\(size)</Size></Contents>" }.joined()
+	static func listBucketResult(keys: [String], commonPrefixes: [String] = [], nextContinuationToken: String? = nil, size: Int = defaultObjectSize, lastModified: String = defaultLastModified, eTag: String? = nil) -> String {
+		let eTagElement = eTag.map { "<ETag>\($0)</ETag>" } ?? ""
+		let contents = keys.map { "<Contents><Key>\($0)</Key><LastModified>\(lastModified)</LastModified>\(eTagElement)<Size>\(size)</Size></Contents>" }.joined()
 		let prefixes = commonPrefixes.map { "<CommonPrefixes><Prefix>\($0)</Prefix></CommonPrefixes>" }.joined()
 		let continuation = nextContinuationToken.map { "<IsTruncated>true</IsTruncated><NextContinuationToken>\($0)</NextContinuationToken>" } ?? "<IsTruncated>false</IsTruncated>"
 		return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\(continuation)\(contents)\(prefixes)</ListBucketResult>"

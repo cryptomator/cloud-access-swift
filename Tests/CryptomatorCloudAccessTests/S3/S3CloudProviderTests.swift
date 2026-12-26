@@ -220,6 +220,31 @@ extension UnitTests {
 			#expect(!FileManager.default.fileExists(atPath: localURL.path))
 		}
 
+		/// A background download that iOS resumed after an interruption ends with a 206. If the object was replaced meanwhile and the server ignores `If-Range`, the file holds bytes of both versions, and the 206 carries the new object's ETag.
+		@Test(arguments: [
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: "\"v1\"", succeeds: true),
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: "\"v2\"", succeeds: false),
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: nil, succeeds: false),
+			ResumedDownloadCase(statusCode: 206, listedETag: nil, eTag: nil, succeeds: false),
+			ResumedDownloadCase(statusCode: 200, listedETag: "&quot;v1&quot;", eTag: "\"v2\"", succeeds: true)
+		])
+		func resumedDownloadIsCheckedAgainstListedETag(_ testCase: ResumedDownloadCase) async throws {
+			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "file.txt", body: S3MockResponse.listBucketResult(keys: ["file.txt"], eTag: testCase.listedETag)),
+				URLProtocolMock.handler(statusCode: testCase.statusCode, body: "content", headerFields: testCase.eTag.map { ["ETag": $0] })
+			]
+
+			if testCase.succeeds {
+				_ = try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil)
+			} else {
+				await #expect(throws: URLError(.badServerResponse)) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
+			}
+
+			#expect(FileManager.default.fileExists(atPath: localURL.path) == testCase.succeeds)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		/// The upload committed with its PUT, so a cancellation afterwards must not cut short the retries of the metadata request.
 		@Test
 		func uploadFileCancelledAfterPutReturnsMetadata() async throws {
@@ -1569,4 +1594,12 @@ private struct CancelledMutationCase {
 
 extension S3Credential {
 	static let stub = S3Credential(accessKey: "access", secretKey: "secret", url: URL(string: "https://www.example.com")!, bucket: "exampleBucket", region: "example-region", identifier: UUID().uuidString)
+}
+
+struct ResumedDownloadCase {
+	let statusCode: Int
+	/// Escaped as in the listing's XML.
+	let listedETag: String?
+	let eTag: String?
+	let succeeds: Bool
 }

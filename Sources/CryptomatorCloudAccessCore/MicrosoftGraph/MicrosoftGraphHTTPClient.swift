@@ -106,14 +106,28 @@ final class MicrosoftGraphHTTPClient: SplitSessionClient, Sendable {
 	func downloadContent(of address: MicrosoftGraphAPI.ItemAddress, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
 		let request = try HTTPClientSupport.request("GET", MicrosoftGraphHTTPClient.apiURL("\(address.percentEncodedPath)/content"))
 		let response = try await download(request, to: stagingURL, progress: progress, onTaskCreation: onTaskCreation)
-		guard response.statusCode == 200 else {
+		guard try MicrosoftGraphHTTPClient.isWholeFile(response, at: stagingURL) else {
 			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
 		}
 	}
 
-	/// Downloads from an item's pre-authenticated download URL without the access token to `stagingURL`, and returns the response, whatever its status.
+	/// Downloads from an item's pre-authenticated download URL without the access token to `stagingURL`, and returns the response. It throws for a 2xx that didn't leave the whole file there, and returns any other status.
 	func download(fromDownloadURL downloadURL: URL, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> HTTPURLResponse {
-		return try await download(HTTPClientSupport.request("GET", downloadURL), authorization: .none, to: stagingURL, progress: progress, onTaskCreation: onTaskCreation)
+		let response = try await download(HTTPClientSupport.request("GET", downloadURL), authorization: .none, to: stagingURL, progress: progress, onTaskCreation: onTaskCreation)
+		if (200 ... 299).contains(response.statusCode), try !MicrosoftGraphHTTPClient.isWholeFile(response, at: stagingURL) {
+			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
+		}
+		return response
+	}
+
+	/// Whether a download with the response left the whole file at `stagingURL`. A download that the system resumed after an interruption ends with a 206. The file is then complete if it is as long as the total in the `Content-Range`. It holds one version, because the content hosts honor `If-Range`.
+	private static func isWholeFile(_ response: HTTPURLResponse, at stagingURL: URL) throws -> Bool {
+		guard response.statusCode == 206 else {
+			return response.statusCode == 200
+		}
+		let totalSize = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { UInt64($0) }
+		let attributes = try FileManager.default.attributesOfItem(atPath: stagingURL.path(percentEncoded: false))
+		return (attributes as NSDictionary).fileSize() == totalSize
 	}
 
 	/**

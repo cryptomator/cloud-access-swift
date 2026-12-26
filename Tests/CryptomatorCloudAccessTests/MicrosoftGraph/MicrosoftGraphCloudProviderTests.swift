@@ -1043,10 +1043,23 @@ extension UnitTests {
 			#expect(!FileManager.default.fileExists(atPath: localURL.path))
 		}
 
-		@Test
-		func otherSuccessOfDownloadURLFailsWithoutFallback() async throws {
+		/// A background download that iOS resumed after an interruption ends with a 206, although the file is complete.
+		@Test(arguments: [false, true])
+		func resumedDownloadSucceeds(afterFallback: Bool) async throws {
 			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
-			URLProtocolMock.requestHandler = directDownloadPreparation() + [URLProtocolMock.handler(statusCode: 206, body: "con"), URLProtocolMock.handler(body: "content")]
+			let refusal = afterFallback ? [URLProtocolMock.handler(statusCode: 401)] : []
+			URLProtocolMock.requestHandler = directDownloadPreparation() + refusal + [URLProtocolMock.handler(statusCode: 206, body: "content", headerFields: ["Content-Range": "bytes 3-6/7"])]
+
+			_ = try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil)
+
+			#expect(try Data("content".utf8) == Data(contentsOf: localURL))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func incompleteDownloadFromDownloadURLFailsWithoutFallback() async throws {
+			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+			URLProtocolMock.requestHandler = directDownloadPreparation() + [URLProtocolMock.handler(statusCode: 206, body: "con", headerFields: ["Content-Range": "bytes 0-2/7"]), URLProtocolMock.handler(body: "content")]
 
 			let error = try await #require(throws: (any Error).self) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
 			guard case MicrosoftGraphError.unexpectedHTTPStatusCode(code: 206) = error else {

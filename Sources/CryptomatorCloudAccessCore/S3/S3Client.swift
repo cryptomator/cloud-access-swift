@@ -199,14 +199,20 @@ final class S3Client: Sendable {
 
 	// MARK: - Transfers
 
-	/// Downloads the object to `stagingURL`, at which no item may exist.
-	func download(key: String, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
+	/**
+	 Downloads the object to `stagingURL`, at which no item may exist.
+
+	 - Parameter listedETag: The ETag that a listing reported before the download. Without it, a download that the system resumed after an interruption fails.
+	 - Throws: `URLError(.badServerResponse)` for a resumed download that may hold bytes of two versions of the object.
+	 */
+	func download(key: String, listedETag: String?, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
 		let url = signer.presignedURL(method: "GET", url: endpoint.url(forKey: key), headers: [:], expiresIn: S3Client.presignedURLLifetime, date: currentDate())
 		let request = URLRequest(url: url)
 		let outcome = try await session.download(request, route: .transfer, handler: HTTPClientSupport.downloadHandler(movingTo: stagingURL, maxErrorBodyLength: HTTPClientSupport.maxErrorBodyLength), bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			_ = try S3Client.successfulBody(of: outcome)
-			guard case .file = outcome.body else {
+			let response = try HTTPClientSupport.httpResponse(of: outcome)
+			guard case .file = outcome.body, S3Client.holdsOneVersion(response, listedETag: listedETag) else {
 				throw URLError(.badServerResponse)
 			}
 		} catch {
@@ -353,6 +359,14 @@ final class S3Client: Sendable {
 			throw S3ResponseError.unparseableResult
 		}
 		return body
+	}
+
+	/// Whether all bytes of a download with the response are known to belong to one version of the object. A download that the system resumed after an interruption ends with a 206. If the object was replaced meanwhile and the server ignores `If-Range`, as Scaleway does, the file holds bytes of both versions. The ETag of the 206 then differs from the one listed before the download. A missing ETag on either side counts as a difference.
+	private static func holdsOneVersion(_ response: HTTPURLResponse, listedETag: String?) -> Bool {
+		guard response.statusCode == 206 else {
+			return true
+		}
+		return listedETag != nil && response.value(forHTTPHeaderField: "ETag") == listedETag
 	}
 
 	private static func isTransient(_ error: Error) -> Bool {

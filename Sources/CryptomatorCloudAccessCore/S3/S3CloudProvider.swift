@@ -56,19 +56,25 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		return try await getItemMetadata(at: cloudPath)
 	}
 
-	/// Lists the item's key as prefix (without trailing slash) instead of sending a `headObject` request, because some providers don't respond to that with an access denied error. A sibling such as `a/b 2/` or `a/b.txt` sorts before the folder `a/b/`, so when the first page holds only a sibling, the folder's own prefix is listed as well.
 	private func getItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
+		return try await getItem(at: cloudPath).metadata
+	}
+
+	/// Returns the metadata of the item and, for a file, the ETag of its object if the server listed one. Lists the item's key as prefix (without trailing slash) instead of sending a `headObject` request, because some providers don't respond to that with an access denied error. A sibling such as `a/b 2/` or `a/b.txt` sorts before the folder `a/b/`, so when the first page holds only a sibling, the folder's own prefix is listed as well.
+	private func getItem(at cloudPath: CloudPath) async throws -> (metadata: CloudItemMetadata, eTag: String?) {
 		return try await perform("fetchItemMetadata(at: \(cloudPath.path))") {
 			try cloudPath.checkResolvable()
-			let output = try await listObjects(withPrefix: getKey(for: cloudPath), recursive: false, pageToken: nil, maxKeys: 1)
+			let key = getKey(for: cloudPath)
+			let output = try await listObjects(withPrefix: key, recursive: false, pageToken: nil, maxKeys: 1)
 			CloudAccessDDLogDebug("S3CloudProvider: fetchItemMetadata(at: \(cloudPath.path)) received output: \(output)")
 			if let item = CloudItemList(listObjects: output).items.first(where: { $0.cloudPath == cloudPath }) {
-				return item
+				let eTag = output.contents.first { $0.key.utf8.elementsEqual(key.utf8) }?.eTag
+				return (item, eTag)
 			}
 			guard cloudPath != .root, output.nextContinuationToken != nil, try await folderExists(at: cloudPath) else {
 				throw CloudProviderError.itemNotFound
 			}
-			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: nil, size: nil)
+			return (CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: nil, size: nil), nil)
 		}
 	}
 
@@ -103,14 +109,14 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		return try await perform("downloadFile(from: \(cloudPath.path), to: \(localURL))") {
 			let key = getKey(for: cloudPath)
 			let phases = Progress.phases(of: progress, 999)
-			let remoteMetadata = try await getItemMetadata(at: cloudPath)
+			let (remoteMetadata, listedETag) = try await getItem(at: cloudPath)
 			guard remoteMetadata.itemType == .file else {
 				throw CloudProviderError.itemTypeMismatch
 			}
 			try Task.checkCancellation()
 			let metadata = try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 				do {
-					try await client.download(key: key, to: stagedFile, progress: phases[0], onTaskCreation: onTaskCreation)
+					try await client.download(key: key, listedETag: listedETag, to: stagedFile, progress: phases[0], onTaskCreation: onTaskCreation)
 				} catch let error as S3Error where error.isObjectGone {
 					throw CloudProviderError.itemNotFound
 				}

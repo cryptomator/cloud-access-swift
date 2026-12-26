@@ -24,7 +24,7 @@ extension UnitTests {
 				<Delimiter>/</Delimiter>
 				<IsTruncated>true</IsTruncated>
 				<NextContinuationToken>a+b/c=</NextContinuationToken>
-				<Contents><Key>folder/a &amp; b.txt</Key><LastModified>2026-10-18T12:34:56.500Z</LastModified><Size>42</Size></Contents>
+				<Contents><Key>folder/a &amp; b.txt</Key><LastModified>2026-10-18T12:34:56.500Z</LastModified><ETag>&quot;4e982d58-3&quot;</ETag><Size>42</Size></Contents>
 				<Contents><Key>folder/c.txt</Key><LastModified>2026-10-18T12:34:56Z</LastModified><Size>0</Size></Contents>
 				<CommonPrefixes><Prefix>folder/sub/</Prefix></CommonPrefixes>
 			</ListBucketResult>
@@ -33,8 +33,8 @@ extension UnitTests {
 			let result = try S3ListObjectsResult(xml: body)
 
 			#expect([
-				S3Object(key: "folder/a & b.txt", lastModified: "2026-10-18T12:34:56.500Z", size: 42),
-				S3Object(key: "folder/c.txt", lastModified: "2026-10-18T12:34:56Z", size: 0)
+				S3Object(key: "folder/a & b.txt", lastModified: "2026-10-18T12:34:56.500Z", size: 42, eTag: "\"4e982d58-3\""),
+				S3Object(key: "folder/c.txt", lastModified: "2026-10-18T12:34:56Z", size: 0, eTag: nil)
 			] == result.contents)
 			#expect(result.commonPrefixes == ["folder/sub/"])
 			#expect(result.nextContinuationToken == "a+b/c=")

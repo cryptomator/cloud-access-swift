@@ -212,21 +212,17 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		})
 	}
 
-	/// Downloads from the pre-authenticated download URL without the access token. If the content host answers with a status outside 2xx, e.g., because the URL expired, it downloads once more through Graph with the access token. A 2xx other than 200 throws instead, because its body already occupies the staging file.
+	/// Downloads from the pre-authenticated download URL without the access token. If the content host answers with a status outside 2xx, e.g., because the URL expired, it downloads once more through Graph with the access token. A 2xx that doesn't complete the file throws instead, because its body already occupies the staging file.
 	private func download(from downloadURL: URL, fallingBackTo itemAddress: MicrosoftGraphAPI.ItemAddress, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
 		let response = try await perform { try await client.download(fromDownloadURL: downloadURL, to: stagingURL, progress: progress, onTaskCreation: onTaskCreation) }
-		switch response.statusCode {
-		case 200:
+		guard !(200 ... 299).contains(response.statusCode) else {
 			return
-		case 200 ... 299:
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
-		default:
-			CloudAccessDDLogDebug("MicrosoftGraphCloudProvider: the download URL answered \(response.statusCode), downloading the content through Graph")
-			try Task.checkCancellation()
-			// The fallback's task adds a unit, so that its progress doesn't push the total past complete.
-			progress?.totalUnitCount += 1
-			try await perform { try await client.downloadContent(of: itemAddress, to: stagingURL, progress: progress, onTaskCreation: nil) }
 		}
+		CloudAccessDDLogDebug("MicrosoftGraphCloudProvider: the download URL answered \(response.statusCode), downloading the content through Graph")
+		try Task.checkCancellation()
+		// The fallback's task adds a unit, so that its progress doesn't push the total past complete.
+		progress?.totalUnitCount += 1
+		try await perform { try await client.downloadContent(of: itemAddress, to: stagingURL, progress: progress, onTaskCreation: nil) }
 	}
 
 	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {

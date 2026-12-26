@@ -228,11 +228,31 @@ extension IntegrationTests.ProviderSpecific {
 			}
 		}
 
+		/// The provider moves the old version aside and compares it again before the new one takes its place.
 		@Test
-		func versionSavedDuringUploadIsKept() async throws {
+		func versionIsReplacedOnServerWithoutReplace() async throws {
 			try await withIntegrationFixture(SFTPTests.backend) { context in
+				let provider = try await SFTPCloudProvider(credential: .integrationTest(for: .withoutReplace))
+				let sandbox = try await context.makeSandbox()
+				let cloudPath = sandbox.appendingPathComponent("file.bin")
+				let version = try await context.uploadVersion("old", to: cloudPath)
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "new content")
+				let downloadURL = context.tmpDirURL.appending(component: "download", directoryHint: .notDirectory)
+				_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version))
+				_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
+				let names = try await SFTPRawClient(credential: IntegrationTestSecrets.sftpCredential()).names(inFolderAt: sandbox)
+
+				#expect(try Data(contentsOf: downloadURL) == Data("new content".utf8))
+				#expect(names == ["file.bin"])
+			}
+		}
+
+		@Test(arguments: [SFTPTestServer.standard, .withoutReplace])
+		func versionSavedDuringUploadIsKept(server: SFTPTestServer) async throws {
+			try await withIntegrationFixture(SFTPTests.backend) { context in
+				let provider = try await SFTPCloudProvider(credential: .integrationTest(for: server))
 				let client = try SFTPRawClient(credential: IntegrationTestSecrets.sftpCredential())
-				try await expectUploadThroughTemporaryFileToLoseRace(in: context) { try await client.names(inFolderAt: $0) }
+				try await expectUploadThroughTemporaryFileToLoseRace(through: provider, in: context) { try await client.names(inFolderAt: $0) }
 			}
 		}
 

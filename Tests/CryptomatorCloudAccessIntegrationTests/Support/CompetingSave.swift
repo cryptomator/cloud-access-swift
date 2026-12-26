@@ -135,7 +135,7 @@ func expectChunkedUploadToLoseRace(ofLength length: Int, in context: Integration
 
  - Parameter names: Returns the names of all items in a folder, also of those that the provider leaves out.
  */
-func expectUploadThroughTemporaryFileToLoseRace(in context: IntegrationTestContext, names: @escaping @Sendable (CloudPath) async throws -> [String]) async throws {
+func expectUploadThroughTemporaryFileToLoseRace(through provider: CloudProvider, in context: IntegrationTestContext, names: @escaping @Sendable (CloudPath) async throws -> [String]) async throws {
 	let sandbox = try await context.makeSandbox()
 	let cloudPath = sandbox.appendingPathComponent("file.bin")
 	let version = try await context.uploadVersion("old", to: cloudPath)
@@ -156,8 +156,8 @@ func expectUploadThroughTemporaryFileToLoseRace(in context: IntegrationTestConte
 		observation.invalidate()
 	}
 
-	try await competingSave.expectToWin(over: context.provider) {
-		try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version), progress: progress, onTaskCreation: nil)
+	try await competingSave.expectToWin(over: provider) {
+		try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version), progress: progress, onTaskCreation: nil)
 	}
 	let remainingNames = try await names(sandbox)
 

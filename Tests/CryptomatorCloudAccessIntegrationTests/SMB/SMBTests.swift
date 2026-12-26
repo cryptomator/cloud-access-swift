@@ -101,7 +101,7 @@ extension IntegrationTests.ProviderSpecific {
 		@Test
 		func versionSavedDuringUploadIsKept() async throws {
 			try await withIntegrationFixture(SMBTests.backend) { context in
-				try await expectUploadThroughTemporaryFileToLoseRace(in: context) { try await SMBTests.names(in: $0).compactMap(\.self) }
+				try await expectUploadThroughTemporaryFileToLoseRace(through: context.provider, in: context) { try await SMBTests.names(in: $0).compactMap(\.self) }
 			}
 		}
 

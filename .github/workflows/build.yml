@@ -119,6 +119,28 @@ jobs:
           retention-days: 7
         continue-on-error: true
 
+  build-oldest-xcode:
+    name: Build with oldest supported Xcode
+    # The xcode-27 image has no Xcode 26.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        # The image's oldest Xcode with the Swift version that the README names as the minimum.
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.0.1.app
+          xcodebuild -version
+      - name: Build
+        # Without Package.resolved, because it pins a swift-log version that needs a newer Swift. An app that uses this package doesn't read the file either.
+        # For a generic simulator, because the image has no iOS 26.0 simulator. Without ARCHS, that would build for x86_64, too.
+        run: |
+          set -o pipefail
+          rm Package.resolved
+          env NSUnbufferedIO=YES xcodebuild build -scheme 'CryptomatorCloudAccess-Package' -destination 'generic/platform=iOS Simulator' ARCHS=arm64 COMPILER_INDEX_STORE_ENABLE=NO | xcbeautify
+
   sonarcloud-scan:
     name: SonarCloud scan
     runs-on: ubuntu-latest

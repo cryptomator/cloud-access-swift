@@ -43,6 +43,8 @@ extension CloudProvider {
 		defer {
 			try? fileHandle.close()
 		}
+		// A single bounded read, whose data is returned, needs no autorelease pool.
+		// swiftlint:disable:next file_handle_autoreleased_read
 		let data = try fileHandle.read(upToCount: maxLength + 1) ?? Data()
 		guard data.count <= maxLength else {
 			throw tooLargeError

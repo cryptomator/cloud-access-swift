@@ -176,20 +176,14 @@ struct WebDAVXMLGuard {
 			try? fileHandle.close()
 		}
 		var markupGuard = WebDAVXMLGuard()
-		while true {
+		var readLength: Int
+		repeat {
 			try Task.checkCancellation()
-			let isFinished = try autoreleasepool {
-				guard let chunk = try fileHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
-					try markupGuard.finish()
-					return true
-				}
+			readLength = try fileHandle.readChunk(upToCount: chunkSize) { chunk in
 				try markupGuard.feed(chunk)
-				return false
 			}
-			if isFinished {
-				return
-			}
-		}
+		} while readLength > 0
+		try markupGuard.finish()
 	}
 
 	mutating func feed(_ chunk: Data) throws {

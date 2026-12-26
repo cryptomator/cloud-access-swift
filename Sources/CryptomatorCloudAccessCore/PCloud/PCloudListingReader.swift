@@ -84,17 +84,15 @@ enum PCloudListingReader {
 		defer {
 			try? fileHandle.close()
 		}
-		while true {
-			let isFinished = try autoreleasepool {
-				guard let chunk = try fileHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
-					try scanner.finish()
-					return true
-				}
-				return try scanner.feed(chunk, onChild: onChild)
+		var isStopped = false
+		var readLength: Int
+		repeat {
+			readLength = try fileHandle.readChunk(upToCount: chunkSize) { chunk in
+				isStopped = try scanner.feed(chunk, onChild: onChild)
 			}
-			if isFinished {
-				return
-			}
+		} while readLength > 0 && !isStopped
+		if !isStopped {
+			try scanner.finish()
 		}
 	}
 }

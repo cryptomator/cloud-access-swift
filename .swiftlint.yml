@@ -27,12 +27,31 @@ custom_rules:
     excluded: "Sources/CryptomatorCloudAccessCore/API/CloudProvider\\.swift"
     regex: '^(?<!@concurrent\n)\t(?:(?:public|package|internal|override|final|nonisolated) )*func (?:fetchItemMetadata|fetchItemList|downloadFile|uploadFile|createFolder|deleteFile|deleteFolder|moveFile|moveFolder)\('
     severity: error
+  file_handle_autoreleased_read:
+    name: "Autoreleased FileHandle read"
+    message: "Use FileHandle.readChunk(upToCount:_:); read(upToCount:) and readData(ofLength:) return autoreleased memory, so a loop without a pool keeps the whole file in memory."
+    included: "Sources/.*\\.swift"
+    excluded: "Sources/CryptomatorCloudAccessCore/Common/FileHandle\\+Chunk\\.swift"
+    regex: '\b(?:read\(upToCount|readData\(ofLength):'
+    match_kinds:
+      - identifier
+    severity: error
   # Sources only, because tests build NSURLErrorDomain errors to stand in for URLSession's.
   ns_url_error_domain:
     name: "NSURLErrorDomain"
     message: "Cast to URLError and compare its code instead of using NSURLErrorDomain or an NSURLError code; every NSURLErrorDomain error bridges to URLError."
     included: "Sources/.*\\.swift"
     regex: '\b(?:NSURLErrorDomain|URLError\.errorDomain|NSURLError(?!\w*Key\b)[A-Z]\w*)\b'
+    match_kinds:
+      - identifier
+      - typeidentifier
+    severity: error
+  system_temporary_directory:
+    name: "System's temporary folder"
+    message: "Use ProcessTemporaryDirectory's makeDirectory() or makeFileURL(), or a TemporaryDirectory for a folder that holds an open database; if iOS kills the process, the library later cleans up only its process folder."
+    included: "Sources/.*\\.swift"
+    excluded: "Sources/CryptomatorCloudAccessCore/Common/ProcessTemporaryDirectory\\.swift"
+    regex: '\b(?:FileManager\.default|URL)\s*\.temporaryDirectory\b|\bNSTemporaryDirectory\(\)'
     match_kinds:
       - identifier
       - typeidentifier
@@ -48,4 +67,12 @@ custom_rules:
     name: "URL(fileURLWithPath:)"
     message: "Use URL(filePath:directoryHint:) instead of the soft-deprecated URL(fileURLWithPath:)."
     regex: '\bURL(?:\.init)?\(fileURLWithPath:'
+    severity: error
+  vault_layer_logging:
+    name: "Logging in the vault layer"
+    message: "Don't log in the vault layer, because a decrypted name is vault content. If a log is needed, log at most the ciphertext name and exempt the line; ask before logging a cleartext name."
+    included: "Sources/CryptomatorCloudAccessCore/Crypto/.*\\.swift"
+    regex: '\b(?:CloudAccessDDLog\w*|performLogged)\('
+    match_kinds:
+      - identifier
     severity: error

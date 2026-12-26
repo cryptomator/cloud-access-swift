@@ -14,7 +14,7 @@ enum HTTPClientSupport {
 	private static let unreservedCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 	private static let unreservedCharactersAndSlash = unreservedCharacters.union(CharacterSet(charactersIn: "/"))
 	static let maxRetryDelay: TimeInterval = 60
-	/// The length of the chunks in which a file is copied into a temporary file.
+	/// The maximum length of the buffers in which the HTTP providers read a local file.
 	static let temporaryFileBufferLength = 64 * 1024
 	/// The maximum length of the body of a metadata response, e.g., a listing. A page of 1000 Microsoft Graph items without `$select` is about 1.5 MB.
 	static let maxMetadataBodyLength = 16 * 1024 * 1024

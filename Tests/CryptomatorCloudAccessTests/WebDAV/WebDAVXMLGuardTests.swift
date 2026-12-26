@@ -363,11 +363,13 @@ extension UnitTests {
 			let overCapURL = try makeLocalFile(in: tmpDirURL, data: overCap)
 			let multibyteURL = try makeLocalFile(in: tmpDirURL, data: Data("<r>äöü😀</r>".utf8))
 			let emptyURL = try makeLocalFile(in: tmpDirURL, data: Data())
+			let shortUTF16URL = try makeLocalFile(in: tmpDirURL, data: Data([0xFF, 0xFE]))
 			for chunkSize in WebDAVXMLGuardTests.fileChunkSizes {
 				try WebDAVXMLGuard.validate(fileAt: listingURL, chunkSize: chunkSize)
 				#expect(throws: WebDAVXMLGuardError.limitExceeded(.comment)) { try WebDAVXMLGuard.validate(fileAt: overCapURL, chunkSize: chunkSize) }
 				try WebDAVXMLGuard.validate(fileAt: multibyteURL, chunkSize: chunkSize)
 				try WebDAVXMLGuard.validate(fileAt: emptyURL, chunkSize: chunkSize)
+				#expect(throws: WebDAVXMLGuardError.unsupported(.encoding)) { try WebDAVXMLGuard.validate(fileAt: shortUTF16URL, chunkSize: chunkSize) }
 			}
 		}
 

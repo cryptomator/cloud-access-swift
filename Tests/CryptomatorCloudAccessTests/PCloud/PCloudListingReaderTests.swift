@@ -89,14 +89,16 @@ extension UnitTests {
 		@Test
 		func forEachChildStopsWhenBodyReturnsFalse() throws {
 			let fileURL = try makeLocalFile(in: tmpDirURL, content: PCloudMockResponse.folder(id: 0, contents: ["a", "b", "c"].enumerated().map { PCloudMockResponse.fileEntry(id: UInt64($0), name: $1) }))
-			var names = [String]()
+			for chunkSize in PCloudListingReaderTests.chunkSizes {
+				var names = [String]()
 
-			try PCloudListingReader.forEachChild(inFileAt: fileURL) { element in
-				try names.append(PCloudJSON.child(in: element).name)
-				return names.count < 2
+				try PCloudListingReader.forEachChild(inFileAt: fileURL, chunkSize: chunkSize) { element in
+					try names.append(PCloudJSON.child(in: element).name)
+					return names.count < 2
+				}
+
+				#expect(names == ["a", "b"])
 			}
-
-			#expect(names == ["a", "b"])
 		}
 
 		// MARK: - Grammar

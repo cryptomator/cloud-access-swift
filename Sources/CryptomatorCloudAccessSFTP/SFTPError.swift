@@ -15,7 +15,7 @@ public enum SFTPError: Error, Equatable {
 	case hostKeyMismatch
 	/// The server offers only algorithms that are outdated, e.g., ones that rely on SHA-1, or accepts an RSA key only with SHA-1.
 	case noCommonAlgorithm
-	/// The server asks for more than the password or the private key, e.g., for a one-time code, or for the password after it accepted the key.
+	/// The server asks for more than the password or the private key, e.g., for a one-time code, or for the password after it accepted the key. If the server named the missing method from the start, the accepted first step can look like a rejected login, and `CloudProviderError.unauthorized` is thrown instead.
 	case additionalAuthenticationRequired
 	/// The private key can't be read, or its passphrase is wrong or missing.
 	case privateKeyUnreadable

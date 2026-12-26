@@ -309,7 +309,7 @@ extension UnitTests {
 			}
 			let localURL = downloadURL
 			server.fail("read ", occurrence: 2, .endOfFile)
-			server.fail("attributes", occurrence: 2, .reportSizes)
+			server.fail("attributes", occurrence: 2, .reconfigure { $0.reportsSize = true })
 			_ = try await server.makeProvider().downloadFile(from: CloudPath("/file"), to: localURL)
 			#expect(try Data(contentsOf: localURL).count == 70000)
 		}
@@ -352,6 +352,19 @@ extension UnitTests {
 			#expect(metadata.lastModifiedDate == Date(timeIntervalSince1970: 2000))
 			#expect(metadata.size == 5)
 			#expect(server.log(startingWith: "open ").count == openCount)
+		}
+
+		/// Without a date at the end, nobody knows that the file was replaced by an older one of the same size.
+		@Test
+		func downloadHasNoDateIfTheServerDoesNotConfirmIt() async throws {
+			let server = SFTPServerFake { $0.files.addFile("/home/file", "newer", time: 2000) }
+			let provider = try server.makeProvider()
+			let localURL = downloadURL
+			server.fail("open ", .otherClient { $0.addFile("/home/file", "older", time: 1000) })
+			server.fail("attributes", .reconfigure { $0.reportsDate = false })
+			let metadata = try await provider.downloadFile(from: CloudPath("/file"), to: localURL)
+			#expect(try Data(contentsOf: localURL) == Data("older".utf8))
+			#expect(metadata.lastModifiedDate == nil)
 		}
 
 		@Test

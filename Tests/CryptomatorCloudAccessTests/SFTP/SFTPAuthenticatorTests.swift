@@ -204,6 +204,16 @@ extension UnitTests {
 		}
 
 		@Test
+		func changedHostKeyAfterAnotherQuestionIsNoSecondFactor() async {
+			let server = SFTPServerFake {
+				$0.methods = "keyboard-interactive"
+				$0.promptRounds = [[true]]
+			}
+			server.fail("login prompt", occurrence: 2, .changeHostKey)
+			await #expect(throws: SFTPError.hostKeyMismatch) { try await verify(on: server) }
+		}
+
+		@Test
 		func interruptedPromptIsALostConnection() async {
 			let server = SFTPServerFake {
 				$0.methods = "keyboard-interactive"

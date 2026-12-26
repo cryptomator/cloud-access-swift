@@ -205,7 +205,7 @@ actor SSHConnection {
 		resources.socket.passwordPrompt = SSHPasswordPrompt(password: password)
 		do {
 			try await signIn { $0.authenticateByPrompt(username: username) }
-		} catch let error where !(error is SSHConnectionLoss) && resources.socket.passwordPrompt.didMeetOtherQuestion {
+		} catch CloudProviderError.unauthorized where resources.socket.passwordPrompt.didMeetOtherQuestion {
 			throw SFTPError.additionalAuthenticationRequired
 		}
 		if resources.socket.passwordPrompt.didMeetOtherQuestion {

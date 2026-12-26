@@ -71,8 +71,8 @@ enum SFTPFault: Sendable {
 	case failAfter(Int32)
 	/// The server reports the end of the file, although there is more.
 	case endOfFile
-	/// From this request on, the server reports the sizes of files.
-	case reportSizes
+	/// The server behaves differently from this request on.
+	case reconfigure(@Sendable (inout SFTPServerFake.State) -> Void)
 	/// Another client acts right before the request.
 	case otherClient(@Sendable (inout SFTPFileSystemFake) -> Void)
 }
@@ -473,8 +473,8 @@ final class SFTPServerFake: Sendable {
 		case .changeHostKey:
 			state.hostKeys = state.hostKeys.mapValues { $0.dropLast() + [99] }
 			delivery.events.append(.deliver(SFTPFrame.encode(SFTPFrame.newHostKeyToken)))
-		case .reportSizes:
-			state.reportsSize = true
+		case let .reconfigure(change):
+			change(&state)
 		case let .otherClient(act):
 			act(&state.files)
 			state.didRun?(state.files)

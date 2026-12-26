@@ -134,7 +134,7 @@ public final class SFTPCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 				throw CloudProviderError.itemNotFound
 			}
 			// The date is read before the content, so that it's never newer than the content. If a small file was replaced since the lookup, the download starts over, which costs less than another request for each of them.
-			let attributes = isSmall ? item.attributes : try await channel.attributes(of: handle)
+			var attributes = isSmall ? item.attributes : try await channel.attributes(of: handle)
 			progress?.completedUnitCount = 0
 			progress?.totalUnitCount = max(1, attributes.size.map(Int64.init(clamping:)) ?? 1)
 			let receivedByteCount = try await self.read(handle, into: stagedFile, progress: progress, on: channel)
@@ -142,6 +142,10 @@ public final class SFTPCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			try await channel.close(handle)
 			guard [attributes.size, finalAttributes.size].allSatisfy({ $0 ?? receivedByteCount == receivedByteCount }), !finalAttributes.isProvablyDifferent(from: attributes) else {
 				throw SFTPError.fileChangedDuringDownload
+			}
+			if finalAttributes.modificationTime == nil {
+				// A small file could have been replaced by an older one of the same size since the lookup, whose date would then be newer than the content.
+				attributes.modificationTime = nil
 			}
 			return SFTPItem(attributes: attributes).metadata(at: cloudPath, isAlias: isAlias)
 		}

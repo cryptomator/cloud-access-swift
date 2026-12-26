@@ -46,7 +46,7 @@ extension UnitTests {
 			let file = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 			let folder = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
 
-			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: DropboxDate.date(from: DropboxMockResponse.serverModified), size: 7) == file)
+			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: DropboxDate.date(from: DropboxMockResponse.serverModified), size: 7, version: CloudItemVersion(DropboxMockResponse.rev)) == file)
 			#expect(CloudItemMetadata(name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, lastModifiedDate: nil, size: nil) == folder)
 		}
 
@@ -63,6 +63,7 @@ extension UnitTests {
 
 			#expect([CloudPath("/file.txt"), CloudPath("/folder")] == firstPage.items.map(\.cloudPath))
 			#expect(firstPage.items.map(\.itemType) == [.file, .folder])
+			#expect(firstPage.items.map(\.version) == [CloudItemVersion(DropboxMockResponse.rev), nil])
 			#expect(firstPage.nextPageToken == "NEXT")
 			#expect(lastPage.items.isEmpty)
 			#expect(lastPage.nextPageToken == nil)
@@ -105,8 +106,8 @@ extension UnitTests {
 				ErrorCase(summary: "path/not_folder/..", expectedError: CloudProviderError.itemTypeMismatch) { _ = try await $0.fetchItemList(forFolderAt: CloudPath("/file.txt"), withPageToken: nil) },
 				ErrorCase(summary: "reset/..", expectedError: CloudProviderError.pageTokenInvalid) { _ = try await $0.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: "OLD") },
 				ErrorCase(summary: "path/not_file/..", expectedError: CloudProviderError.itemTypeMismatch) { _ = try await $0.downloadFile(from: CloudPath("/folder"), to: localTargetURL, progress: nil, onTaskCreation: nil) },
-				ErrorCase(summary: "path/conflict/file/..", expectedError: CloudProviderError.itemAlreadyExists) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) },
-				ErrorCase(summary: "path/insufficient_space/..", expectedError: CloudProviderError.quotaInsufficient) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) },
+				ErrorCase(summary: "path/conflict/file/..", expectedError: CloudProviderError.itemAlreadyExists) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) },
+				ErrorCase(summary: "path/insufficient_space/..", expectedError: CloudProviderError.quotaInsufficient) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil) },
 				ErrorCase(summary: "path/conflict/folder/..", expectedError: CloudProviderError.itemAlreadyExists) { try await $0.createFolder(at: CloudPath("/folder")) },
 				ErrorCase(summary: "path/insufficient_space/..", expectedError: CloudProviderError.quotaInsufficient) { try await $0.createFolder(at: CloudPath("/folder")) },
 				ErrorCase(summary: "path_lookup/not_found/..", expectedError: CloudProviderError.itemNotFound) { try await $0.deleteFile(at: CloudPath("/file.txt")) },
@@ -135,7 +136,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 503), URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path/conflict/file/.."))]
 
-			await #expect(throws: DropboxError.apiError(statusCode: 503, summary: nil)) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false) }
+			await #expect(throws: DropboxError.apiError(statusCode: 503, summary: nil)) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -173,7 +174,7 @@ extension UnitTests {
 		func missingParentFolderThrowsWithoutWriting() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			let operations: [(name: String, operation: @Sendable (DropboxCloudProvider) async throws -> Void)] = [
-				("upload", { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/missing/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }),
+				("upload", { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/missing/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }),
 				("create folder", { try await $0.createFolder(at: CloudPath("/missing/folder")) }),
 				("move", { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/missing/file.txt")) })
 			]
@@ -265,7 +266,7 @@ extension UnitTests {
 
 			probe.expectAwaited()
 			#expect(try Data("content".utf8) == Data(contentsOf: localURL))
-			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: DropboxDate.date(from: DropboxMockResponse.serverModified), size: 7) == metadata)
+			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: DropboxDate.date(from: DropboxMockResponse.serverModified), size: 7, version: CloudItemVersion(DropboxMockResponse.rev)) == metadata)
 		}
 
 		@Test
@@ -276,7 +277,7 @@ extension UnitTests {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", tagged: false), onRequest: { _ in probe.expectOnTaskCreationReturned() })]
 
 			let metadata = try await cancellingValue(of: Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: probe.onTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: probe.onTaskCreation())
 			})
 
 			probe.expectAwaited()
@@ -294,7 +295,7 @@ extension UnitTests {
 				try await provider.downloadFile(from: CloudPath("/file.txt"), to: downloadURL, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 			await expectCancelledBeforeResume {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 			#expect(!FileManager.default.fileExists(atPath: downloadURL.path))
 		}
@@ -308,7 +309,7 @@ extension UnitTests {
 					_ = try await provider.downloadFile(from: CloudPath("/file.txt"), to: downloadURL, progress: progress, onTaskCreation: nil)
 				},
 				TransferCase(name: "upload", response: URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", tagged: false))) { provider, progress in
-					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 				}
 			]
 			for transfer in transfers {
@@ -344,11 +345,18 @@ extension UnitTests {
 		}
 
 		@Test
-		func uploadModeFollowsReplaceExisting() async throws {
+		func writeModeFollowsUploadMode() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL)
 			let largeLocalURL = try makeLocalFile(in: tmpDirURL, content: "0123456789")
 			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: 10, uploadSessionChunkLength: 16)
-			for (replaceExisting, expectedMode) in [(false, "add"), (true, "overwrite")] {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt"))]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+			let cases: [(mode: CloudUploadMode, expectedMode: NSObject)] = [
+				(.createOnly, "add" as NSString),
+				(.replace, "overwrite" as NSString),
+				(.replaceVersion(version), [".tag": "update", "update": DropboxMockResponse.rev] as NSDictionary)
+			]
+			for (mode, expectedMode) in cases {
 				let recorder = RequestRecorder()
 				URLProtocolMock.requestHandler = [
 					URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", tagged: false), onRequest: recorder.record),
@@ -357,14 +365,29 @@ extension UnitTests {
 					URLProtocolMock.handler(body: DropboxMockResponse.file(name: "large.txt", size: 10, tagged: false), onRequest: recorder.record)
 				]
 
-				_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil)
-				_ = try await provider.uploadFile(from: largeLocalURL, to: CloudPath("/large.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil)
+				let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+				let largeMetadata = try await provider.uploadFile(from: largeLocalURL, to: CloudPath("/large.txt"), mode: mode, progress: nil, onTaskCreation: nil)
 
 				let requests = recorder.requests
 				#expect(requests.map { $0.url?.path } == ["/2/files/upload", "/2/files/upload_session/finish"])
-				#expect(try expectedMode == (#require(requests.first.flatMap(DropboxCloudProviderTests.argument))["mode"] as? String))
-				#expect(try expectedMode == ((#require(requests.last.flatMap(DropboxCloudProviderTests.argument))["commit"] as? [String: Any])?["mode"] as? String))
+				#expect(try expectedMode == (#require(requests.first.flatMap(DropboxCloudProviderTests.argument))["mode"] as? NSObject))
+				#expect(try expectedMode == ((#require(requests.last.flatMap(DropboxCloudProviderTests.argument))["commit"] as? [String: Any])?["mode"] as? NSObject))
+				#expect(metadata.version == nil)
+				#expect(largeMetadata.version == nil)
 			}
+		}
+
+		/// Dropbox gives the same answer for another version, for a deleted file, and after a 5xx for a request whose earlier attempt it applied.
+		@Test(arguments: [false, true], [false, true])
+		func refusedUploadOfVersionThrowsItemAlreadyExists(isLarge: Bool, isAfterServerError: Bool) async throws {
+			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: isLarge ? 10 : 11, uploadSessionChunkLength: 16)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "0123456789")
+			URLProtocolMock.requestHandler = (isLarge ? [URLProtocolMock.handler(body: DropboxCloudProviderTests.uploadSessionStart), URLProtocolMock.handler(body: "null")] : [])
+				+ (isAfterServerError ? [URLProtocolMock.handler(statusCode: 503)] : [])
+				+ [URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path/conflict/file/.."))]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion(DropboxMockResponse.rev)), progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		@Test
@@ -374,7 +397,7 @@ extension UnitTests {
 			let recorder = RequestRecorder()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", tagged: false), onRequest: recorder.record)]
 
-			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			#expect(recorder.requests.map(\.httpBody) == [Data("content".utf8)])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
@@ -398,7 +421,7 @@ extension UnitTests {
 				+ Array(repeating: URLProtocolMock.handler(body: "null", onRequest: log.record), count: 3)
 				+ [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 10, tagged: false), onRequest: log.record)]
 
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			#expect(metadata.size == 10)
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
@@ -425,7 +448,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 10, tagged: false))
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			#expect(try log.requests.map(DropboxCloudProviderTests.appendOffset) == [0, 8])
 			#expect(log.requests.map { String(bytes: $0.httpBody ?? Data(), encoding: .utf8) } == ["0123", "89"])
@@ -446,7 +469,7 @@ extension UnitTests {
 				}
 				+ [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false))]
 
-			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			#expect(metadata.size == 16)
 			#expect(sleeps.durations.count == 4)
@@ -467,7 +490,7 @@ extension UnitTests {
 				let temporaryFiles = try uuidNamedTemporaryFiles()
 				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: DropboxCloudProviderTests.uploadSessionStart)] + appends + [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false))]
 
-				await #expect(throws: DropboxError.unexpectedContent, "\(name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				await #expect(throws: DropboxError.unexpectedContent, "\(name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 				#expect(URLProtocolMock.requestHandler.count == 1, "\(name)")
 				#expect(try temporaryFiles == uuidNamedTemporaryFiles(), "\(name)")
 			}
@@ -483,7 +506,7 @@ extension UnitTests {
 					URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 16, tagged: false))
 				]
 
-				await #expect(throws: DropboxError.unexpectedContent, "\(correctOffset)") { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				await #expect(throws: DropboxError.unexpectedContent, "\(correctOffset)") { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789ABCDEF"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 				#expect(URLProtocolMock.requestHandler.count == 1, "\(correctOffset)")
 			}
 		}
@@ -507,7 +530,7 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) {
 				try await cancellingValue(of: Task {
-					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 				})
 			}
 			#expect(log.requests.map { $0.url?.lastPathComponent } == ["append_v2"])
@@ -535,7 +558,7 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) {
 				try await cancellingValue(of: Task {
-					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 				})
 			}
 			let requests = log.requests
@@ -553,7 +576,7 @@ extension UnitTests {
 				+ Array(repeating: URLProtocolMock.handler(body: "null"), count: 3)
 				+ [URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 10, tagged: false))]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			assertTransferProgress(fractions.withLock { $0 }, parts: [(4, 10), (4, 10), (2, 10)])
 		}
@@ -573,7 +596,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: DropboxMockResponse.file(name: "file.txt", size: 10, tagged: false))
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "0123456789"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			// 16 bytes are sent in all: 0..<8, and 2..<10 again.
 			assertTransferProgress(fractions.withLock { $0 }, parts: [(4, 10), (4, 10), (4, 16), (4, 16)])
@@ -594,7 +617,7 @@ extension UnitTests {
 			]
 
 			let task = canceller.start {
-				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			}
 
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
@@ -617,7 +640,7 @@ extension UnitTests {
 			]
 
 			let task = canceller.start {
-				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			}
 
 			let metadata = try await cancellingValue(of: task)

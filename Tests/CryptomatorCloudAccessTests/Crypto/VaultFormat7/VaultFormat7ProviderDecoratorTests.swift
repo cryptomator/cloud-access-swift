@@ -72,7 +72,7 @@ extension UnitTests {
 			let provider = rootDirectoryIsFile ? CloudProviderMock(folders: [], files: [VaultTestFormat.rootDirectory: Data()]) : CloudProviderMock(folders: [vaultPath.path], files: [:])
 			let decorator = try VaultFormat7ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -81,7 +81,7 @@ extension UnitTests {
 		func uploadFileOverFolderWithReplaceExistingThrowsItemAlreadyExists() async throws {
 			let fixture = try VaultFormat7Fixture(stacking: .plain, vaultPath: vaultPath, cryptor: cryptor)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1"), mode: .replace) }
 			#expect(fixture.provider.createdFiles == [:])
 		}
 
@@ -94,7 +94,7 @@ extension UnitTests {
 				try await provider.createFolder(at: CloudPath("\(VaultTestFormat.rootDirectory)/file3.c9r"))
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .replace) }
 			#expect(provider.createdFiles == [:])
 		}
 

@@ -45,6 +45,24 @@ extension IntegrationTests.ProviderSpecific {
 		}
 
 		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(S3Tests.backend) { context in
+				try await expectSingleRequestUploadToLoseRace(in: context)
+			}
+		}
+
+		/// The file is just longer than a part, because S3 needs parts of 5 MiB before the last one.
+		@Test
+		func versionSavedDuringMultipartUploadIsKept() async throws {
+			try await withIntegrationFixture(S3Tests.backend) { context in
+				try await expectChunkedUploadToLoseRace(ofLength: 5 * S3Tests.mebibyte + 1024, in: context) { hooks in
+					let client = try S3Client(credential: IntegrationTestSecrets.s3Credential, configuration: HTTPClientSupport.hardened(.default), metadataConfiguration: nil, hooks: hooks)
+					return S3CloudProvider(client: client, maxPageSize: .max, multipartUploadThreshold: 5 * S3Tests.mebibyte, minPartSize: 5 * S3Tests.mebibyte)
+				}
+			}
+		}
+
+		@Test
 		func forcedPathStyleRoundTrip() async throws {
 			try await withIntegrationFixture(S3Tests.backend) { context in
 				let credential = try IntegrationTestSecrets.s3Credential
@@ -54,7 +72,7 @@ extension IntegrationTests.ProviderSpecific {
 				let data = Data("path style".utf8)
 				let localURL = try makeLocalFile(in: context.tmpDirURL, data: data)
 
-				_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+				_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 				try await waitUntilVisible(cloudPath, through: provider, on: .s3)
 				let items = try await provider.fetchItemListExhaustively(forFolderAt: sandbox).items
 				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
@@ -107,7 +125,7 @@ extension IntegrationTests.ProviderSpecific {
 			if format != .vf6 {
 				try await rawProvider.createFolder(at: reference(receipt.sourceReference))
 			}
-			_ = try await rawProvider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: dirId), to: sourceDirFile, replaceExisting: false)
+			_ = try await rawProvider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: dirId), to: sourceDirFile, mode: .createOnly)
 			let isLeftoverVisible = try await eventually(on: .s3) {
 				do {
 					return try await rawProvider.downloadDirFile(at: sourceDirFile, refusingAlias: true) == dirId
@@ -190,7 +208,7 @@ extension IntegrationTests.ProviderSpecific {
 			let sourceCloudPath = sandbox.appendingPathComponent(tmpFileURL.lastPathComponent)
 			let targetCloudPath = sandbox.appendingPathComponent(tmpFileURL.lastPathComponent + "1")
 			let s3Provider = try #require(context.provider as? S3CloudProvider)
-			let metadata = try await context.provider.uploadFile(from: tmpFileURL, to: sourceCloudPath, replaceExisting: false)
+			let metadata = try await context.provider.uploadFile(from: tmpFileURL, to: sourceCloudPath, mode: .createOnly)
 			let sourceKey = s3Provider.getKey(for: sourceCloudPath)
 			let targetKey = s3Provider.getKey(for: targetCloudPath)
 			let itemSize = try #require(metadata.size)

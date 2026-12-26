@@ -79,16 +79,16 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if shortened.pointsToLNG {
 			try await uploadNameFile(shortened.cloudPath.lastPathComponent, originalName: cloudPath.lastPathComponent)
-			let shortenedMetadata = try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			let shortenedMetadata = try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 			return getOriginalMetadata(shortenedMetadata, originalPath: cloudPath)
 		} else {
-			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 		}
 	}
 
@@ -195,7 +195,8 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		} catch let error where !(error is CancellationError) && error as? CloudProviderError != .noInternetConnection {
 			throw LegacyNameNotMoved()
 		}
-		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+		// The listed version may be outdated, because some providers change a file's version when it is moved.
+		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: nil, isAlias: shortenedMetadata.isAlias)
 	}
 
 	/**
@@ -230,9 +231,9 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 	private func getOriginalMetadata(_ shortenedMetadata: CloudItemMetadata, originalPath: CloudPath) -> CloudItemMetadata {
 		if shortenedNameCache.needsShortening(originalPath) {
 			let originalItemType = parseVaultFormat6CiphertextName(originalPath.lastPathComponent).itemType
-			return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+			return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: shortenedMetadata.version, isAlias: shortenedMetadata.isAlias)
 		} else {
-			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: shortenedMetadata.version, isAlias: shortenedMetadata.isAlias)
 		}
 	}
 
@@ -263,6 +264,6 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		try await delegate.createFolderIfMissing(at: mPath)
 		try await delegate.createFolderIfMissing(at: lvl1Path)
 		try await delegate.createFolderIfMissing(at: lvl2Path)
-		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, replaceExisting: true)
+		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, mode: .replace)
 	}
 }

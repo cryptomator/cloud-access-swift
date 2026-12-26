@@ -15,4 +15,6 @@ enum IntegrationTestError: Error, Equatable {
 	case fixtureTimeout(Duration)
 	case budgetExceeded(Duration)
 	case driveNotFound(name: String)
+	/// An upload ended before the test could save another version in the middle of it.
+	case uploadNotInterrupted
 }

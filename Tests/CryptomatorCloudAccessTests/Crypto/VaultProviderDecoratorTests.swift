@@ -197,7 +197,7 @@ enum PathDerivingOperation: CaseIterable, CustomTestStringConvertible {
 			_ = try await provider.downloadFile(from: cloudPath, to: localURL)
 		case .uploadFile:
 			try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-			_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 		}
 	}
 }
@@ -247,7 +247,7 @@ enum PathCheckingOperation: CaseIterable, CustomTestStringConvertible {
 			try await provider.moveFolder(from: cloudPath, to: CloudPath("/Directory 2"))
 		case .uploadFile:
 			try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-			_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true)
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace)
 		case .createFolder:
 			try await provider.createFolder(at: cloudPath)
 		case .moveFileTo:
@@ -510,7 +510,7 @@ extension UnitTests {
 			let rootDirId = try cryptor.encryptDirId(Data())
 			let provider = CloudProviderMock(folders: ["pathToVault/d/\(rootDirId.prefix(2))/\(rootDirId.dropFirst(2))"], files: [:])
 			let decorator = try format.makeDecorator(provider: provider, cryptor: cryptor)
-			_ = try await decorator.uploadFile(from: cleartextURL, to: cloudPath, replaceExisting: false)
+			_ = try await decorator.uploadFile(from: cleartextURL, to: cloudPath, mode: .createOnly)
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			let progress = Progress(totalUnitCount: 1)
 			// The transfer makes up the first 79.9 % of the progress, the decryption the following 20 %.
@@ -540,7 +540,7 @@ extension UnitTests {
 			let transfer = SuspendedTransfer()
 			fixture.provider.transferHook = transfer.run
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await transfer.suspended.wait()
 			#expect(progress.fractionCompleted > 0)
@@ -564,7 +564,7 @@ extension UnitTests {
 			let transfer = SuspendedTransfer()
 			fixture.provider.transferHook = transfer.run
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await transfer.suspended.wait()
 			transfer.resume(with: .failure(CloudProviderError.quotaInsufficient))
@@ -583,7 +583,7 @@ extension UnitTests {
 				withUnsafeCurrentTask { $0?.cancel() }
 			}
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), replaceExisting: false)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), mode: .createOnly)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(!fixture.provider.calls.contains("uploadFile"))
@@ -602,7 +602,7 @@ extension UnitTests {
 				}
 			}
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			progressObserver.invalidate()
@@ -623,7 +623,7 @@ extension UnitTests {
 			fixture.cryptor.encryptContentHook = { cleartextURL, _ in
 				encryptedURLs.withLock { $0.append(cleartextURL) }
 			}
-			_ = try await fixture.decorator.uploadFile(from: linkURL, to: CloudPath("/File 3"), replaceExisting: false)
+			_ = try await fixture.decorator.uploadFile(from: linkURL, to: CloudPath("/File 3"), mode: .createOnly)
 			#expect(encryptedURLs.withLock { $0 }.map(\.lastPathComponent) == ["target"])
 		}
 
@@ -635,7 +635,7 @@ extension UnitTests {
 				try FileManager.default.createSymbolicLink(at: sourceURL, withDestinationURL: tmpDirURL.appending(component: "missing", directoryHint: .notDirectory))
 			}
 			await #expect(throws: sourceIsFolder ? CloudProviderError.itemTypeMismatch : .itemNotFound) {
-				try await fixture.decorator.uploadFile(from: sourceURL, to: CloudPath("/Directory 1/File"), replaceExisting: false)
+				try await fixture.decorator.uploadFile(from: sourceURL, to: CloudPath("/Directory 1/File"), mode: .createOnly)
 			}
 			#expect(fixture.provider.calls == [])
 		}
@@ -993,7 +993,7 @@ extension UnitTests {
 				try await fixture.provider.deleteFolder(at: referencePath)
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "ciphertext1")
-			_ = try await fixture.provider.uploadFile(from: localURL, to: CloudPath(format.filePath("dir1", in: VaultTestFormat.rootDirectory)), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: localURL, to: CloudPath(format.filePath("dir1", in: VaultTestFormat.rootDirectory)), mode: .createOnly)
 			let callCount = fixture.provider.calls.count
 			await #expect(throws: CloudProviderError.itemNotFound) { try await fixture.decorator.deleteFolder(at: folderPath) }
 			#expect(Self.mutationCalls.isDisjoint(with: fixture.provider.calls.dropFirst(callCount)))
@@ -1058,7 +1058,7 @@ extension UnitTests {
 			let fixture = try format.makeFixture(stacking: stacking)
 			let requests = fixture.provider.recordingRequests()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			_ = try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), replaceExisting: false)
+			_ = try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), mode: .createOnly)
 			let dirFilePath = format.dirFilePath("dir1", in: VaultTestFormat.rootDirectory)
 			let filePath = format.filePath("file2", in: VaultTestFormat.directory1)
 			switch format {

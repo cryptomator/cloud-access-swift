@@ -9,13 +9,16 @@
 import Foundation
 
 /// The metadata of a file or folder, requested with `timeformat=timestamp`.
-struct PCloudMetadata: Decodable, Sendable {
+struct PCloudMetadata: Decodable, Equatable, Sendable {
 	let isFolder: Bool
 	let name: String
 	let fileID: UInt64?
 	let folderID: UInt64?
+	let parentFolderID: UInt64?
 	let modified: UInt32
 	let size: UInt64?
+	/// A hash of a file's content, which a folder doesn't have.
+	let hash: UInt64?
 
 	static let fieldNames = Set(CodingKeys.allCases.map(\.stringValue))
 
@@ -28,8 +31,38 @@ struct PCloudMetadata: Decodable, Sendable {
 		case name
 		case fileID = "fileid"
 		case folderID = "folderid"
+		case parentFolderID = "parentfolderid"
 		case modified
 		case size
+		case hash
+	}
+}
+
+/// The file that an upload stored.
+struct PCloudUploadedFile: Decodable, Sendable {
+	let metadata: PCloudMetadata
+	/// Whether the metadata has the key `conflicted`, whatever its value.
+	let isConflicted: Bool
+
+	init(from decoder: Decoder) throws {
+		self.metadata = try PCloudMetadata(from: decoder)
+		self.isConflicted = try decoder.container(keyedBy: CodingKeys.self).contains(.conflicted)
+	}
+
+	/**
+	 Returns the identifier of the uploaded file if pCloud stored it as a conflicted copy beside the file that it should have replaced, and otherwise `nil`.
+
+	 A copy is a file of its own that is marked as conflicted. Its name isn't judged, because pCloud could report a replaced file under another spelling of the requested name.
+	 */
+	func conflictedCopyID(insteadOf existingFileID: UInt64) -> UInt64? {
+		guard isConflicted, let fileID = metadata.fileID, fileID != existingFileID else {
+			return nil
+		}
+		return fileID
+	}
+
+	private enum CodingKeys: String, CodingKey {
+		case conflicted
 	}
 }
 
@@ -77,11 +110,11 @@ enum PCloudJSON {
 	}
 
 	/// Reads the response of `uploadfile`, which lists the metadata of the uploaded file in an array.
-	static func uploadedMetadata(in body: Data) throws -> PCloudMetadata {
-		guard let metadata = try decode(UploadResponse.self, from: body).metadata.first else {
+	static func uploadedFile(in body: Data) throws -> PCloudUploadedFile {
+		guard let uploadedFile = try decode(UploadResponse.self, from: body).metadata.first else {
 			throw PCloudError.unexpectedContent
 		}
-		return metadata
+		return uploadedFile
 	}
 
 	static func fileLink(in body: Data) throws -> PCloudFileLink {
@@ -110,7 +143,7 @@ enum PCloudJSON {
 	}
 
 	private struct UploadResponse: Decodable {
-		let metadata: [PCloudMetadata]
+		let metadata: [PCloudUploadedFile]
 	}
 
 	private struct UserInfoResponse: Decodable {

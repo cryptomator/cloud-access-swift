@@ -64,11 +64,11 @@ extension IntegrationTests.ProviderSpecific {
 			try await withIntegrationFixture(SMBTests.backend) { context in
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("file.txt")
 				let provider = try SMBCloudProvider(credential: IntegrationTestSecrets.smbCredential)
-				_ = try await provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: "old"), to: cloudPath, replaceExisting: false)
+				_ = try await provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: "old"), to: cloudPath, mode: .createOnly)
 				let otherConnection = try SMBTests.makeConnection()
 				let openFile = try await otherConnection.open(SMBPath(cloudPath).value, .readTarget)
 
-				try await expectError(SMBError.status(SMBStatus.accessDenied.rawValue)) { try await provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: "new"), to: cloudPath, replaceExisting: true) }
+				try await expectError(SMBError.status(SMBStatus.accessDenied.rawValue)) { try await provider.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: "new"), to: cloudPath, mode: .replace) }
 				await openFile.close()
 				// The open file could still read the old content after a replacement, so it is read by name.
 				let file = try await otherConnection.open(SMBPath(cloudPath).value, .readTarget)
@@ -90,11 +90,18 @@ extension IntegrationTests.ProviderSpecific {
 				let provider = try SMBCloudProvider(connection: connection)
 				let localURL = try makeLocalFile(in: context.tmpDirURL, data: patternedData(length: 3 * 1024 * 1024, seed: 1))
 
-				await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.uploadFile(from: localURL, to: folder.appendingPathComponent("file.bin"), replaceExisting: false) }
+				await #expect(throws: CloudProviderError.noInternetConnection) { try await provider.uploadFile(from: localURL, to: folder.appendingPathComponent("file.bin"), mode: .createOnly) }
 				let isEmpty = try await eventually(on: .smb) { try await SMBTests.names(in: folder).isEmpty }
 
 				#expect(transport.isCut)
 				#expect(isEmpty)
+			}
+		}
+
+		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(SMBTests.backend) { context in
+				try await expectUploadThroughTemporaryFileToLoseRace(in: context) { try await SMBTests.names(in: $0).compactMap(\.self) }
 			}
 		}
 

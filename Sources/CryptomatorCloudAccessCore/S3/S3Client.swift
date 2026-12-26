@@ -163,9 +163,10 @@ final class S3Client: Sendable {
 		}
 	}
 
-	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart]) async throws {
+	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart], ifMatch eTag: String?) async throws {
 		let body = S3XML.completeMultipartUploadBody(parts: parts)
-		try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: ["Content-Type": "application/xml"], body: body)) { body in
+		let headers = uploadHeaders(contentType: "application/xml", ifMatch: eTag)
+		try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: headers, body: body)) { body in
 			try S3XML.validateCompleteMultipartUploadResult(body)
 		}
 	}
@@ -179,15 +180,16 @@ final class S3Client: Sendable {
 
 	 The completion commits the upload, so it runs to its end, with its retries, even if the task is cancelled meanwhile. Once the upload is created, any failure or cancellation before the completion, and a failed completion, abort it after `uploadParts` returned or threw. The abort runs without cancellation, so that its retries after a transient failure still run when the upload was cancelled.
 
+	 - Parameter eTag: The ETag that the object at the key must still have when S3 completes the upload, or `nil` to replace any object.
 	 - Parameter uploadParts: Gets the upload ID and returns the uploaded parts. It must return or throw only after every part it started finished, because S3 may keep a part that completes after the abort.
 	 */
-	func multipartUpload(key: String, contentType: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws {
+	func multipartUpload(key: String, contentType: String?, ifMatch eTag: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws {
 		let uploadID = try await createMultipartUpload(key: key, contentType: contentType)
 		do {
 			let parts = try await uploadParts(uploadID)
 			try Task.checkCancellation()
 			try await withoutCancellation {
-				try await self.completeMultipartUpload(key: key, uploadID: uploadID, parts: parts)
+				try await self.completeMultipartUpload(key: key, uploadID: uploadID, parts: parts, ifMatch: eTag)
 			}
 		} catch {
 			try? await withoutCancellation {
@@ -221,11 +223,16 @@ final class S3Client: Sendable {
 		}
 	}
 
-	func upload(key: String, fromFile fileURL: URL, contentType: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws {
-		let url = signer.presignedURL(method: "PUT", url: endpoint.url(forKey: key), headers: ["Content-Type": contentType], expiresIn: S3Client.presignedURLLifetime, date: currentDate())
+	/// - Parameter eTag: The ETag that the object at the key must still have when S3 stores the upload, or `nil` to replace any object.
+	// swiftlint:disable:next function_parameter_count
+	func upload(key: String, fromFile fileURL: URL, contentType: String, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws {
+		let headers = uploadHeaders(contentType: contentType, ifMatch: eTag)
+		let url = signer.presignedURL(method: "PUT", url: endpoint.url(forKey: key), headers: headers, expiresIn: S3Client.presignedURLLifetime, date: currentDate())
 		var request = URLRequest(url: url)
 		request.httpMethod = "PUT"
-		request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+		for (name, value) in headers {
+			request.setValue(value, forHTTPHeaderField: name)
+		}
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			_ = try S3Client.successfulBody(of: outcome)
@@ -321,6 +328,12 @@ final class S3Client: Sendable {
 		// An empty body makes URLSession send `Content-Length: 0`, which S3 requires for a PUT or POST.
 		request.httpBody = body ?? (["PUT", "POST"].contains(method) ? Data() : nil)
 		return request
+	}
+
+	private func uploadHeaders(contentType: String, ifMatch eTag: String?) -> [String: String] {
+		var headers = ["Content-Type": contentType]
+		headers["If-Match"] = eTag.map(endpoint.ifMatchValue(for:))
+		return headers
 	}
 
 	// MARK: - Clock Skew

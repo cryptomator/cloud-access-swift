@@ -72,7 +72,7 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 	/// How many published snapshots of a folder that didn't fit on their first page stay readable. A snapshot that fits on its first page is deleted when it is published.
 	static let retainedSnapshotsPerFolder = 4
 
-	private static let insertSQL = "INSERT INTO entries (snapshotID, cacheIndex, name, itemType, lastModified, size, isAlias, folderEnumerationPath) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+	private static let insertSQL = "INSERT INTO entries (snapshotID, cacheIndex, name, itemType, lastModified, size, version, isAlias, folderEnumerationPath) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
 	private static var migrator: DatabaseMigrator {
 		var migrator = DatabaseMigrator()
@@ -92,6 +92,7 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 				table.column("itemType", .text).notNull()
 				table.column("lastModified", .double)
 				table.column("size", .integer)
+				table.column("version", .text)
 				table.column("isAlias", .boolean).notNull()
 				table.uniqueKey(["snapshotID", "cacheIndex"])
 			})
@@ -110,7 +111,7 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 		try autoreleasepool {
 			_ = try dbWriter.write { db in
 				let statement = try db.cachedStatement(sql: DirectoryContentDBCache.insertSQL)
-				try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, element.isAlias, snapshot.folderEnumerationPath])
+				try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, element.version?.value, element.isAlias, snapshot.folderEnumerationPath])
 			}
 		}
 	}
@@ -198,6 +199,7 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 		}
 
 		let size: Int?
+		let version: String?
 		let isAlias: Bool
 		let folderEnumerationPath: CloudPath
 	}
@@ -206,12 +208,12 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 extension DirectoryContentDBCache.CacheElement: FetchableRecord, PersistableRecord {
 	static let databaseTableName = "entries"
 	enum Columns: String, ColumnExpression {
-		case id, snapshotID, cacheIndex, name, itemType, lastModified, size, isAlias, folderEnumerationPath
+		case id, snapshotID, cacheIndex, name, itemType, lastModified, size, version, isAlias, folderEnumerationPath
 	}
 }
 
 private extension CloudItemMetadata {
 	init(cachedElement: DirectoryContentDBCache.CacheElement) {
-		self.init(name: cachedElement.name, cloudPath: cachedElement.cloudPath, itemType: cachedElement.itemType, lastModifiedDate: cachedElement.lastModifiedDate, size: cachedElement.size, isAlias: cachedElement.isAlias)
+		self.init(name: cachedElement.name, cloudPath: cachedElement.cloudPath, itemType: cachedElement.itemType, lastModifiedDate: cachedElement.lastModifiedDate, size: cachedElement.size, version: cachedElement.version.map { CloudItemVersion($0) }, isAlias: cachedElement.isAlias)
 	}
 }

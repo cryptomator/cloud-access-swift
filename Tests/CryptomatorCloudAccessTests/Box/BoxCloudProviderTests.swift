@@ -53,7 +53,7 @@ extension UnitTests {
 			let file = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 			let folder = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
 
-			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7) == file)
+			#expect(CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7, version: CloudItemVersion("5:1")) == file)
 			#expect(CloudItemMetadata(name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, lastModifiedDate: nil, size: nil) == folder)
 		}
 
@@ -79,7 +79,7 @@ extension UnitTests {
 
 			#expect([
 				CloudItemMetadata(name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, lastModifiedDate: nil, size: nil),
-				CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7)
+				CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7, version: CloudItemVersion("5:1"))
 			] == itemList.items)
 			#expect(itemList.nextPageToken == "MARKER")
 		}
@@ -94,7 +94,7 @@ extension UnitTests {
 
 			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
 
-			#expect([CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7)] == itemList.items)
+			#expect([CloudItemMetadata(name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, lastModifiedDate: BoxJSON.date(fromBoxDateTime: BoxMockResponse.modifiedAt), size: 7, version: CloudItemVersion("5:1"))] == itemList.items)
 		}
 
 		@Test
@@ -210,7 +210,7 @@ extension UnitTests {
 					try await provider.moveFolder(from: CloudPath("/folder"), to: CloudPath("/renamed"))
 				},
 				MutationCase(name: "commit", preparation: [URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot), URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)] + BoxCloudProviderTests.uploadedPartResponses(), success: URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]))) { provider in
-					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 				}
 			]
 			for mutationCase in cases {
@@ -250,7 +250,7 @@ extension UnitTests {
 		func targetLookupInMissingFolderThrowsParentFolderDoesNotExist() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 			let operations: [(name: String, run: @Sendable (BoxCloudProvider) async throws -> Void)] = [
-				("upload", { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }),
+				("upload", { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil) }),
 				("createFolder", { try await $0.createFolder(at: CloudPath("/folder/sub")) })
 			]
 			for (name, run) in operations {
@@ -277,7 +277,7 @@ extension UnitTests {
 			]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 
 			let sent = requests.requests
 			try #require(sent.count == 2)
@@ -297,7 +297,7 @@ extension UnitTests {
 			]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 
 			let bodyString = try #require(requests.requests.first?.httpBody.flatMap { String(data: $0, encoding: .utf8) })
 			#expect(bodyString.contains("name=\"attributes\"\r\n\r\n{}\r\n"), "\(bodyString)")
@@ -315,7 +315,7 @@ extension UnitTests {
 			]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 			if hasLeft {
 				await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFile(at: CloudPath("/file.txt")) }
 			} else {
@@ -349,7 +349,7 @@ extension UnitTests {
 					]
 					_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
-					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+					_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 					try await provider.deleteFile(at: CloudPath("/file.txt"))
 
 					#expect(requests.requests.map(\.url?.absoluteString) == [expectedUploadURL, "https://api.box.com/2.0/files/6"], "\(name)")
@@ -372,7 +372,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
 			let task = canceller.start {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 			}
 
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
@@ -388,7 +388,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record)
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			try await provider.deleteFile(at: CloudPath("/file.txt"))
 
 			#expect(requests.requests.map { [$0.httpMethod, $0.url?.path] } == [["DELETE", "/2.0/files/8"]])
@@ -410,7 +410,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record)
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/folder/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: { _ in
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/folder/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: { _ in
 				try? await provider.deleteFolder(at: CloudPath("/folder"))
 				try? await provider.createFolder(at: CloudPath("/folder"))
 			})
@@ -420,7 +420,155 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		// MARK: - Uploads of a Version
+
+		/// A second device can save the file between the caller's lookup and the upload, so the condition is the `etag` of the caller's version, not the one that the upload's own lookup returned.
+		@Test(arguments: [false, true])
+		func uploadOfOutdatedVersionSendsItsETagAndIsRefused(isChunked: Bool) async throws {
+			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: isChunked ? 10 : 11)
+			let requests = RequestRecorder()
+			let session = isChunked ? [URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)] + BoxCloudProviderTests.uploadedPartResponses() : []
+			URLProtocolMock.requestHandler = downloadPreparation() + [URLProtocolMock.handler(body: BoxCloudProviderTests.confirmation(eTag: "2", name: "file.txt", parentID: "0", status: "active"))] + session + [URLProtocolMock.handler(statusCode: 412, body: BoxMockResponse.error(status: 412, code: "precondition_failed"), onRequest: requests.record)]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: .replaceVersion(version), progress: nil, onTaskCreation: nil) }
+
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "If-Match") } == ["1"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [false, true], [CloudUploadMode.createOnly, .replace, .replaceVersion(CloudItemVersion("5:1"))])
+		func onlyStoringRequestOfVersionIsConditional(isChunked: Bool, mode: CloudUploadMode) async throws {
+			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: isChunked ? 10 : 11)
+			let requests = RequestRecorder()
+			let session = isChunked ? [URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession, onRequest: requests.record)] + BoxCloudProviderTests.uploadedPartResponses(onRequest: requests.record) : []
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: mode == .createOnly ? BoxCloudProviderTests.emptyRoot : BoxCloudProviderTests.rootWithFile, onRequest: requests.record)] + session + [URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", eTag: "2", name: "file.txt", size: 10)]), onRequest: requests.record)]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+
+			let conditions = requests.requests.map { $0.value(forHTTPHeaderField: "If-Match") }
+			let isConditional = mode.expectedVersion != nil
+			#expect(conditions == Array(repeating: nil, count: isChunked ? 5 : 1) + [isConditional ? "1" : nil])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [CloudUploadMode.createOnly, .replace, .replaceVersion(CloudItemVersion("5:1"))])
+		func metadataOfUploadHasNoVersion(mode: CloudUploadMode) async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: mode == .createOnly ? BoxCloudProviderTests.emptyRoot : BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", eTag: "2", name: "file.txt", size: 12)]))
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.size == 12)
+			#expect(metadata.version == nil)
+		}
+
+		/// A 404 means that the file is gone. After a 5xx, the refused request can have met the result of its own earlier attempt, which is reported as a refusal too.
+		@Test
+		func refusedUploadOfVersionThrowsItemAlreadyExists() async throws {
+			let outdated = URLProtocolMock.handler(statusCode: 412, body: BoxMockResponse.error(status: 412, code: "precondition_failed"))
+			let gone = URLProtocolMock.handler(statusCode: 404, body: BoxMockResponse.error(status: 404, code: "not_found"))
+			let nameTaken = URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: "item_name_in_use"))
+			let serverError = URLProtocolMock.handler(statusCode: 503)
+			let session = [URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)]
+			let sessionWithParts = session + BoxCloudProviderTests.uploadedPartResponses()
+			let cases = [
+				RefusalCase(name: "gone", isChunked: false, responses: [gone]),
+				RefusalCase(name: "outdated after server error", isChunked: false, responses: [serverError, outdated]),
+				RefusalCase(name: "name taken after server error", isChunked: false, responses: [serverError, nameTaken]),
+				RefusalCase(name: "gone at session creation", isChunked: true, responses: [gone]),
+				RefusalCase(name: "gone at part", isChunked: true, responses: session + [gone]),
+				RefusalCase(name: "gone at commit", isChunked: true, responses: sessionWithParts + [gone]),
+				RefusalCase(name: "outdated at commit after server error", isChunked: true, responses: sessionWithParts + [serverError, outdated]),
+				RefusalCase(name: "name taken at commit after server error", isChunked: true, responses: sessionWithParts + [serverError, nameTaken])
+			]
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
+			for testCase in cases {
+				let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: testCase.isChunked ? 10 : 11)
+				URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile)] + testCase.responses
+
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(testCase.name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion("5:1")), progress: nil, onTaskCreation: nil) }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		@Test
+		func uploadOfVersionFromMissingLocalFileThrowsItemNotFound() async {
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: tmpDirURL.appending(component: "missing.txt", directoryHint: .notDirectory), to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion("5:1")), progress: nil, onTaskCreation: nil) }
+		}
+
+		/// Another file can have the same `etag`, so the version also names the file.
+		@Test
+		func versionOfFileThatAnotherReplacedBeforeUploadIsRefusedWithoutUpload() async throws {
+			let rootWithOtherFile = BoxMockResponse.items([BoxMockResponse.fileEntry(id: "6", name: "file.txt")])
+			URLProtocolMock.requestHandler = downloadPreparation() + [
+				URLProtocolMock.handler(statusCode: 404, body: BoxMockResponse.error(status: 404, code: "not_found")),
+				URLProtocolMock.handler(body: rootWithOtherFile),
+				URLProtocolMock.handler(body: rootWithOtherFile),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "6", name: "file.txt"))
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: .replaceVersion(version), progress: nil, onTaskCreation: nil) }
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("6:1"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func versionOfMissingFileIsRefusedWithoutUploadAndLookedUpAgain() async throws {
+			URLProtocolMock.requestHandler = downloadPreparation() + [
+				URLProtocolMock.handler(statusCode: 404, body: BoxMockResponse.error(status: 404, code: "not_found")),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "6", name: "file.txt")])),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "6", name: "file.txt"))
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: .replaceVersion(version), progress: nil, onTaskCreation: nil) }
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("6:1"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file at the path leaves it during the transfer, by a deletion (404) or a rename (412), and another file takes its place.
+		@Test(arguments: [404, 412])
+		func lookupAfterRefusalDuringTransferReportsFileThatTookPath(statusCode: Int) async throws {
+			URLProtocolMock.requestHandler = downloadPreparation() + [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.confirmation(name: "file.txt", parentID: "0", status: "active")),
+				URLProtocolMock.handler(statusCode: statusCode),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "6", name: "file.txt")])),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "6", name: "file.txt"))
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: .replaceVersion(version), progress: nil, onTaskCreation: nil) }
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("6:1"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Downloads
+
+		/// The version comes from the metadata request before the download, so it is never newer than the content.
+		@Test
+		func downloadReportsVersionOfPrecedingMetadataRequest() async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "5", eTag: "2", name: "file.txt")),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("5:2"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
 
 		@Test
 		func downloadWaitsWhileFileIsNotReady() async throws {
@@ -494,7 +642,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 12)]), onRequest: requests.record)
 			]
 
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: { _ in
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: { _ in
 				taskCount.withLock { $0 += 1 }
 			})
 
@@ -529,22 +677,22 @@ extension UnitTests {
 					testCase.response
 				]
 
-				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
 			}
 		}
 
-		/// With `replaceExisting`, `itemAlreadyExists` would say that a folder holds the name.
-		@Test(arguments: [false, true], [false, true])
-		func nameTakenDuringUploadOfNewFileThrowsItemAlreadyExistsUnlessReplacing(isChunked: Bool, replaceExisting: Bool) async throws {
+		/// With `.replace`, `itemAlreadyExists` would say that a folder holds the name.
+		@Test(arguments: [false, true], [CloudUploadMode.createOnly, .replace])
+		func nameTakenDuringUploadOfNewFileThrowsItemAlreadyExistsUnlessReplacing(isChunked: Bool, mode: CloudUploadMode) async throws {
 			let provider = try BoxCloudProvider(client: .mocked(), maxPageSize: .max, chunkedUploadThreshold: isChunked ? 10 : 11)
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
 			let session = isChunked ? [URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)] + BoxCloudProviderTests.uploadedPartResponses() : []
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot)] + session + [URLProtocolMock.handler(statusCode: 409, body: BoxMockResponse.error(status: 409, code: "item_name_in_use"))]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil) }
 
-			if replaceExisting {
+			if mode == .replace {
 				#expect(error as? BoxError == .apiError(statusCode: 409, code: nil, message: nil))
 			} else {
 				#expect(error as? CloudProviderError == .itemAlreadyExists)
@@ -575,7 +723,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]), onRequest: requests.record)
 			]
 
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: { _ in
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: { _ in
 				taskCount.withLock { $0 += 1 }
 			})
 
@@ -620,7 +768,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]), onRequest: requests.record)
 			]
 
-			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "content-range") } == ["bytes 0-3/10", "bytes 4-7/10"])
 			#expect(URLProtocolMock.requestHandler.count == 2)
 			#expect(try temporaryFiles == uuidNamedTemporaryFiles())
@@ -635,7 +783,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession, onRequest: requests.record)
 			] + BoxCloudProviderTests.uploadedPartResponses() + [URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]))]
 
-			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil)
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
 
 			#expect(metadata.size == 10)
 			let request = try #require(requests.requests.first)
@@ -657,7 +805,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)
 			]
 
-			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.count == 1)
 		}
 
@@ -674,7 +822,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession, onRequest: requests.record)
 			] + BoxCloudProviderTests.uploadedPartResponses() + [URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]))]
 
-			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			let request = try #require(requests.requests.first)
 			#expect(try (JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])?["file_size"] as? Int == 10)
@@ -691,7 +839,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 201, body: BoxCloudProviderTests.uploadSession)
 			] + BoxCloudProviderTests.uploadedPartResponses() + [URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.files([BoxMockResponse.fileEntry(id: "5", name: "file.txt", size: 10)]))]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			assertTransferProgress(fractions.withLock { $0 }, parts: [(4, 10), (4, 10), (2, 10)])
 		}
@@ -711,7 +859,7 @@ extension UnitTests {
 			]
 
 			let task = canceller.start {
-				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				return try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			}
 
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
@@ -863,8 +1011,8 @@ extension UnitTests {
 		}
 
 		/// The response of a request for a file's type, identifier, name, parent and status.
-		private static func confirmation(name: String, parentID: String, status: String) -> String {
-			return #"{"type":"file","id":"5","etag":"1","name":"\#(name)","parent":{"type":"folder","id":"\#(parentID)","name":"Folder"},"item_status":"\#(status)"}"#
+		private static func confirmation(eTag: String = "1", name: String, parentID: String, status: String) -> String {
+			return #"{"type":"file","id":"5","etag":"\#(eTag)","name":"\#(name)","parent":{"type":"folder","id":"\#(parentID)","name":"Folder"},"item_status":"\#(status)"}"#
 		}
 
 		private static func digest(of string: String) -> String {
@@ -872,9 +1020,9 @@ extension UnitTests {
 		}
 
 		/// The responses to the three part uploads of a 10-byte file in `uploadSession`'s 4-byte parts.
-		private static func uploadedPartResponses() -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+		private static func uploadedPartResponses(onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
 			return (0 ..< 3).map { index in
-				URLProtocolMock.handler(body: #"{"part":{"part_id":"P\#(index)"}}"#)
+				URLProtocolMock.handler(body: #"{"part":{"part_id":"P\#(index)"}}"#, onRequest: onRequest)
 			}
 		}
 
@@ -892,6 +1040,13 @@ private struct ErrorCase {
 	let name: String
 	let response: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)
 	let expectedError: Error
+}
+
+private struct RefusalCase {
+	let name: String
+	let isChunked: Bool
+	/// The responses to the requests after the lookup, of which the last one refuses the upload.
+	let responses: [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)]
 }
 
 private struct MutationCase {

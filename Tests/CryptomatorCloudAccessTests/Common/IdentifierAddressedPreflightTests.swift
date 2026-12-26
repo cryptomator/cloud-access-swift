@@ -40,7 +40,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 
 			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareCreateFolder(at: .root) }
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: .root, replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: .root, mode: .replace) }
 			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareMove(from: CloudPath("/file"), to: .root, type: .file, operation: "moveFile") }
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await preflight.prepareMove(from: .root, to: CloudPath("/x"), type: .folder, operation: "moveFolder") }
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await preflight.prepareMove(from: .root, to: .root, type: .folder, operation: "moveFolder") }
@@ -51,7 +51,7 @@ extension UnitTests {
 
 		@Test
 		func missingLocalFileThrowsItemNotFoundBeforeRootTarget() async {
-			await #expect(throws: CloudProviderError.itemNotFound) { try await makePreflight().prepareUpload(from: tmpDirURL.appending(component: "missing", directoryHint: .notDirectory), to: .root, replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await makePreflight().prepareUpload(from: tmpDirURL.appending(component: "missing", directoryHint: .notDirectory), to: .root, mode: .replace) }
 		}
 
 		@Test
@@ -89,7 +89,7 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareCreateFolder(at: CloudPath("/file/new")) }
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareCreateFolder(at: CloudPath("/file/x/new")) }
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/link/new"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/link/new"), mode: .createOnly) }
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareMove(from: CloudPath("/folder"), to: CloudPath("/unknown/new"), type: .folder, operation: "moveFolder") }
 			await #expect(throws: CloudProviderError.itemNotFound) { try await preflight.resolve(at: CloudPath("/file/x")) }
 			#expect(lookups.calls.isEmpty)
@@ -467,13 +467,13 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareCreateFolder(at: CloudPath("/folder/new")) }
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replace) }
 		}
 
 		// MARK: - Uploads
 
 		@Test
-		func uploadReplacesOnlyFileWithReplaceExisting() async throws {
+		func uploadReplacesOnlyFileAndOnlyIfModeAllows() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 			let preflight = makePreflight { name, folderItem in
 				let itemType: CloudItemType = switch name {
@@ -484,14 +484,28 @@ extension UnitTests {
 				return BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: name, itemType: itemType)
 			}
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/file"), replaceExisting: false) }
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/folder"), replaceExisting: true) }
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/link"), replaceExisting: true) }
-			let upload = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/file"), replaceExisting: true)
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/file"), mode: .createOnly) }
+			for mode in [CloudUploadMode.replace, .replaceVersion(CloudItemVersion("1"))] {
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(mode)") { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/folder"), mode: mode) }
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(mode)") { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/link"), mode: mode) }
+				let upload = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/file"), mode: mode)
 
-			#expect(upload.file.size == 7)
-			#expect(upload.parent.identifier == "D")
-			#expect(upload.existing?.identifier == "file")
+				#expect(upload.file.size == 7, "\(mode)")
+				#expect(upload.parent.identifier == "D", "\(mode)")
+				#expect(upload.existing?.identifier == "file", "\(mode)")
+			}
+		}
+
+		@Test
+		func uploadToFreeNameIsRefusedOnlyForVersion() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let preflight = makePreflight()
+
+			for mode in [CloudUploadMode.createOnly, .replace] {
+				let upload = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: mode)
+				#expect(upload.existing == nil, "\(mode)")
+			}
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replaceVersion(CloudItemVersion("1"))) }
 		}
 
 		@Test
@@ -506,13 +520,15 @@ extension UnitTests {
 			}
 			let preflight = makePreflight()
 
-			let existingItem = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/cached"), replaceExisting: true, fastPath: fastPath).existing
-			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/sub"), replaceExisting: true, fastPath: fastPath)
-			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/cached"), replaceExisting: false, fastPath: fastPath)
-			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), replaceExisting: true, fastPath: fastPath)
+			let existingItem = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/cached"), mode: .replace, fastPath: fastPath).existing
+			let existingItemOfVersion = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/cached"), mode: .replaceVersion(CloudItemVersion("1")), fastPath: fastPath).existing
+			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/sub"), mode: .replace, fastPath: fastPath)
+			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/cached"), mode: .createOnly, fastPath: fastPath)
+			_ = try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replace, fastPath: fastPath)
 
 			#expect(existingItem?.identifier == "C")
-			#expect(fastPathCalls.calls == ["D/C"])
+			#expect(existingItemOfVersion?.identifier == "C")
+			#expect(fastPathCalls.calls == ["D/C", "D/C"])
 			#expect(lookups.calls == ["D/sub", "D/cached", "D/new"])
 		}
 
@@ -523,7 +539,7 @@ extension UnitTests {
 				BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: "N", itemType: .file)
 			}
 
-			let existingItem = try await preflight.prepareUpload(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/folder/cached"), replaceExisting: true, fastPath: { _, _ in nil }).existing
+			let existingItem = try await preflight.prepareUpload(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/folder/cached"), mode: .replace, fastPath: { _, _ in nil }).existing
 
 			#expect(existingItem?.identifier == "N")
 			#expect(lookups.calls == ["D/cached"])
@@ -533,8 +549,50 @@ extension UnitTests {
 		func fastPathErrorIsThrownWithoutLookup() async throws {
 			try cache.addOrUpdate(BoxItem(cloudPath: CloudPath("/folder/cached"), identifier: "C", itemType: .file))
 
-			await #expect(throws: CloudProviderError.unauthorized) { try await makePreflight().prepareUpload(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/folder/cached"), replaceExisting: true, fastPath: { _, _ in throw CloudProviderError.unauthorized }) }
+			await #expect(throws: CloudProviderError.unauthorized) { try await makePreflight().prepareUpload(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/folder/cached"), mode: .replace, fastPath: { _, _ in throw CloudProviderError.unauthorized }) }
 			#expect(lookups.calls.isEmpty)
+		}
+
+		// MARK: - Refused Uploads
+
+		/// The cached file isn't the one in the cloud, so the next operation has to look the path up, and a listing that is still running must not cache the file again.
+		@Test(arguments: [CloudProviderError.itemAlreadyExists, .parentFolderDoesNotExist])
+		func refusedUploadOfVersionDropsRowAndRefusesOlderRead(refusal: CloudProviderError) async throws {
+			let item = BoxItem(cloudPath: CloudPath("/folder/cached"), identifier: "C", itemType: .file)
+			try cache.addOrUpdate(item)
+			let folderItem = try #require(cache.get(CloudPath("/folder")))
+			let mark = try cache.changeMark()
+
+			await #expect(throws: refusal) { try await makePreflight().performUpload(to: item.cloudPath, mode: .replaceVersion(CloudItemVersion("1"))) { throw refusal } }
+
+			#expect(cache.get(item.cloudPath) == nil)
+			#expect(try !cache.addOrUpdate(item, ifStillBelow: folderItem, unchangedSince: mark).didSave)
+		}
+
+		@Test(arguments: [
+			(CloudUploadMode.createOnly, CloudProviderError.itemAlreadyExists),
+			(.replace, .itemAlreadyExists),
+			(.replaceVersion(CloudItemVersion("1")), .quotaInsufficient)
+		])
+		func otherFailureOfUploadKeepsRow(mode: CloudUploadMode, error: CloudProviderError) async throws {
+			let item = try #require(cache.get(CloudPath("/file")))
+
+			await #expect(throws: error) { try await makePreflight().performUpload(to: item.cloudPath, mode: mode) { throw error } }
+
+			#expect(cache.get(item.cloudPath) == item)
+		}
+
+		@Test
+		func failedCacheWriteOfRefusedUploadIsLoggedAndRefusalIsThrown() async throws {
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			try await refuseChangeRecords()
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await makePreflight().performUpload(to: CloudPath("/file"), mode: .replaceVersion(CloudItemVersion("1"))) { throw CloudProviderError.itemAlreadyExists } }
+
+			#expect(logCapture.messages.count(where: { $0.hasPrefix("TestProvider: performUpload") && $0.contains("failed to clear the cache with error:") }) == 1)
 		}
 
 		// MARK: - Change Marks
@@ -559,7 +617,7 @@ extension UnitTests {
 				let creation = try await preflight.prepareCreateFolder(at: target.cloudPath)
 				(parent, mark) = (creation.parent, creation.changeMark)
 			case "upload":
-				let upload = try await preflight.prepareUpload(from: localURL, to: target.cloudPath, replaceExisting: false)
+				let upload = try await preflight.prepareUpload(from: localURL, to: target.cloudPath, mode: .createOnly)
 				(parent, mark) = (upload.parent, upload.changeMark)
 			default:
 				let move = try await preflight.prepareMove(from: CloudPath("/file"), to: target.cloudPath, type: .file, operation: "moveFile")
@@ -578,7 +636,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 			let operations: [(name: String, run: @Sendable (IdentifierAddressedPreflight<BoxItem>) async throws -> Void)] = [
 				("createFolder", { _ = try await $0.prepareCreateFolder(at: CloudPath("/folder/new")) }),
-				("upload", { _ = try await $0.prepareUpload(from: localURL, to: CloudPath("/folder/new"), replaceExisting: true) }),
+				("upload", { _ = try await $0.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replace) }),
 				("move", { _ = try await $0.prepareMove(from: CloudPath("/file"), to: CloudPath("/folder/new"), type: .file, operation: "moveFile") }),
 				("delete", { _ = try await $0.resolveSource(at: CloudPath("/folder/a"), type: .file, operation: "deleteFile") })
 			]

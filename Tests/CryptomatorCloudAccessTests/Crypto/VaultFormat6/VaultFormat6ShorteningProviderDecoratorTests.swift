@@ -168,6 +168,18 @@ extension UnitTests {
 			#expect(itemList.items.map(\.itemType) == [.file])
 		}
 
+		/// A move can change the version, so the listed one could make a later upload with `.replaceVersion` fail.
+		@Test
+		func fetchItemListReportsNoVersionForMovedLegacyShortenedName() async throws {
+			let originalName = String(repeating: "A", count: 129)
+			let shortenedName = shortenedNameHash(of: originalName, encoding: .base32) + ".lng"
+			let provider = CloudProviderMock(folders: legacyFolders, files: legacyFiles(shortenedName, nameFileContent: originalName))
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
+			let item = try #require(await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil).items.first)
+			#expect(item.name == originalName)
+			#expect(item.version == nil)
+		}
+
 		/// The legacy name is the only item, so the listing would throw if a failed move counted as a failed item.
 		@Test
 		func fetchItemListLeavesOutLegacyShortenedNameThatCannotBeMoved() async throws {
@@ -405,7 +417,7 @@ extension UnitTests {
 		func uploadFileWithLongName() async throws {
 			let (provider, decorator) = try makeDecoratorOverVaultWithoutNameFiles()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			#expect(provider.createdFolders.count == 3)
 			#expect(provider.createdFolders.contains("pathToVault/m"))
 			#expect(provider.createdFolders.contains("pathToVault/m/LT"))
@@ -424,7 +436,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameWhoseNameFileExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			#expect(provider.createdFolders == [])
 			#expect(provider.createdFiles == [
 				"\(VaultTestFormat.rootDirectory)/LTGFEUKABMKGWWR2EAL6LSHZC7OGDRMN.lng": Data("ciphertext6".utf8),
@@ -435,7 +447,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameOverExistingFileWithoutReplaceExistingThrowsItemAlreadyExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .createOnly) }
 			#expect(provider.createdFiles["\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng"] == nil)
 		}
 

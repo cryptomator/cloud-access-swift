@@ -7,19 +7,54 @@
 //
 
 import Foundation
+import os
 
 private extension FileManager {
-	func copyItemWithOverwrite(at srcURL: URL, to dstURL: URL) throws {
-		let tmpDstURL = dstURL.appendingPathExtension(UUID().uuidString)
-		try? moveItem(at: dstURL, to: tmpDstURL)
+	/**
+	 Copies a file to `dstURL`, where it replaces an existing file in one step. The copy is completed under a temporary name first, so that an error, or the end of the process, leaves the existing file as it is.
+
+	 - Parameter checkBeforeReplacing: Runs once the copy is complete, which can take long if `dstURL` is on another volume. If it throws, nothing is replaced.
+	 */
+	func copyItemWithOverwrite(at srcURL: URL, to dstURL: URL, checkBeforeReplacing: () throws -> Void) throws {
+		let copyURL = dstURL.deletingLastPathComponent().appending(component: TemporaryUploadName.make(), directoryHint: .notDirectory)
 		do {
-			try copyItem(at: srcURL, to: dstURL)
+			try copyItem(at: srcURL, to: copyURL)
+			// The copy of a locked file is locked too, so it could neither be renamed nor deleted.
+			try? setAttributes([.immutable: false, .appendOnly: false], ofItemAtPath: copyURL.path(percentEncoded: false))
+			try checkBeforeReplacing()
+			try renameItem(at: copyURL, replacing: dstURL)
 		} catch {
-			try? removeItem(at: dstURL)
-			try? moveItem(at: tmpDstURL, to: dstURL)
+			try? removeItem(at: copyURL)
 			throw error
 		}
-		try? removeItem(at: tmpDstURL)
+	}
+
+	/// Renames a file and thereby replaces an existing file at `dstURL`, which `moveItem(at:to:)` refuses. A failure changes neither file and throws a `CocoaError`, as `FileManager` does.
+	private func renameItem(at srcURL: URL, replacing dstURL: URL) throws {
+		let errorCode = srcURL.withUnsafeFileSystemRepresentation { source in
+			dstURL.withUnsafeFileSystemRepresentation { destination in
+				guard let source, let destination else {
+					return EINVAL
+				}
+				return rename(source, destination) == 0 ? 0 : errno
+			}
+		}
+		guard errorCode != 0 else {
+			return
+		}
+		let code: CocoaError.Code = switch errorCode {
+		case ENOENT:
+			.fileNoSuchFile
+		case EEXIST, EISDIR:
+			.fileWriteFileExists
+		case ENOSPC, EDQUOT:
+			.fileWriteOutOfSpace
+		case EACCES, EPERM:
+			.fileWriteNoPermission
+		default:
+			.fileWriteUnknown
+		}
+		throw CocoaError(code, userInfo: [NSURLErrorKey: dstURL, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errorCode) ?? .EIO)])
 	}
 }
 
@@ -36,6 +71,8 @@ public final class LocalFileSystemProvider: CloudProvider {
 	private let shouldStopAccessingRootURL: Bool
 	let cache: DirectoryContentCache
 	private let securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)
+	/// Observes that the copy of an upload is complete and about to replace the file at the URL.
+	private let willReplaceFile: @Sendable (URL) -> Void
 
 	/**
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. The first page of a listing reads the whole folder, whose items the provider saves on disk and returns page by page.
@@ -46,14 +83,15 @@ public final class LocalFileSystemProvider: CloudProvider {
 		try self.init(rootURL: rootURL, maxPageSize: maxPageSize, securityScopedAccess: (start: { $0.startAccessingSecurityScopedResource() }, stop: { $0.stopAccessingSecurityScopedResource() }))
 	}
 
-	convenience init(rootURL: URL, maxPageSize: Int = .max, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)) throws {
-		try self.init(rootURL: rootURL, cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize), securityScopedAccess: securityScopedAccess)
+	convenience init(rootURL: URL, maxPageSize: Int = .max, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void), willReplaceFile: @escaping @Sendable (URL) -> Void = { _ in }) throws {
+		try self.init(rootURL: rootURL, cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize), securityScopedAccess: securityScopedAccess, willReplaceFile: willReplaceFile)
 	}
 
-	init(rootURL: URL, cache: DirectoryContentCache, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)) {
+	init(rootURL: URL, cache: DirectoryContentCache, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void), willReplaceFile: @escaping @Sendable (URL) -> Void = { _ in }) {
 		precondition(rootURL.isFileURL)
 		self.rootURL = rootURL
 		self.securityScopedAccess = securityScopedAccess
+		self.willReplaceFile = willReplaceFile
 		self.shouldStopAccessingRootURL = securityScopedAccess.start(rootURL)
 		self.cache = cache
 	}
@@ -202,24 +240,35 @@ public final class LocalFileSystemProvider: CloudProvider {
 		}
 	}
 
+	/**
+	 A replaced file stays complete until the new one takes its place in one step. If the process ends before that, a copy with a hidden temporary name can stay in the folder.
+
+	 With `CloudUploadMode.replaceVersion(_:)`, the file's size and modification date are compared within the coordinated write that replaces it, right before the replacement. The check isn't atomic for a writer that doesn't use file coordination, and it misses a change that keeps both.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
 		try cloudPath.checkAsTarget()
 		let url = try fileURL(for: cloudPath)
-		let operation = "uploadFile(from: \(localURL) to: \(cloudPath.path), replaceExisting: \(replaceExisting))"
+		let operation = "uploadFile(from: \(localURL) to: \(cloudPath.path), mode: \(mode))"
 		return try await withSecurityScopedAccess(to: url, operation) {
 			let phases = Progress.phases(of: progress, 999)
-			let writingIntent = NSFileAccessIntent.writingIntent(with: url, options: replaceExisting ? .forReplacing : [])
-			try await coordinated(writingIntent, operation, convert: convertCreationError) { coordinatedURL in
-				try self.validateAndCopyFile(from: localFile, to: coordinatedURL, replaceExisting: replaceExisting)
-				CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) finished, getting metadata…")
+			let writingIntent = NSFileAccessIntent.writingIntent(with: url, options: mode == .createOnly ? [] : .forReplacing)
+			// The coordinated write runs on an operation queue, where the task's cancellation can't be read.
+			let isCancelled = OSAllocatedUnfairLock(initialState: false)
+			try await withTaskCancellationHandler {
+				try await coordinated(writingIntent, operation, convert: convertCreationError) { coordinatedURL in
+					try self.validateAndCopyFile(from: localFile, to: coordinatedURL, mode: mode, isCancelled: { isCancelled.withLock { $0 } })
+					CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) finished, getting metadata…")
+				}
+			} onCancel: {
+				isCancelled.withLock { $0 = true }
 			}
 			let metadata = try await getItemMetadata(forItemAt: url, parentCloudPath: cloudPath.deletingLastPathComponent())
 			phases.completeTransfer()
-			return metadata
+			return metadata.replacingVersion(with: nil)
 		}
 	}
 
@@ -437,17 +486,38 @@ public final class LocalFileSystemProvider: CloudProvider {
 	}
 
 	private func readItemMetadata(forItemAt url: URL, coordinatedURL: URL, parentCloudPath: CloudPath?) throws -> CloudItemMetadata {
-		let attributes = try coordinatedURL.promisedItemResourceValues(forKeys: [.nameKey, .fileSizeKey, .contentModificationDateKey, .fileResourceTypeKey])
+		// A URL keeps the values that were read through it, so the metadata after an upload would be those from before it.
+		var uncachedURL = coordinatedURL
+		uncachedURL.removeAllCachedResourceValues()
+		let attributes = try uncachedURL.promisedItemResourceValues(forKeys: [.nameKey, .fileSizeKey, .contentModificationDateKey, .fileResourceTypeKey])
 		CloudAccessDDLogDebug("LocalFileSystemProvider: getItemMetadata(forItemAt: \(url), parentCloudPath: \(parentCloudPath?.path ?? "nil")) read attributes: \(attributes.allValues.reduce(into: [:]) { $0[$1.key.rawValue] = $1.value })")
 		let name = attributes.name ?? url.lastPathComponent
 		let size = attributes.fileSize
 		let lastModifiedDate = attributes.contentModificationDate
 		let itemType = getItemType(from: attributes.fileResourceType)
-		return CloudItemMetadata(name: name, cloudPath: parentCloudPath?.appendingPathComponent(name) ?? .root, itemType: itemType, lastModifiedDate: lastModifiedDate, size: size)
+		return CloudItemMetadata(name: name, cloudPath: parentCloudPath?.appendingPathComponent(name) ?? .root, itemType: itemType, lastModifiedDate: lastModifiedDate, size: size, version: version(ofItemWith: attributes))
 	}
 
-	private func validateAndCopyFile(from sourceFile: LocalUploadFile, to targetURL: URL, replaceExisting: Bool) throws {
-		if replaceExisting {
+	/// The size and the modification date of a file, whose bit pattern keeps all of its precision. It is `nil` for anything but a file and if one of them is missing.
+	private func version(ofItemWith attributes: URLResourceValues) -> CloudItemVersion? {
+		guard getItemType(from: attributes.fileResourceType) == .file, let size = attributes.fileSize, let modificationDate = attributes.contentModificationDate else {
+			return nil
+		}
+		return CloudItemVersion("\(size)-\(modificationDate.timeIntervalSinceReferenceDate.bitPattern)")
+	}
+
+	/// Replacing a file commits when the copy takes its place, so a cancellation is noticed until then.
+	private func validateAndCopyFile(from sourceFile: LocalUploadFile, to targetURL: URL, mode: CloudUploadMode, isCancelled: () -> Bool) throws {
+		func checkCancellation() throws {
+			willReplaceFile(targetURL)
+			guard !isCancelled() else {
+				throw CancellationError()
+			}
+		}
+		switch mode {
+		case .createOnly:
+			try FileManager.default.copyItem(at: sourceFile.url, to: targetURL)
+		case .replace:
 			do {
 				guard try validateItemType(at: targetURL, with: .file) else {
 					throw CloudProviderError.itemAlreadyExists
@@ -455,9 +525,24 @@ public final class LocalFileSystemProvider: CloudProvider {
 			} catch CocoaError.fileReadNoSuchFile {
 				// no-op
 			}
-			try FileManager.default.copyItemWithOverwrite(at: sourceFile.url, to: targetURL)
-		} else {
-			try FileManager.default.copyItem(at: sourceFile.url, to: targetURL)
+			try FileManager.default.copyItemWithOverwrite(at: sourceFile.url, to: targetURL, checkBeforeReplacing: checkCancellation)
+		case let .replaceVersion(version):
+			try checkVersion(version, ofFileAt: targetURL)
+			try FileManager.default.copyItemWithOverwrite(at: sourceFile.url, to: targetURL, checkBeforeReplacing: {
+				try checkCancellation()
+				// A writer that doesn't use file coordination can have saved the file while it was copied.
+				try self.checkVersion(version, ofFileAt: targetURL)
+			})
+		}
+	}
+
+	private func checkVersion(_ version: CloudItemVersion, ofFileAt url: URL) throws {
+		do {
+			guard try readItemMetadata(forItemAt: url, coordinatedURL: url, parentCloudPath: nil).version == version else {
+				throw CloudProviderError.itemAlreadyExists
+			}
+		} catch CocoaError.fileReadNoSuchFile {
+			throw CloudProviderError.itemAlreadyExists
 		}
 	}
 

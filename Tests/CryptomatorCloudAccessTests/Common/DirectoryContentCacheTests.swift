@@ -50,7 +50,7 @@ extension UnitTests {
 
 		@Test
 		func cacheAndRetrieveElement() throws {
-			let cloudItemMetadata = CloudItemMetadata(name: "test.txt", cloudPath: CloudPath("/test.txt"), itemType: .file, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 9:49:41 GMT"), size: 54175)
+			let cloudItemMetadata = CloudItemMetadata(name: "test.txt", cloudPath: CloudPath("/test.txt"), itemType: .file, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 9:49:41 GMT"), size: 54175, version: CloudItemVersion("1"))
 			try assertRoundTrip(of: cloudItemMetadata)
 		}
 

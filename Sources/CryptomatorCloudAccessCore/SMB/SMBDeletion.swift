@@ -37,9 +37,10 @@ struct SMBDeletion {
 		try await deleteFile(at: path, in: nil)
 	}
 
+	/// - Parameter session: The session that holds the item's folder open, or `nil` for the item that the caller named.
 	private func deleteFile(at path: SMBPath, in session: SMBSession?) async throws {
 		try await convertingStatuses(.deleting) {
-			let file = try await open(path, .changing, in: session)
+			let file = try await connection.open(path.value, .changing, in: session)
 			try await delete(file, at: path) {
 				guard file.itemType.isTaken(byOperationOn: .file) else {
 					throw CloudProviderError.itemTypeMismatch
@@ -85,9 +86,9 @@ struct SMBDeletion {
 	/// Opens the folder and keeps other clients from replacing it. Samba shows a link as the folder that it points to but refuses to read the link, so the link is opened just to be deleted.
 	private func openFolder(at path: SMBPath, in session: SMBSession?) async throws -> SMBOpenFile {
 		do {
-			return try await open(path, .folderDeletion, in: session)
+			return try await connection.open(path.value, .folderDeletion, in: session)
 		} catch SMBError.status(SMBStatus.accessDenied.rawValue) {
-			let item = try await open(path, .changing, in: session)
+			let item = try await connection.open(path.value, .changing, in: session)
 			guard item.isLink || item.itemType != .folder else {
 				await item.close()
 				throw SMBError.status(SMBStatus.accessDenied.rawValue)
@@ -161,14 +162,6 @@ struct SMBDeletion {
 	}
 
 	// MARK: - Items
-
-	/// - Parameter session: The session that holds the item's folder open, or `nil` for the item that the caller named, which the current connection or a new one opens.
-	private func open(_ path: SMBPath, _ options: SMBOpenOptions, in session: SMBSession?) async throws -> SMBOpenFile {
-		guard let session else {
-			return try await connection.open(path.value, options)
-		}
-		return try await session.open(path.value, options)
-	}
 
 	/**
 	 Runs `body` and then deletes the open item. If `body` throws, the item is only closed.

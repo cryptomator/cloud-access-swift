@@ -215,7 +215,26 @@ extension UnitTests {
 			}
 			#expect(items.map(\.itemType) == (profile == .samba ? [.file, .folder, .file, .folder] : [.file, .folder, .symlink, .symlink]))
 			#expect(items.map(\.size) == (profile == .samba ? [5, nil, 5, nil] : [5, nil, nil, nil]))
+			#expect(items.map { $0.version != nil } == (profile == .samba ? [true, false, true, false] : [true, false, false, false]))
 			#expect(server.openPaths.isEmpty)
+		}
+
+		/// A server reports 0 for a time that it doesn't know. A version without it could miss a change.
+		@Test(arguments: [true, false])
+		func fileWithUnknownTimeHasNoVersion(isChangeTime: Bool) async throws {
+			let server = SMBServerFake(.samba)
+			server.withTree { tree in
+				tree.addFile("file")
+				if isChangeTime {
+					tree.node(at: "file")?.changeTime = 0
+				} else {
+					tree.node(at: "file")?.lastWriteTime = 0
+				}
+			}
+			let provider = try server.makeProvider()
+
+			#expect(try await provider.fetchItemMetadata(at: CloudPath("/file")).version == nil)
+			#expect(try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil).items.map(\.version) == [nil])
 		}
 
 		@Test

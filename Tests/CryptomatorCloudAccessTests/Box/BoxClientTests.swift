@@ -123,7 +123,7 @@ extension UnitTests {
 		func commitThatStaysNotReadyThrowsFileNotReady() async {
 			URLProtocolMock.requestHandler = Array(repeating: URLProtocolMock.handler(statusCode: 202, headerFields: ["Retry-After": "1"]), count: 5)
 
-			await #expect(throws: BoxError.fileNotReady) { try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=") }
+			await #expect(throws: BoxError.fileNotReady) { try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=", ifMatch: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 			#expect(sleeps.durations.count == 4)
 		}
@@ -304,7 +304,7 @@ extension UnitTests {
 			case .upload:
 				_ = try await client.uploadNewFile(from: makeLocalFile(in: tmpDirURL, named: "upload"), name: "a", parentID: "0", progress: nil, onTaskCreation: nil)
 			case .commit:
-				_ = try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=")
+				_ = try await client.commit(url: "https://upload.box.com/api/2.0/files/upload_sessions/S/commit", parts: [], digest: "sha=", ifMatch: nil)
 			}
 		}
 	}
@@ -329,13 +329,13 @@ enum BoxMockResponse {
 	static let modifiedAt = "2026-10-20T11:05:00-07:00"
 
 	/// An entry in the folder `parentID`, or without a folder if it is `nil`.
-	static func fileEntry(id: String, name: String, size: Int = 7, modifiedAt: String = modifiedAt, parentID: String? = "0") -> String {
+	static func fileEntry(id: String, eTag: String = "1", name: String, size: Int = 7, modifiedAt: String = modifiedAt, parentID: String? = "0") -> String {
 		let parent = parentID.map { #","parent":{"type":"folder","id":"\#($0)"}"# } ?? ""
-		return #"{"type":"file","id":"\#(id)","name":"\#(name)","size":\#(size),"modified_at":"\#(modifiedAt)"\#(parent)}"#
+		return #"{"type":"file","id":"\#(id)","etag":"\#(eTag)","name":"\#(name)","size":\#(size),"modified_at":"\#(modifiedAt)"\#(parent)}"#
 	}
 
 	static func folderEntry(id: String, name: String) -> String {
-		return #"{"type":"folder","id":"\#(id)","name":"\#(name)","size":12,"modified_at":"\#(modifiedAt)"}"#
+		return #"{"type":"folder","id":"\#(id)","etag":"1","name":"\#(name)","size":12,"modified_at":"\#(modifiedAt)"}"#
 	}
 
 	static func items(_ entries: [String], nextMarker: String? = nil) -> String {

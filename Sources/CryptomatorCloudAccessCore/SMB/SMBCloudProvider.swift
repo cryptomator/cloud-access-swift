@@ -51,8 +51,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			try cloudPath.checkResolvable()
 			let path = try SMBPath(cloudPath)
 			return try await restartingAfterDrop {
-				let item = try await fetchItem(at: path)
-				return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: item.itemType, lastModifiedDate: item.version.lastWriteTime.date, size: item.itemType == .file ? Int(item.version.size) : nil)
+				try await connection.fetchItem(at: path).metadata(at: cloudPath)
 			}
 		}
 	}
@@ -76,7 +75,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 
 	private func fillCache(_ snapshot: DirectoryContentSnapshot, path: SMBPath) async throws {
 		let cloudPath = snapshot.folderEnumerationPath
-		try await withOpenItem(at: path, .readTarget) { folder in
+		try await connection.withOpenItem(at: path, .readTarget) { folder in
 			guard folder.itemType == .folder else {
 				throw CloudProviderError.itemTypeMismatch
 			}
@@ -90,7 +89,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 					return
 				}
 				index += 1
-				let metadata = CloudItemMetadata(name: name, cloudPath: cloudPath.appendingPathComponent(name), itemType: entry.itemType, lastModifiedDate: entry.lastWriteTime.date, size: entry.itemType == .file ? Int(entry.size) : nil)
+				let metadata = SMBItem(itemType: entry.itemType, fileVersion: entry.version).metadata(at: cloudPath.appendingPathComponent(name))
 				try directoryContentCache.save(metadata, in: snapshot, index: index)
 			}
 		}
@@ -106,22 +105,22 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			let path = try SMBPath(cloudPath)
 			return try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 				let counter = SMBTransferProgress(phases[0])
-				let date = try await restartingAfterDrop {
+				let version = try await restartingAfterDrop {
 					try await downloadUnchangedFile(at: path, to: stagedFile, counter: counter)
 				}
-				return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .file, lastModifiedDate: date, size: nil)
+				return SMBItem(itemType: .file, fileVersion: version).metadata(at: cloudPath)
 			})
 		}
 		phases.completeTransfer()
 		return metadata
 	}
 
-	/// Downloads the file and starts over once if it changed meanwhile, because other clients, such as Cryptomator on a computer, write files in place.
-	private func downloadUnchangedFile(at path: SMBPath, to stagedFile: URL, counter: SMBTransferProgress) async throws -> Date? {
+	/// Downloads the file, returns the version of its content and starts over once if it changed meanwhile, because other clients, such as Cryptomator on a computer, write files in place.
+	private func downloadUnchangedFile(at path: SMBPath, to stagedFile: URL, counter: SMBTransferProgress) async throws -> SMBFileVersion {
 		for _ in 0 ..< 2 {
 			try Task.checkCancellation()
 			if let version = try await download(path, to: stagedFile, counter: counter) {
-				return version.lastWriteTime.date
+				return version
 			}
 		}
 		throw SMBError.fileChangedDuringDownload
@@ -129,7 +128,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 
 	/// Returns the version of the downloaded content, or `nil` if the file changed during the download.
 	private func download(_ path: SMBPath, to stagedFile: URL, counter: SMBTransferProgress) async throws -> SMBFileVersion? {
-		return try await withOpenItem(at: path, .readTarget) { file in
+		return try await connection.withOpenItem(at: path, .readTarget) { file in
 			guard file.itemType == .file else {
 				throw CloudProviderError.itemTypeMismatch
 			}
@@ -151,21 +150,30 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		}
 	}
 
+	/**
+	 With `CloudUploadMode.replaceVersion(_:)`, the provider compares the file's size, modification time and change time before the transfer and again right before it renames the uploaded file. SMB has no condition for a renaming, so a change between that last look and the renaming goes unnoticed. Samba refuses the renaming while another client has the file open, so the provider looks again before each further attempt.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting))") {
+		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode))") {
 			let localFile = try LocalUploadFile(localURL)
 			try cloudPath.checkAsTarget()
 			let target = try SMBPath(cloudPath)
-			if let item = try await fetchItemIfExisting(at: target), !replaceExisting || item.itemType == .folder {
+			let existing = try await fetchItemIfExisting(at: target)
+			switch mode {
+			case .createOnly where existing != nil, .replace where existing?.itemType == .folder:
 				throw CloudProviderError.itemAlreadyExists
+			case let .replaceVersion(version) where existing?.version != version:
+				throw CloudProviderError.itemAlreadyExists
+			default:
+				break
 			}
 			let counter = SMBTransferProgress(phases[0])
 			counter.start(length: UInt64(localFile.size))
-			let uploaded = try await SMBUpload(connection: connection, target: target, replaceExisting: replaceExisting, sleep: sleep).run(from: localFile, counter: counter)
+			let uploaded = try await SMBUpload(connection: connection, target: target, mode: mode, sleep: sleep).run(from: localFile, counter: counter)
 			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .file, lastModifiedDate: uploaded.lastWriteTime.date, size: Int(uploaded.size))
 		}
 		phases.completeTransfer()
@@ -243,7 +251,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			throw CloudProviderError.parentFolderDoesNotExist
 		}
 		try Task.checkCancellation()
-		try await withOpenItem(at: source, .changing) { item in
+		try await connection.withOpenItem(at: source, .changing) { item in
 			guard item.itemType.isTaken(byOperationOn: type) else {
 				throw CloudProviderError.itemTypeMismatch
 			}
@@ -277,12 +285,12 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		}
 		do {
 			do {
-				try await withOpenItem(at: source, .lookup) { _ in }
+				try await connection.withOpenItem(at: source, .lookup) { _ in }
 				return false
 			} catch CloudProviderError.itemNotFound {
 				// The item is gone, as it is after the move.
 			}
-			return try await withOpenItem(at: target, .lookup) { try await SMBItemIdentity(of: $0, version: $0.version).isSameItem(as: identity) }
+			return try await connection.withOpenItem(at: target, .lookup) { try await SMBItemIdentity(of: $0, version: $0.version).isSameItem(as: identity) }
 		} catch where error.isProtectionFailure {
 			throw error
 		} catch {
@@ -321,11 +329,44 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		}
 	}
 
+	private func fetchItemIfExisting(at path: SMBPath) async throws -> SMBItem? {
+		do {
+			return try await restartingAfterDrop { try await connection.fetchItem(at: path) }
+		} catch CloudProviderError.itemNotFound {
+			return nil
+		}
+	}
+}
+
+// MARK: - Items
+
+/// An item as a listing shows it.
+struct SMBItem {
+	let itemType: CloudItemType
+	let fileVersion: SMBFileVersion
+
+	/// The size and both times of a file. The change time also shows a change that keeps the other two. The version is `nil` for anything but a file and if the server doesn't know one of the times.
+	var version: CloudItemVersion? {
+		let times = [fileVersion.lastWriteTime.rawValue, fileVersion.changeTime.rawValue]
+		guard itemType == .file, !times.contains(0) else {
+			return nil
+		}
+		return CloudItemVersion(([fileVersion.size] + times).map(String.init).joined(separator: "-"))
+	}
+
+	func metadata(at cloudPath: CloudPath) -> CloudItemMetadata {
+		return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: fileVersion.lastWriteTime.date, size: itemType == .file ? Int(fileVersion.size) : nil, version: version)
+	}
+}
+
+extension SMBConnection {
 	/// Opens the item, passes it to `body` and closes it again.
-	private func withOpenItem<T>(at path: SMBPath, _ options: SMBOpenOptions, _ body: (SMBOpenFile) async throws -> T) async throws -> T {
+	///
+	/// - Parameter session: See `open(_:_:in:)`.
+	nonisolated func withOpenItem<T>(at path: SMBPath, _ options: SMBOpenOptions, in session: SMBSession? = nil, _ body: (SMBOpenFile) async throws -> T) async throws -> T {
 		let item: SMBOpenFile
 		do {
-			item = try await convertingStatuses(.reading) { try await connection.open(path.value, options) }
+			item = try await convertingStatuses(.reading) { try await open(path.value, options, in: session) }
 		} catch SMBError.status(SMBStatus.stoppedOnSymlink.rawValue) where !options.createOptions.contains(.openReparsePoint) {
 			// The item, or a folder on the way to it, is a link that the server doesn't follow.
 			throw CloudProviderError.itemTypeMismatch
@@ -340,22 +381,16 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 		}
 	}
 
-	/// Returns the type and the version of the item as a listing shows them.
-	private func fetchItem(at path: SMBPath) async throws -> (itemType: CloudItemType, version: SMBFileVersion) {
-		let (item, isFollowed) = try await withOpenItem(at: path, .lookup) { (($0.itemType, $0.version), $0.isLink && $0.itemType != .symlink) }
+	/// Returns the item as a listing shows it.
+	///
+	/// - Parameter session: See `open(_:_:in:)`.
+	nonisolated func fetchItem(at path: SMBPath, in session: SMBSession? = nil) async throws -> SMBItem {
+		let (item, isFollowed) = try await withOpenItem(at: path, .lookup, in: session) { (SMBItem(itemType: $0.itemType, fileVersion: $0.version), $0.isLink && $0.itemType != .symlink) }
 		guard isFollowed else {
 			return item
 		}
 		// The server follows the link itself, so the size and the date are those of the target.
-		return try await withOpenItem(at: path, .lookupTarget) { ($0.itemType, $0.version) }
-	}
-
-	private func fetchItemIfExisting(at path: SMBPath) async throws -> (itemType: CloudItemType, version: SMBFileVersion)? {
-		do {
-			return try await restartingAfterDrop { try await fetchItem(at: path) }
-		} catch CloudProviderError.itemNotFound {
-			return nil
-		}
+		return try await withOpenItem(at: path, .lookupTarget, in: session) { SMBItem(itemType: $0.itemType, fileVersion: $0.version) }
 	}
 }
 

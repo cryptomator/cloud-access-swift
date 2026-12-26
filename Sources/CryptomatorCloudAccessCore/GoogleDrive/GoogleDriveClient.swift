@@ -20,6 +20,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 
 	private static let logLabel = "GoogleDriveClient"
 	private static let uploadFields = "id,name,modifiedTime,size,mimeType"
+	private static let versionUploadFields = "id,title,modifiedDate,fileSize,mimeType,labels(trashed)"
 
 	private let tokenSource: any BearerTokenSource
 	private let transport: BearerHTTPTransport
@@ -36,6 +37,12 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	func file(id: String, fields: String) async throws -> GoogleDriveFile {
 		let url = try GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true"), ("fields", fields)])
 		return try await GoogleDriveJSON.decode(GoogleDriveFile.self, from: data(HTTPClientSupport.request("GET", url)))
+	}
+
+	/// Requests a file from version 2 of the API, whose `etag` is the condition of `uploadFileVersion(from:fileID:ifMatch:progress:onTaskCreation:)`.
+	func v2File(id: String, fields: String) async throws -> GoogleDriveV2File {
+		let url = try GoogleDriveClient.url(path: "/drive/v2" + GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true"), ("fields", fields)])
+		return try await GoogleDriveJSON.decode(GoogleDriveV2File.self, from: data(HTTPClientSupport.request("GET", url)))
 	}
 
 	/// - Parameter query: A search query, see `query(inFolder:named:)`.
@@ -113,7 +120,28 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	 */
 	// swiftlint:disable:next function_parameter_count
 	func upload(from localFile: LocalUploadFile, name: String, parentID: String, existingFileID: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> GoogleDriveFile {
-		var upload = try ResumableUpload(sessionRequest: GoogleDriveClient.uploadSessionRequest(name: name, parentID: parentID, existingFileID: existingFileID, fileSize: localFile.size))
+		let sessionRequest = try GoogleDriveClient.uploadSessionRequest(name: name, parentID: parentID, existingFileID: existingFileID, fileSize: localFile.size)
+		return try await performResumableUpload(from: localFile, sessionRequest: sessionRequest, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	/**
+	 Uploads the file as new content of an existing file if that file still has the `etag`, with a resumable upload session like `upload(from:name:parentID:existingFileID:progress:onTaskCreation:)`.
+
+	 It uses version 2 of the API, because version 3 has no `etag` and ignores `If-Match`. Google recommends version 3 but has announced no shutdown of version 2.
+
+	 Drive checks the `etag` when it receives the file and answers the `PUT` with a 412 if the file has another one. It answers 404 if the file is gone. If the file was moved to the trash after its `etag` was read, Drive stores the content and leaves the file in the trash, which the returned file reports.
+
+	 - Parameter eTag: The `etag` of the file in version 2 of the API.
+	 - Parameter onTaskCreation: Gets the task of the first `PUT`.
+	 */
+	func uploadFileVersion(from localFile: LocalUploadFile, fileID: String, ifMatch eTag: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> GoogleDriveV2File {
+		let sessionRequest = try GoogleDriveClient.versionUploadSessionRequest(fileID: fileID, ifMatch: eTag, fileSize: localFile.size)
+		return try await performResumableUpload(from: localFile, sessionRequest: sessionRequest, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	/// - Returns: The uploaded file, decoded from the response of the API version that the session request went to.
+	private func performResumableUpload<File: Decodable>(from localFile: LocalUploadFile, sessionRequest: URLRequest, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> File {
+		var upload = ResumableUpload(sessionRequest: sessionRequest)
 		try Task.checkCancellation()
 		upload.accessToken = try await tokenSource.accessToken()
 		while true {
@@ -122,11 +150,11 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 			case .createSession:
 				try await createSession(&upload)
 			case let .put(sessionURL):
-				if let file = try await put(localFile.url, to: sessionURL, progress: progress, onTaskCreation: onTaskCreation, &upload) {
+				if let file: File = try await put(localFile.url, to: sessionURL, progress: progress, onTaskCreation: onTaskCreation, &upload) {
 					return file
 				}
 			case let .queryStatus(sessionURL):
-				if let file = try await queryStatus(of: sessionURL, fileSize: localFile.size, &upload) {
+				if let file: File = try await queryStatus(of: sessionURL, fileSize: localFile.size, &upload) {
 					return file
 				}
 			}
@@ -144,7 +172,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	}
 
 	/// - Returns: The uploaded file, or `nil` if the upload continues.
-	private func put(_ fileURL: URL, to sessionURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?, _ upload: inout ResumableUpload) async throws -> GoogleDriveFile? {
+	private func put<File: Decodable>(_ fileURL: URL, to sessionURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?, _ upload: inout ResumableUpload) async throws -> File? {
 		try upload.startAttempt()
 		// Each further `PUT` adds a unit, so that its task's progress doesn't push the total past complete.
 		let taskHook = upload.hasSentFile ? nil : onTaskCreation
@@ -161,14 +189,14 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 		}
 		switch response.statusCode {
 		case 200, 201:
-			return try GoogleDriveJSON.decode(GoogleDriveFile.self, from: outcome.data ?? Data())
+			return try GoogleDriveJSON.decode(File.self, from: outcome.data ?? Data())
 		default:
 			throw GoogleDriveClient.uploadError(of: response, outcome, for: request)
 		}
 	}
 
 	/// - Returns: The uploaded file, or `nil` if the upload continues.
-	private func queryStatus(of sessionURL: URL, fileSize: Int64, _ upload: inout ResumableUpload) async throws -> GoogleDriveFile? {
+	private func queryStatus<File: Decodable>(of sessionURL: URL, fileSize: Int64, _ upload: inout ResumableUpload) async throws -> File? {
 		try upload.startAttempt()
 		var request = HTTPClientSupport.request("PUT", sessionURL)
 		request.setValue("bytes */\(fileSize)", forHTTPHeaderField: "Content-Range")
@@ -179,7 +207,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 		}
 		switch response.statusCode {
 		case 200, 201:
-			return try GoogleDriveJSON.decode(GoogleDriveFile.self, from: outcome.data ?? Data())
+			return try GoogleDriveJSON.decode(File.self, from: outcome.data ?? Data())
 		case 308 where response.value(forHTTPHeaderField: "Range") == nil:
 			// No byte arrived, so the file is sent again to the same session.
 			upload.step = .put(sessionURL)
@@ -265,9 +293,21 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 		} else {
 			try HTTPClientSupport.request("POST", url(path: "/upload/drive/v3/files", parameters: parameters), json: GoogleDriveFileMetadata(name: name, parents: [parentID], mimeType: nil), charset: "UTF-8")
 		}
-		request.setValue("application/octet-stream", forHTTPHeaderField: "X-Upload-Content-Type")
-		request.setValue(String(fileSize), forHTTPHeaderField: "X-Upload-Content-Length")
+		setUploadHeaders(of: &request, fileSize: fileSize)
 		return request
+	}
+
+	private static func versionUploadSessionRequest(fileID: String, ifMatch eTag: String, fileSize: Int64) throws -> URLRequest {
+		let parameters = [("uploadType", "resumable"), ("supportsAllDrives", "true"), ("fields", versionUploadFields)]
+		var request = try HTTPClientSupport.request("PUT", url(path: "/upload/drive/v2" + filePath(id: fileID), parameters: parameters), json: GoogleDriveFileMetadata(name: nil, parents: nil, mimeType: nil), charset: "UTF-8")
+		request.setValue(eTag, forHTTPHeaderField: "If-Match")
+		setUploadHeaders(of: &request, fileSize: fileSize)
+		return request
+	}
+
+	private static func setUploadHeaders(of sessionRequest: inout URLRequest, fileSize: Int64) {
+		sessionRequest.setValue("application/octet-stream", forHTTPHeaderField: "X-Upload-Content-Type")
+		sessionRequest.setValue(String(fileSize), forHTTPHeaderField: "X-Upload-Content-Length")
 	}
 
 	private static func filePath(id: String) -> String {

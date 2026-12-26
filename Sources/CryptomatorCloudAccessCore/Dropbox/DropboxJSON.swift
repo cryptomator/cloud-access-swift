@@ -14,6 +14,8 @@ struct DropboxMetadata: Decodable, Sendable {
 	let name: String
 	let size: Int64?
 	let serverModified: String?
+	/// The revision of a file.
+	let rev: String?
 	/// The hash of a file's content, as `DropboxContentHash` computes it.
 	let contentHash: String?
 
@@ -22,6 +24,7 @@ struct DropboxMetadata: Decodable, Sendable {
 		case name
 		case size
 		case serverModified = "server_modified"
+		case rev
 		case contentHash = "content_hash"
 	}
 

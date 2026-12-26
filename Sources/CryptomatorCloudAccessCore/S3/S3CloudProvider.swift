@@ -67,7 +67,7 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 			let key = getKey(for: cloudPath)
 			let output = try await listObjects(withPrefix: key, recursive: false, pageToken: nil, maxKeys: 1)
 			CloudAccessDDLogDebug("S3CloudProvider: fetchItemMetadata(at: \(cloudPath.path)) received output: \(output)")
-			if let item = CloudItemList(listObjects: output).items.first(where: { $0.cloudPath == cloudPath }) {
+			if let item = CloudItemList(listObjects: output, reportsVersions: client.endpoint.supportsConditionalWrites).items.first(where: { $0.cloudPath == cloudPath }) {
 				let eTag = output.contents.first { $0.key.utf8.elementsEqual(key.utf8) }?.eTag
 				return (item, eTag)
 			}
@@ -92,7 +92,7 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 				throw await checkContinuationTokenForInvalidity(continuationToken: pageToken, folderPath: cloudPath, error: error)
 			}
 			CloudAccessDDLogDebug("S3CloudProvider: fetchItemList(forFolderAt: \(cloudPath.path), withPageToken: \(pageToken ?? "nil")) received output: \(output)")
-			let itemList = CloudItemList(listObjects: output, listedPrefix: prefix)
+			let itemList = CloudItemList(listObjects: output, listedPrefix: prefix, reportsVersions: client.endpoint.supportsConditionalWrites)
 			// Any listed key, also one that the item list leaves out, proves that the folder exists, although the page may hold no item. Without one, the folder may also be missing or a file.
 			let hasKeyWithPrefix = !output.contents.isEmpty || !output.commonPrefixes.isEmpty
 			if !hasKeyWithPrefix, cloudPath != .root {
@@ -128,40 +128,42 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		}
 	}
 
-	/// A file of more than 4768 MiB is uploaded as a multipart upload, whose part tasks aren't passed to `onTaskCreation`.
+	/**
+	 A file of more than 4768 MiB is uploaded as a multipart upload, whose part tasks aren't passed to `onTaskCreation`.
+
+	 With `.replaceVersion`, S3 checks the version when it stores the file, for a multipart upload once all parts are sent. This works on the ordinary endpoints of AWS (`s3.amazonaws.com` and `s3.<region>.amazonaws.com`, also with `dualstack` and in China with `.com.cn`), Cloudflare R2, Scaleway and OVHcloud (`s3.<region>.io.cloud.ovh.net`). On any other host, e.g., a FIPS or accelerate endpoint of AWS, files have no version, and the upload throws `itemAlreadyExists` without sending a request.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
-		return try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting))") {
+		return try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode))") {
 			let localFile = try LocalUploadFile(localURL)
 			try cloudPath.checkAsTarget()
 			let fileSize = Int(localFile.size)
 			let partSize = try multipartUploadPartSize(forFileSize: fileSize)
 			let key = getKey(for: cloudPath)
 			let phases = Progress.phases(of: progress, 999)
-			do {
-				let metadata = try await getItemMetadata(at: cloudPath)
-				guard replaceExisting, metadata.itemType == .file else {
-					throw CloudProviderError.itemAlreadyExists
-				}
-			} catch CloudProviderError.itemNotFound {
-				try await assertParentFolderExists(for: cloudPath)
-			}
+			let expectedETag = mode.expectedVersion?.value
+			try await checkUploadTarget(at: cloudPath, mode: mode)
 			try Task.checkCancellation()
-			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting)) precondition done, uploading file…")
-			if let partSize {
-				try await uploadLargeFile(from: localFile, key: key, partSize: partSize, progress: phases[0])
-			} else {
-				try await client.upload(key: key, fromFile: localFile.url, contentType: S3CloudProvider.fileContentType, progress: phases[0], onTaskCreation: onTaskCreation)
+			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode)) precondition done, uploading file…")
+			do {
+				if let partSize {
+					try await uploadLargeFile(from: localFile, key: key, partSize: partSize, ifMatch: expectedETag, progress: phases[0])
+				} else {
+					try await client.upload(key: key, fromFile: localFile.url, contentType: S3CloudProvider.fileContentType, ifMatch: expectedETag, progress: phases[0], onTaskCreation: onTaskCreation)
+				}
+			} catch let error as S3Error where expectedETag != nil && error.isRefusedCondition {
+				throw CloudProviderError.itemAlreadyExists
 			}
-			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), replaceExisting: \(replaceExisting)) finished, fetching metadata…")
+			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode)) finished, fetching metadata…")
 			// The upload committed with its PUT or its completion, so the metadata is fetched even if the task is cancelled meanwhile.
 			let metadata = try await withoutCancellation {
 				try await self.getItemMetadata(at: cloudPath)
 			}
 			phases.completeTransfer()
-			return metadata
+			return metadata.replacingVersion(with: nil)
 		}
 	}
 
@@ -333,7 +335,20 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		}
 	}
 
-	// - MARK: Multipart Upload
+	// - MARK: Upload
+
+	/// Checks that the mode allows an upload to the path and, if no item is there, that the parent folder exists. A version is refused without a request if the host can't check it when it stores the upload.
+	private func checkUploadTarget(at cloudPath: CloudPath, mode: CloudUploadMode) async throws {
+		guard mode.expectedVersion == nil || client.endpoint.supportsConditionalWrites else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		do {
+			try await mode.checkTarget(getItemMetadata(at: cloudPath))
+		} catch CloudProviderError.itemNotFound {
+			try mode.checkTarget(nil)
+			try await assertParentFolderExists(for: cloudPath)
+		}
+	}
 
 	/**
 	 Returns the part size of a multipart upload of a file with the given size, or `nil` if the file is uploaded with one request.
@@ -362,9 +377,9 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 	}
 
 	/// Uploads the file as a multipart upload, one part after the other, each from a temporary file, so that no part is held in memory. The progress counts bytes, so each part's share is its length.
-	private func uploadLargeFile(from localFile: LocalUploadFile, key: String, partSize: Int, progress: Progress?) async throws {
+	private func uploadLargeFile(from localFile: LocalUploadFile, key: String, partSize: Int, ifMatch eTag: String?, progress: Progress?) async throws {
 		progress?.totalUnitCount = localFile.size
-		try await client.multipartUpload(key: key, contentType: S3CloudProvider.fileContentType) { uploadID in
+		try await client.multipartUpload(key: key, contentType: S3CloudProvider.fileContentType, ifMatch: eTag) { uploadID in
 			let chunks = try LocalFileChunks(localFile)
 			var parts = [S3CompletedPart]()
 			var offset: Int64 = 0
@@ -611,21 +626,23 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 }
 
 extension CloudItemMetadata {
-	init(object: S3Object) {
+	/// - Parameter reportsVersion: Whether a file's version is its ETag. Otherwise it is `nil`.
+	init(object: S3Object, reportsVersion: Bool) {
 		let itemType: CloudItemType = object.key.unicodeScalars.last == "/" ? .folder : .file
 		let cloudPath = CloudPath(S3CloudProvider.delimiter + object.key)
-		self.init(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: object.lastModified.flatMap(Date.date(fromISO8601:)), size: object.size)
+		let version = reportsVersion && itemType == .file ? object.eTag.map(CloudItemVersion.init) : nil
+		self.init(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: object.lastModified.flatMap(Date.date(fromISO8601:)), size: object.size, version: version)
 	}
 }
 
 extension CloudItemList {
 	/// Leaves out the keys and common prefixes that no cloud path addresses. For the listing of a prefix, it also leaves out the folder's own marker, which S3 lists with the folder's items. It leaves out those that aren't directly below the prefix, too, which only a server that ignores the delimiter returns.
-	init(listObjects: S3ListObjectsResult, listedPrefix: String? = nil) {
+	init(listObjects: S3ListObjectsResult, listedPrefix: String? = nil, reportsVersions: Bool) {
 		let subFolders: [CloudItemMetadata] = listObjects.commonPrefixes.filter { CloudItemList.isAddressable($0, listedPrefix: listedPrefix) }.map { prefix in
 			let subFolderCloudPath = CloudPath(S3CloudProvider.delimiter + prefix)
 			return CloudItemMetadata(name: subFolderCloudPath.lastPathComponent, cloudPath: subFolderCloudPath, itemType: .folder, lastModifiedDate: nil, size: nil)
 		}
-		var items = listObjects.contents.filter { CloudItemList.isAddressable($0.key, listedPrefix: listedPrefix) }.map { CloudItemMetadata(object: $0) }
+		var items = listObjects.contents.filter { CloudItemList.isAddressable($0.key, listedPrefix: listedPrefix) }.map { CloudItemMetadata(object: $0, reportsVersion: reportsVersions) }
 		items.append(contentsOf: subFolders)
 		self.init(items: items, nextPageToken: listObjects.nextContinuationToken)
 	}

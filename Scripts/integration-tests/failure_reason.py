@@ -10,7 +10,7 @@ KNOWN_ERRORS = {
     "itemNotFound", "itemAlreadyExists", "itemTypeMismatch", "parentFolderDoesNotExist", "invalidPath", "pageTokenInvalid",
     "quotaInsufficient", "unauthorized", "noInternetConnection", "deletionIncomplete", "moveCompletedWithSourceRemaining",
     "uploadSourceSizeMismatch",
-    "consistencyTimeout", "itemNotVisible", "fixtureTimeout", "budgetExceeded", "driveNotFound",
+    "consistencyTimeout", "itemNotVisible", "fixtureTimeout", "budgetExceeded", "driveNotFound", "uploadNotInterrupted",
 }
 
 def reason(message):

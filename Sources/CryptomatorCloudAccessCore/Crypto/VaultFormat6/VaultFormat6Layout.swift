@@ -110,7 +110,7 @@ struct VaultFormat6Layout: VaultLayout {
 	}
 
 	func createReference(at referencePath: CloudPath, dirIdFileURL: URL, in decorator: VaultFormat6ProviderDecorator) async throws {
-		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath, replaceExisting: false)
+		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath, mode: .createOnly)
 	}
 
 	func didCreateDirectory(at dirPath: CloudPath, preparedFileURL: URL, in decorator: VaultFormat6ProviderDecorator) async throws {}

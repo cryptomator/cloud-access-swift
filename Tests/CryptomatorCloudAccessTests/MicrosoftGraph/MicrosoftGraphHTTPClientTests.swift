@@ -85,7 +85,8 @@ extension UnitTests {
 				("POST", { _ = try await client.createFolder(named: "folder", in: address) }),
 				("PATCH", { _ = try await client.move(address, named: "a", toParentID: "2", parentDriveID: nil) }),
 				("DELETE", { try await client.delete(address) }),
-				("PUT", { _ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: false, progress: nil, onTaskCreation: nil) })
+				("PUT", { _ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: .none, progress: nil, onTaskCreation: nil) }),
+				("PUT", { _ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: .unchanged(tag: "T"), progress: nil, onTaskCreation: nil) })
 			]
 			for (method, operation) in mutations {
 				for statusCode in [500, 502] {
@@ -134,7 +135,7 @@ extension UnitTests {
 			let taskCount = OSAllocatedUnfairLock(initialState: 0)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: 401, onRequest: recordAuthorization), URLProtocolMock.handler(statusCode: 201, body: driveItem, onRequest: recordAuthorization)]
 
-			let item = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: true, progress: nil, onTaskCreation: { _ in
+			let item = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: .free, progress: nil, onTaskCreation: { _ in
 				taskCount.withLock { $0 += 1 }
 			})
 
@@ -193,7 +194,7 @@ extension UnitTests {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: statusCode, onRequest: requests.record), URLProtocolMock.handler(statusCode: 201, body: driveItem, onRequest: requests.record)]
 
-			let item = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: true, progress: nil, onTaskCreation: nil)
+			let item = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: .free, progress: nil, onTaskCreation: nil)
 
 			#expect(item.id == "1")
 			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("@microsoft.graph.conflictBehavior", of: $0) } == ["fail", "fail"])
@@ -224,7 +225,7 @@ extension UnitTests {
 		}
 
 		/// Graph didn't apply a throttled or an unauthorized attempt, and a request that doesn't need a free name isn't refused because of its own result.
-		@Test(arguments: [(.contentIfFree, 429), (.contentIfFree, 401), (.sessionIfFree, 429), (.sessionIfFree, 401), (.createFolder, 429), (.createFolder, 401), (.move, 429), (.move, 401), (.content, 503), (.session, 503), (.chunk, 503)] as [(WriteRequest, Int)])
+		@Test(arguments: [(.contentIfFree, 429), (.contentIfFree, 401), (.sessionIfFree, 429), (.sessionIfFree, 401), (.createFolder, 429), (.createFolder, 401), (.move, 429), (.move, 401), (.content, 503), (.contentIfUnchanged, 503), (.session, 503), (.sessionIfUnchanged, 503), (.chunk, 503)] as [(WriteRequest, Int)])
 		func nameTakenByAnotherClientThrowsItemAlreadyExistsAfterRetry(writeRequest: WriteRequest, earlierStatusCode: Int) async {
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(statusCode: earlierStatusCode), URLProtocolMock.handler(statusCode: 409, body: nameAlreadyExists)]
 
@@ -306,7 +307,7 @@ extension UnitTests {
 
 			_ = try await client.children(of: address, pageSize: 10)
 			_ = try await uploadChunk(from: fileURL)
-			_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: true, progress: nil, onTaskCreation: nil)
+			_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: .free, progress: nil, onTaskCreation: nil)
 
 			let log = logCapture.joinedMessages
 			#expect(log.contains("https://graph.microsoft.com"), "\(log)")
@@ -382,10 +383,10 @@ extension UnitTests {
 		private func send(_ writeRequest: WriteRequest) async throws {
 			let fileURL = try makeLocalFile(in: tmpDirURL, named: "chunk", content: "chunk")
 			switch writeRequest {
-			case .content, .contentIfFree:
-				_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, onlyIfFree: writeRequest == .contentIfFree, progress: nil, onTaskCreation: nil)
-			case .session, .sessionIfFree:
-				_ = try await client.createUploadSession(named: "a", in: address, condition: writeRequest == .sessionIfFree ? .free : .none)
+			case .content, .contentIfFree, .contentIfUnchanged:
+				_ = try await client.uploadContent(named: "a", in: address, fromFile: fileURL, condition: writeRequest.condition, progress: nil, onTaskCreation: nil)
+			case .session, .sessionIfFree, .sessionIfUnchanged:
+				_ = try await client.createUploadSession(named: "a", in: address, condition: writeRequest.condition)
 			case .chunk:
 				_ = try await uploadChunk(from: fileURL)
 			case .createFolder:
@@ -412,11 +413,25 @@ extension UnitTests {
 enum WriteRequest: CaseIterable, Sendable {
 	case content
 	case contentIfFree
+	case contentIfUnchanged
 	case session
 	case sessionIfFree
+	case sessionIfUnchanged
 	case chunk
 	case createFolder
 	case move
+
+	/// The condition of an upload's request, which the other requests don't take.
+	var condition: MicrosoftGraphHTTPClient.WriteCondition {
+		switch self {
+		case .contentIfFree, .sessionIfFree:
+			return .free
+		case .contentIfUnchanged, .sessionIfUnchanged:
+			return .unchanged(tag: "T")
+		case .content, .session, .chunk, .createFolder, .move:
+			return .none
+		}
+	}
 }
 
 extension MicrosoftGraphHTTPClient {

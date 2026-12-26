@@ -40,12 +40,13 @@ extension UnitTests {
 			let content = Data((0 ..< length).map { UInt8(truncatingIfNeeded: $0 ^ $0 >> 8) })
 			let cloudPath = CloudPath("/d/ü.bin")
 
-			let uploaded = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: content), to: cloudPath, replaceExisting: false, progress: nil, onTaskCreation: nil)
+			let uploaded = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: content), to: cloudPath, mode: .createOnly, progress: nil, onTaskCreation: nil)
 			let downloaded = try await provider.downloadFile(from: cloudPath, to: downloadURL, progress: nil, onTaskCreation: nil)
 
 			#expect(try Data(contentsOf: downloadURL) == content)
-			#expect(uploaded == downloaded)
-			#expect(try await provider.fetchItemMetadata(at: cloudPath) == uploaded)
+			#expect(uploaded == downloaded.replacingVersion(with: nil))
+			#expect(downloaded.version != nil)
+			#expect(try await provider.fetchItemMetadata(at: cloudPath) == downloaded)
 			#expect(server.paths == ["d\\", "d\\ü.bin"])
 			#expect(server.openPaths.isEmpty)
 		}
@@ -56,7 +57,7 @@ extension UnitTests {
 			server.maxWrittenCount = 1000
 			let content = Data((0 ..< 5500).map { UInt8(truncatingIfNeeded: $0 * 7) })
 
-			_ = try await server.makeProvider().uploadFile(from: makeLocalFile(in: tmpDirURL, data: content), to: target, replaceExisting: false)
+			_ = try await server.makeProvider().uploadFile(from: makeLocalFile(in: tmpDirURL, data: content), to: target, mode: .createOnly)
 
 			#expect(server.withTree { $0.node(at: "target")?.content } == content)
 		}
@@ -109,7 +110,7 @@ extension UnitTests {
 				return .proceed
 			})
 			let localURL = try makeLocalFile(in: tmpDirURL, data: Data(count: length))
-			let upload = canceller.start { [target] in try await provider.uploadFile(from: localURL, to: target, replaceExisting: true) }
+			let upload = canceller.start { [target] in try await provider.uploadFile(from: localURL, to: target, mode: .replace) }
 
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 
@@ -128,7 +129,7 @@ extension UnitTests {
 			server.withTree { _ = $0.addFile("target", "old") }
 			server.dropOnce(at: { $0 == .close("target") }, isApplied: true, beforeReconnect: { _ in canceller.cancel() })
 			let localURL = try makeLocalFile(in: tmpDirURL)
-			let upload = canceller.start { [target] in try await provider.uploadFile(from: localURL, to: target, replaceExisting: true) }
+			let upload = canceller.start { [target] in try await provider.uploadFile(from: localURL, to: target, mode: .replace) }
 
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 
@@ -268,7 +269,7 @@ extension UnitTests {
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, data: Data(count: 600_000))
 
-			await #expect(throws: SMBError.status(SMBStatus.accessDenied.rawValue)) { try await self.server.makeProvider().uploadFile(from: localURL, to: self.target, replaceExisting: true, progress: progress, onTaskCreation: nil) }
+			await #expect(throws: SMBError.status(SMBStatus.accessDenied.rawValue)) { try await self.server.makeProvider().uploadFile(from: localURL, to: self.target, mode: .replace, progress: progress, onTaskCreation: nil) }
 
 			let fractions = samples.withLock { $0 }
 			#expect(fractions[0] == 0)
@@ -284,7 +285,7 @@ extension UnitTests {
 			let provider = try server.makeProvider()
 			let localURL = try localURL ?? makeLocalFile(in: tmpDirURL)
 
-			await #expect(throws: error, sourceLocation: sourceLocation) { try await provider.uploadFile(from: localURL, to: self.target, replaceExisting: false) }
+			await #expect(throws: error, sourceLocation: sourceLocation) { try await provider.uploadFile(from: localURL, to: self.target, mode: .createOnly) }
 
 			withExtendedLifetime(provider) {
 				#expect(server.paths.isEmpty, sourceLocation: sourceLocation)

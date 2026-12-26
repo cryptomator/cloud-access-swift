@@ -24,6 +24,7 @@ struct S3Error: Error, Equatable, CustomStringConvertible {
 	let bucketRegion: String?
 
 	private static let transientCodes: Set<String> = ["InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout"]
+	private static let refusedConditionCodes: Set<String> = ["PreconditionFailed", "ConditionalRequestConflict", noSuchKeyCode, "NoSuchUpload"]
 	static let noSuchKeyCode = "NoSuchKey"
 	static let noSuchBucketCode = "NoSuchBucket"
 
@@ -49,6 +50,15 @@ struct S3Error: Error, Equatable, CustomStringConvertible {
 	/// Whether the error to a request on a single object means that the object doesn't exist: `NoSuchKey`, or any 404, because an error body may be missing or too long to read. A missing bucket (`NoSuchBucket`, also a 404) therefore counts as a missing object.
 	var isObjectGone: Bool {
 		return code == S3Error.noSuchKeyCode || statusCode == 404
+	}
+
+	/**
+	 Whether the error to a request of an upload with `If-Match` means that the object isn't the expected version anymore or is gone. Without a readable code, a 404, 409 or 412 counts.
+
+	 `NoSuchUpload` counts, because it answers a repeated completion after S3 applied or refused an earlier attempt: Cloudflare R2 aborts the multipart upload when it refuses the completion. An upload that is gone for another reason looks the same.
+	 */
+	var isRefusedCondition: Bool {
+		return code.map(S3Error.refusedConditionCodes.contains) ?? [404, 409, 412].contains(statusCode)
 	}
 
 	/**

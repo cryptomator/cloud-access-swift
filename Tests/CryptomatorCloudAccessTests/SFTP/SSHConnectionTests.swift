@@ -32,7 +32,7 @@ extension UnitTests {
 
 		private func upload(to path: String, through provider: SFTPCloudProvider) -> Task<CloudItemMetadata, Error> {
 			return Task { [largeFileURL] in
-				try await provider.uploadFile(from: largeFileURL, to: CloudPath(path), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				try await provider.uploadFile(from: largeFileURL, to: CloudPath(path), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			}
 		}
 

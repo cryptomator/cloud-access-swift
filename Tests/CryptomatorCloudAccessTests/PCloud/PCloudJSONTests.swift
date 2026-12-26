@@ -24,15 +24,23 @@ extension UnitTests {
 		}
 
 		@Test
-		func uploadedMetadataReadsFirstElement() throws {
-			let metadata = try PCloudJSON.uploadedMetadata(in: Data(#"{"result":0,"fileids":[42],"metadata":[{"isfolder":false,"name":"a.txt","fileid":42,"modified":1792056600,"size":7}]}"#.utf8))
+		func uploadedFileReadsFirstElement() throws {
+			let uploadedFile = try PCloudJSON.uploadedFile(in: Data(PCloudMockResponse.uploadedFile(id: 42).utf8))
 
-			#expect(metadata.identifier == 42)
+			#expect(uploadedFile.metadata.identifier == 42)
+			#expect(!uploadedFile.isConflicted)
+		}
+
+		@Test(arguments: ["true", "false", "null", "1", #""a.txt""#])
+		func uploadedFileWithConflictedKeyIsConflictedWhateverItsValue(value: String) throws {
+			let uploadedFile = try PCloudJSON.uploadedFile(in: Data(PCloudMockResponse.conflictedFile(id: 42, conflicted: value).utf8))
+
+			#expect(uploadedFile.isConflicted)
 		}
 
 		@Test
-		func uploadedMetadataWithoutElementIsUnexpectedContent() {
-			#expect(throws: PCloudError.unexpectedContent) { try PCloudJSON.uploadedMetadata(in: Data(#"{"result":0,"metadata":[]}"#.utf8)) }
+		func uploadedFileWithoutElementIsUnexpectedContent() {
+			#expect(throws: PCloudError.unexpectedContent) { try PCloudJSON.uploadedFile(in: Data(#"{"result":0,"metadata":[]}"#.utf8)) }
 		}
 
 		@Test

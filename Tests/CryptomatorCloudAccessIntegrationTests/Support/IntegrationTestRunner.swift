@@ -48,8 +48,32 @@ struct IntegrationTestContext: Sendable {
 	/// Uploads a file that the operation under test needs, and waits until it is visible.
 	func uploadPrerequisite(_ content: String, to cloudPath: CloudPath) async throws {
 		let localURL = try makeLocalFile(in: tmpDirURL, content: content)
-		_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+		_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 		try await waitUntilVisible(cloudPath, through: provider, on: backend.kind)
+	}
+
+	/// Uploads a file that the operation under test needs, and returns its version once a lookup shows it. The content must differ in length from the file's content before.
+	func uploadVersion(_ content: String, to cloudPath: CloudPath, mode: CloudUploadMode = .createOnly) async throws -> CloudItemVersion {
+		_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: content), to: cloudPath, mode: mode)
+		return try await version(ofFileWithSize: content.utf8.count, at: cloudPath, through: provider)
+	}
+
+	/// Waits until the provider's lookup shows a file of the size, so that a lagging one doesn't return the version before, and returns its version.
+	func version(ofFileWithSize size: Int, at cloudPath: CloudPath, through provider: CloudProvider) async throws -> CloudItemVersion {
+		var version: CloudItemVersion?
+		let isVisible = try await eventually(on: backend.kind) {
+			do {
+				let metadata = try await provider.fetchItemMetadata(at: cloudPath)
+				version = metadata.version
+				return metadata.size == size
+			} catch CloudProviderError.itemNotFound {
+				return false
+			}
+		}
+		guard isVisible else {
+			throw IntegrationTestError.itemNotVisible(cloudPath)
+		}
+		return try #require(version, "The file has no version")
 	}
 
 	/// The account's provider below any vault, and the vault's path in it, or `nil` for a plain backend.

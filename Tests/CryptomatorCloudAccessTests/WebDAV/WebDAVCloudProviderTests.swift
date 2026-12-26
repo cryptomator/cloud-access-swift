@@ -377,7 +377,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 200, data: getTestData(forResource: "item-metadata", withExtension: "xml"), for: responseURL)
 
 			let upload = Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: nil, onTaskCreation: probe.onTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: nil, onTaskCreation: probe.onTaskCreation())
 			}
 			_ = try await cancellingValue(of: upload)
 
@@ -409,7 +409,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 201, data: Data(), for: responseURL)
 
 			await expectCancelledBeforeResume {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 		}
 
@@ -441,7 +441,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 404, for: responseURL)
 
 			let upload = Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: nil, onTaskCreation: { task in
+				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: nil, onTaskCreation: { task in
 					task.cancel()
 				})
 			}
@@ -494,7 +494,7 @@ extension UnitTests {
 			let returned = TestSignal("uploadFile returned before the task completed")
 			let upload = Task {
 				defer { returned.fulfill() }
-				return try await gatedProvider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false)
+				return try await gatedProvider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly)
 			}
 			await gate.challengeRejected.wait()
 			await returned.expectNoFulfillment(within: .seconds(0.2))
@@ -538,7 +538,7 @@ extension UnitTests {
 			})
 
 			let upload = Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly)
 			}
 			let error = try await #require(throws: (any Error).self) { try await cancellingValue(of: upload) }
 			// See the download variant for why we assert "not a CloudProviderError"
@@ -619,7 +619,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 200, data: propfindDataAfterUpload, for: responseURL)
 
 			let progress = Progress(totalUnitCount: 1)
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt", "PUT /cloud/remote.php/webdav/Documents/About.txt", "PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(metadata.name == "About.txt")
 			#expect(metadata.cloudPath.path == "/Documents/About.txt")
@@ -647,7 +647,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 200, data: getTestData(forResource: "item-metadata", withExtension: "xml"), for: responseURL)
 
 			let upload = Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await putStarted.wait()
 			#expect(progress.fractionCompleted < 1)
@@ -670,7 +670,7 @@ extension UnitTests {
 			try enqueueResponse(statusCode: 404, for: responseURL)
 			try enqueueResponse(statusCode: 507, for: responseURL)
 
-			await #expect(throws: CloudProviderError.quotaInsufficient) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.quotaInsufficient) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil) }
 			#expect(progress.fractionCompleted < 1)
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -686,7 +686,7 @@ extension UnitTests {
 			let propfindDataAfterUpload = try getTestData(forResource: "item-metadata", withExtension: "xml")
 			try enqueueResponse(statusCode: 200, data: propfindDataAfterUpload, for: responseURL)
 
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: true)
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .replace)
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt", "PUT /cloud/remote.php/webdav/Documents/About.txt", "PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(metadata.name == "About.txt")
 			#expect(metadata.cloudPath.path == "/Documents/About.txt")
@@ -699,7 +699,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithNotFoundError() async {
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .replace) }
 			#expect(RecordingURLProtocolMock.log.wireSummaries == [])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -712,7 +712,7 @@ extension UnitTests {
 			let propfindData = try getTestData(forResource: "item-metadata", withExtension: "xml")
 			try enqueueResponse(statusCode: 200, data: propfindData, for: responseURL)
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly) }
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -730,7 +730,7 @@ extension UnitTests {
 				throw putError
 			})
 
-			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly) }
 		}
 
 		@Test
@@ -741,7 +741,7 @@ extension UnitTests {
 			let propfindData = try getTestData(forResource: "item-list", withExtension: "xml")
 			try enqueueResponse(statusCode: 200, data: propfindData, for: responseURL)
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .replace) }
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -753,7 +753,7 @@ extension UnitTests {
 
 			try enqueueResponse(statusCode: 404, for: responseURL)
 			try enqueueResponse(statusCode: 409, for: responseURL)
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly) }
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt", "PUT /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -765,7 +765,7 @@ extension UnitTests {
 
 			try enqueueResponse(statusCode: 404, for: responseURL)
 			try enqueueResponse(statusCode: 404, for: responseURL)
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly) }
 			#expect(RecordingURLProtocolMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt", "PUT /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -779,7 +779,7 @@ extension UnitTests {
 			let failureResponse = try #require(HTTPURLResponse(url: responseURL, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil))
 			let challenge = URLAuthenticationChallengeMock(previousFailureCount: 1, failureResponse: failureResponse)
 			URLProtocolAuthenticationMock.authenticationChallenges.append(challenge)
-			await #expect(throws: CloudProviderError.unauthorized) { try await unauthorizedProvider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.unauthorized) { try await unauthorizedProvider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: .createOnly) }
 			#expect(RecordingURLProtocolAuthenticationMock.log.wireSummaries == ["PROPFIND Depth 0 /cloud/remote.php/webdav/Documents/About.txt"])
 			#expect(URLProtocolAuthenticationMock.authenticationChallenges.isEmpty)
 		}
@@ -1087,6 +1087,164 @@ extension UnitTests {
 			#expect(RecordingURLProtocolMock.log.wireSummaries == [])
 		}
 
+		// MARK: - Versions
+
+		/// Nextcloud reports an ETag for a folder too.
+		@Test
+		func lookupAndListingReportETagOfFileAsVersion() async throws {
+			let requests = RequestRecorder()
+			let file = WebDAVCloudProviderTests.fileResponse(eTag: "&quot;v1&quot;")
+			let folders = ["", "sub/"].map { WebDAVCloudProviderTests.response(path: "Documents/\($0)", properties: "<d:resourcetype><d:collection/></d:resourcetype><d:getetag>&quot;f1&quot;</d:getetag>") }
+			URLProtocolMock.requestHandler = [
+				WebDAVCloudProviderTests.multistatus(file, onRequest: requests.record),
+				WebDAVCloudProviderTests.multistatus(folders.joined() + file, onRequest: requests.record)
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/Documents/About.txt"))
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/Documents"), withPageToken: nil)
+
+			#expect(metadata.version == CloudItemVersion("\"v1\""))
+			#expect(itemList.items.map(\.name) == ["About.txt", "sub"])
+			#expect(itemList.items.map(\.version) == [CloudItemVersion("\"v1\""), nil])
+			let body = #"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getcontentlength/><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#
+			#expect(requests.requests.map { String(bytes: $0.httpBody ?? Data(), encoding: .utf8) } == [body, body])
+		}
+
+		/// The version comes from the lookup before the download, so it is never newer than the content.
+		@Test
+		func downloadReportsVersionOfPrecedingLookup() async throws {
+			URLProtocolMock.requestHandler = [
+				WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: "&quot;v1&quot;")),
+				URLProtocolMock.handler(body: "content", headerFields: ["ETag": "\"v2\""])
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/Documents/About.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory))
+
+			#expect(metadata.version == CloudItemVersion("\"v1\""))
+		}
+
+		@Test
+		func onlySingleStrongETagIsVersion() async throws {
+			let cases: [(eTag: String, version: String?)] = [
+				("&quot;!#~&quot;", "\"!#~\""),
+				("W/&quot;v1&quot;", nil),
+				("v1", nil),
+				("&quot;v1", nil),
+				("v1&quot;", nil),
+				("&quot;", nil),
+				("", nil),
+				("&quot;v1&quot;, &quot;v2&quot;", nil),
+				("&quot;v1&quot;&quot;v2&quot;", nil),
+				("&quot;v 1&quot;", nil),
+				("&quot;v\u{7F}&quot;", nil),
+				("&quot;vä&quot;", nil)
+			]
+			for (eTag, version) in cases {
+				URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: eTag))]
+
+				let metadata = try await provider.fetchItemMetadata(at: CloudPath("/Documents/About.txt"))
+				#expect(metadata.version == version.map { CloudItemVersion($0) }, "\(eTag)")
+			}
+		}
+
+		@Test
+		func fileWithoutETagHasNoVersion() async throws {
+			let failedPropstat = "<d:propstat><d:prop><d:getetag>&quot;v1&quot;</d:getetag></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>"
+			for failedPropstat in ["", failedPropstat] {
+				URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: nil, failedPropstat: failedPropstat))]
+
+				let metadata = try await provider.fetchItemMetadata(at: CloudPath("/Documents/About.txt"))
+				#expect(metadata.size == 7)
+				#expect(metadata.version == nil, "\(failedPropstat)")
+			}
+		}
+
+		// MARK: - Uploads of a Version
+
+		@Test(arguments: WebDAVCloudProviderTests.uploadModes)
+		func onlyPUTOfVersionIsConditional(mode: CloudUploadMode) async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				WebDAVCloudProviderTests.uploadLookup(for: mode, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record),
+				WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: "&quot;v2&quot;"), onRequest: requests.record)
+			]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/Documents/About.txt"), mode: mode)
+
+			let isConditional = mode == WebDAVCloudProviderTests.versionMode
+			#expect(requests.requests.map(\.httpMethod) == ["PROPFIND", "PUT", "PROPFIND"])
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "If-Match") } == [nil, isConditional ? "\"v1\"" : nil, nil])
+			#expect(requests.requests.allSatisfy { $0.value(forHTTPHeaderField: "If-None-Match") == nil })
+		}
+
+		@Test(arguments: WebDAVCloudProviderTests.uploadModes)
+		func metadataOfUploadHasNoVersion(mode: CloudUploadMode) async throws {
+			URLProtocolMock.requestHandler = [
+				WebDAVCloudProviderTests.uploadLookup(for: mode),
+				URLProtocolMock.handler(statusCode: 204),
+				WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: "&quot;v2&quot;"))
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/Documents/About.txt"), mode: mode)
+
+			#expect(metadata.size == 7)
+			#expect(metadata.version == nil)
+		}
+
+		/// Nextcloud can answer the lookup of a missing file with 405.
+		@Test
+		func uploadOfVersionThatLookupDoesNotFindIsRefusedWithoutTransfer() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let lookups = [
+				("other version", WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: "&quot;v2&quot;"))),
+				("weak ETag", WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: "W/&quot;v1&quot;"))),
+				("no ETag", WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.fileResponse(eTag: nil))),
+				("folder", WebDAVCloudProviderTests.multistatus(WebDAVCloudProviderTests.response(path: "Documents/About.txt/", properties: "<d:resourcetype><d:collection/></d:resourcetype><d:getetag>&quot;v1&quot;</d:getetag>"))),
+				("missing file", URLProtocolMock.handler(statusCode: 404)),
+				("missing file with 405", URLProtocolMock.handler(statusCode: 405))
+			]
+			let cases = lookups.map { name, lookup in
+				MutationGuardCase(name: name, responses: [lookup], expected: .itemAlreadyExists) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: WebDAVCloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) }
+			}
+			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try WebDAVCloudProvider(client: client) }
+		}
+
+		/// Nextcloud answers a `PUT` with 412 for an outdated and for a deleted file alike.
+		@Test
+		func refusedUploadOfVersionThrowsItemAlreadyExists() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.uploadLookup(for: WebDAVCloudProviderTests.versionMode), URLProtocolMock.handler(statusCode: 412)]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: WebDAVCloudProviderTests.versionMode) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [CloudUploadMode.createOnly, .replace])
+		func failedPreconditionOfUploadWithoutVersionIsNoRefusal(mode: CloudUploadMode) async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.uploadLookup(for: mode), URLProtocolMock.handler(statusCode: 412)]
+
+			await #expect(throws: WebDAVError.httpError(statusCode: 412)) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: mode) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Nextcloud answers with 423 while another upload of the same file runs. The upload isn't repeated after the 503, so its only response is consumed.
+		@Test
+		func otherErrorsOfUploadOfVersionAreNoRefusals() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			for statusCode in [404, 409] {
+				URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.uploadLookup(for: WebDAVCloudProviderTests.versionMode), URLProtocolMock.handler(statusCode: statusCode)]
+				await #expect(throws: CloudProviderError.parentFolderDoesNotExist, "\(statusCode)") { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: WebDAVCloudProviderTests.versionMode) }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(statusCode)")
+			}
+			for statusCode in [423, 503] {
+				URLProtocolMock.requestHandler = [WebDAVCloudProviderTests.uploadLookup(for: WebDAVCloudProviderTests.versionMode), URLProtocolMock.handler(statusCode: statusCode)]
+				await #expect(throws: WebDAVError.httpError(statusCode: statusCode)) { try await provider.uploadFile(from: localURL, to: CloudPath("/Documents/About.txt"), mode: WebDAVCloudProviderTests.versionMode) }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(statusCode)")
+			}
+		}
+
 		// MARK: - Internal
 
 		/// Returns a provider with an `https` base URL whose next request gets a password challenge. Every challenge of `URLProtocolAuthenticationMock` reads protocol `http`, because the mock passes no protocol. The challenge counts as a repeated one, so that a handler that answers it records a 401 instead of leaving the mock waiting.
@@ -1095,6 +1253,28 @@ extension UnitTests {
 			let failureResponse = try #require(HTTPURLResponse(url: httpsBaseURL, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil))
 			URLProtocolAuthenticationMock.authenticationChallenges.append(URLAuthenticationChallengeMock(previousFailureCount: 1, failureResponse: failureResponse))
 			return try WebDAVCloudProvider(client: .mocked(baseURL: httpsBaseURL, protocolClass: RecordingURLProtocolAuthenticationMock.self))
+		}
+
+		private static let versionMode = CloudUploadMode.replaceVersion(CloudItemVersion("\"v1\""))
+		private static let uploadModes = [CloudUploadMode.createOnly, .replace, versionMode]
+
+		/// Answers the lookup before an upload to `/Documents/About.txt`: no file for `.createOnly`, and otherwise a file with the version of `versionMode`.
+		private static func uploadLookup(for mode: CloudUploadMode, onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return mode == .createOnly ? URLProtocolMock.handler(statusCode: 404, onRequest: onRequest) : multistatus(fileResponse(eTag: "&quot;v1&quot;"), onRequest: onRequest)
+		}
+
+		private static func multistatus(_ content: String, onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return URLProtocolMock.handler(statusCode: 207, body: "<d:multistatus xmlns:d=\"DAV:\">\(content)</d:multistatus>", onRequest: onRequest)
+		}
+
+		/// The `response` of the 7-byte file `/Documents/About.txt` with the given text of its `getetag`, escaped as in XML.
+		private static func fileResponse(eTag: String?, failedPropstat: String = "") -> String {
+			let eTagProperty = eTag.map { "<d:getetag>\($0)</d:getetag>" } ?? ""
+			return response(path: "Documents/About.txt", properties: "<d:resourcetype/><d:getcontentlength>7</d:getcontentlength>\(eTagProperty)", failedPropstat: failedPropstat)
+		}
+
+		private static func response(path: String, properties: String, failedPropstat: String = "") -> String {
+			return "<d:response><d:href>/cloud/remote.php/webdav/\(path)</d:href><d:propstat><d:prop>\(properties)</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\(failedPropstat)</d:response>"
 		}
 
 		/// The names of the children in `item-list.xml`.

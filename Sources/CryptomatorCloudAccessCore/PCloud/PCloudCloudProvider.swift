@@ -92,15 +92,20 @@ public final class PCloudCloudProvider: CloudProvider {
 		return metadata
 	}
 
+	/**
+	 With `.replaceVersion`, pCloud checks the version when it stores the file. If the file is another version, pCloud stores the upload beside it as a conflicted copy, which the provider then deletes. The copy remains if its deletion fails, if the response of the upload is lost, or if another client moved, renamed or edited it before the provider could delete it.
+	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
-		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: replaceExisting)
-		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await uploadFile(upload, to: cloudPath, progress: phases[0], onTaskCreation: onTaskCreation)
-		phases.completeTransfer()
-		return metadata
+		return try await preflight.performUpload(to: cloudPath, mode: mode) {
+			let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, mode: mode)
+			let phases = Progress.phases(of: progress, 999)
+			let metadata = try await uploadFile(upload, to: cloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+			phases.completeTransfer()
+			return metadata
+		}
 	}
 
 	@concurrent
@@ -221,15 +226,54 @@ public final class PCloudCloudProvider: CloudProvider {
 		}
 	}
 
-	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		let parentItem = upload.parent
 		let localURL = upload.file.url
+		let hash = try Self.requiredHash(of: mode)
 		return try await perform("uploadFile(for: \(parentItem.identifier), from: \(localURL), to: \(cloudPath.path))", mapping: [APIErrorCode.folderDoesNotExist: .parentFolderDoesNotExist, APIErrorCode.userIsOverQuota: .quotaInsufficient]) {
-			let metadata = try await client.upload(fromFile: localURL, parentID: parentItem.identifier, name: cloudPath.lastPathComponent, progress: progress, onTaskCreation: onTaskCreation)
-			CloudAccessDDLogDebug("PCloudCloudProvider: uploadFile(for: \(parentItem.identifier), from: \(localURL), to: \(cloudPath.path)) received metadata: \(metadata)")
+			let uploadedFile = try await client.upload(fromFile: localURL, parentID: parentItem.identifier, name: cloudPath.lastPathComponent, ifHash: hash, progress: progress, onTaskCreation: onTaskCreation)
+			CloudAccessDDLogDebug("PCloudCloudProvider: uploadFile(for: \(parentItem.identifier), from: \(localURL), to: \(cloudPath.path)) received file: \(uploadedFile)")
+			if hash != nil, let existingItem = upload.existing, let copyID = uploadedFile.conflictedCopyID(insteadOf: existingItem.identifier) {
+				await deleteConflictedCopy(copyID, storedAs: uploadedFile.metadata)
+				throw CloudProviderError.itemAlreadyExists
+			}
+			let metadata = uploadedFile.metadata
 			let item = try PCloudItem(cloudPath: cloudPath, metadata: metadata)
 			try identifierCache.commitMutation(item, ifStillBelow: parentItem, unchangedSince: upload.changeMark)
-			return try convertToCloudItemMetadata(metadata, at: cloudPath)
+			return try convertToCloudItemMetadata(metadata, at: cloudPath).replacingVersion(with: nil)
+		}
+	}
+
+	/**
+	 Returns the hash that the replaced file must still have, or `nil` if the mode names no version.
+
+	 - Throws: `CloudProviderError.itemAlreadyExists` if the version is no hash, which no file of pCloud can have.
+	 */
+	private static func requiredHash(of mode: CloudUploadMode) throws -> UInt64? {
+		guard let version = mode.expectedVersion else {
+			return nil
+		}
+		guard let hash = UInt64(version.value) else {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		return hash
+	}
+
+	/**
+	 Deletes the copy that pCloud stored for a refused upload. A failure is only logged, so that the upload reports its refusal.
+
+	 A suspended process can get here long after the upload. Another client can have moved, renamed or edited the copy until then, e.g., Cryptomator Desktop, which gives a conflicted file a name of its own. Such a copy stays, and so does one that can't be compared. Both requests are sent only once, so that they don't delay the refusal.
+	 */
+	private func deleteConflictedCopy(_ copyID: UInt64, storedAs metadata: PCloudMetadata) async {
+		try? await perform("deleteConflictedCopy(\(copyID))", mapping: [:]) {
+			try await withoutCancellation {
+				guard metadata.hash != nil, try await self.client.stat(fileID: copyID, isRepeatable: false) == metadata else {
+					CloudAccessDDLogDebug("PCloudCloudProvider: deleteConflictedCopy(\(copyID)) keeps the copy, because it has changed")
+					return
+				}
+				try await self.client.deleteFile(copyID)
+				CloudAccessDDLogDebug("PCloudCloudProvider: deleteConflictedCopy(\(copyID)) finished")
+			}
 		}
 	}
 
@@ -426,6 +470,6 @@ public final class PCloudCloudProvider: CloudProvider {
 		guard let size = metadata.size else {
 			throw PCloudError.unexpectedContent
 		}
-		return CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: lastModifiedDate, size: Int(truncatingIfNeeded: size))
+		return CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: lastModifiedDate, size: Int(truncatingIfNeeded: size), version: metadata.hash.map { CloudItemVersion(String($0)) })
 	}
 }

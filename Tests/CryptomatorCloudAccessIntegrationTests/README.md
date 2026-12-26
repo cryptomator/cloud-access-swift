@@ -135,6 +135,14 @@ The SharePoint tests authenticate as an app of the test tenant with the client c
 
 To get the access token and API host name for pCloud, sign in once in a debug build of the iOS app whose `PCloudSetup` gets a storage like the one in the Google Drive section. Make the storage print the `accessToken` of the saved JSON as `PCLOUD_ACCESS_TOKEN` and its `apiHost` as `PCLOUD_HTTP_API_HOST_NAME`.
 
+#### S3
+
+`S3_URL` must be an ordinary endpoint of AWS, Cloudflare R2, Scaleway or OVHcloud, whose host `S3Endpoint` recognizes as supporting conditional writes. Files on any other host, e.g. a FIPS endpoint of AWS, have no version, so the tests of `CloudUploadMode.replaceVersion` fail there.
+
+#### WebDAV
+
+The server must report strong ETags and honor `If-Match` for a `PUT`, as Nextcloud does. Without strong ETags, files have no version, so all tests of `CloudUploadMode.replaceVersion` fail. If the server only ignores `If-Match`, `WebDAVTests.versionSavedDuringUploadIsKept` fails.
+
 #### SMB
 
 The SMB tests need a Samba server with two shares of the same folder, of which `SMB_ENCRYPTED_SHARE` requires encryption (`server smb encrypt = required`). It must offer SMB 2.0.2 to 3.1.1 and must not lock the account after wrong passwords, because the tests send some.

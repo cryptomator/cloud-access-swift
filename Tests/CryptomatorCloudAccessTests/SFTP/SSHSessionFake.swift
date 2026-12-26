@@ -509,7 +509,7 @@ final class SSHSessionFake: SSHSession {
 	func resolve(_ path: [UInt8], into resolvedPath: UnsafeMutableRawBufferPointer, on sftp: SSHPointer) -> Int32 {
 		let reply = itemReply("realpath", [path], on: sftp) { state in
 			let absolutePath = path.first == UInt8(ascii: "/") ? path : Array("/home/".utf8) + path.filter { $0 != UInt8(ascii: ".") }
-			_ = try state.files.node(at: absolutePath, followsLink: true)
+			// Like OpenSSH, it accepts that the last component is missing.
 			return try .path(state.files.resolve(absolutePath, followsLast: true))
 		}
 		guard case let .path(result) = reply else {

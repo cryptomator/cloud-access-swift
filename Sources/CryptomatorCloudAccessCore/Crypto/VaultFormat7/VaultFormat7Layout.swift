@@ -53,7 +53,7 @@ private func isFileOrSymlinkItemFile(_ item: CloudItemMetadata) -> Bool {
 }
 
 /**
- The ciphertext layout of vault formats 7 and 8, see the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.5/security/architecture/): Base64url names with a `.c9r` extension, and a folder's dir ID in the `dir.c9r` file of a `.c9r` folder.
+ The ciphertext layout of vault formats 7 and 8, see the vault cryptography page on [docs.cryptomator.org](https://docs.cryptomator.org/security/vault/): Base64url names with a `.c9r` extension, and a folder's dir ID in the `dir.c9r` file of a `.c9r` folder.
 
  A folder delete lists the directories below the shortening decorator and follows every `dir.c9r` file of a `.c9r` or `.c9s` folder without reading its name. A subfolder whose `name.c9s` is invalid or can't be read is therefore deleted with its parent, rather than leaving its directory without a reference. It skips a `dir.c9r` that the listing marks as an alias. If a download reaches a `dir.c9r` through an alias, it fails the `.c9r` or `.c9s` item, which then stays.
  */

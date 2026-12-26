@@ -28,7 +28,7 @@ private extension CloudProvider {
 }
 
 /**
- The ciphertext layout of vault format 8, see the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.6/security/architecture/). It is that of vault format 7, since the new format "only" introduced a new vault configuration file. A folder creation also writes the encrypted dir ID to `dirid.c9r` in the new directory.
+ The ciphertext layout of vault format 8, see the vault cryptography page on [docs.cryptomator.org](https://docs.cryptomator.org/security/vault/). It is that of vault format 7, since the new format "only" introduced a new vault configuration file. A folder creation also writes the encrypted dir ID to `dirid.c9r` in the new directory.
  */
 struct VaultFormat8Layout: C9RVaultLayout {
 	/// Encrypts the dir ID before any request, so that a failed encryption leaves nothing behind.

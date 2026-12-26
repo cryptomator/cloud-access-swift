@@ -91,7 +91,7 @@ let oauth = try OAuthPersistence.keychain(accessGroup: accessGroup, tokenLockDir
 
 ## Vaults
 
-A vault provider wraps any cloud provider and encrypts and decrypts names and contents transparently, following Cryptomator's [security architecture](https://docs.cryptomator.org/en/1.6/security/architecture/). It needs a `Masterkey` from [cryptolib-swift](https://github.com/cryptomator/cryptolib-swift). The library supports vault formats 6, 7 and 8:
+A vault provider wraps any cloud provider and encrypts and decrypts names and contents transparently, following Cryptomator's [security architecture](https://docs.cryptomator.org/security/architecture/) and [vault cryptography](https://docs.cryptomator.org/security/vault/). It needs a `Masterkey` from [cryptolib-swift](https://github.com/cryptomator/cryptolib-swift). The library supports vault formats 6, 7 and 8:
 
 ```swift
 // vault format 8, with the config in `vault.cryptomator`

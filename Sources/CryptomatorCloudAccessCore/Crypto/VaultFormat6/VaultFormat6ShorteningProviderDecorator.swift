@@ -18,7 +18,7 @@ private func isLeftOutOfListing(_ error: Error) -> Bool {
 /**
  Cloud provider decorator for Cryptomator vaults in vault format 6 (only name shortening).
 
- With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 6, see the name shortening section at the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.4/security/architecture/#name-shortening).
+ With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 6, see the name shortening section at the [security architecture page of the 1.4 documentation](https://github.com/cryptomator/docs/blob/1.4.17/docs/security/architecture.md#name-shortening).
 
  It's meaningless to use this shortening decorator without being decorated by an instance of `VaultFormat6ProviderDecorator` (crypto decorator). This shortening decorator explicitly only shortens the fourth path component relative to `vaultPath`.
  */

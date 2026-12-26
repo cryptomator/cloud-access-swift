@@ -31,7 +31,7 @@ func guessItemTypeByC9SItemName(_ c9sItemName: String) -> CloudItemType {
 /**
  Cloud provider decorator for Cryptomator vaults in vault format 7 (only name shortening).
 
- With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 7, see the name shortening section at the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.5/security/architecture/#name-shortening).
+ With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 7, see the name shortening section at the vault cryptography page on [docs.cryptomator.org](https://docs.cryptomator.org/security/vault/#name-shortening).
 
  It's meaningless to use this shortening decorator without being decorated by an instance of `VaultFormat7ProviderDecorator` or `VaultFormat8ProviderDecorator` (crypto decorator). This shortening decorator explicitly only shortens the fourth path component relative to `vaultPath` if it exceeds the threshold, which is 220 characters unless a vault format 8 configuration gives another.
  */

@@ -135,11 +135,10 @@ jobs:
           xcodebuild -version
       - name: Build
         # Without Package.resolved, because it pins a swift-log version that needs a newer Swift. An app that uses this package doesn't read the file either.
-        # For a generic simulator, because the image has no iOS 26.0 simulator. Without ARCHS, that would build for x86_64, too.
+        # With `swift build`, because the image has no iOS 26.0 simulator runtime, without which xcodebuild offers no iOS destination.
         run: |
-          set -o pipefail
           rm Package.resolved
-          env NSUnbufferedIO=YES xcodebuild build -scheme 'CryptomatorCloudAccess-Package' -destination 'generic/platform=iOS Simulator' ARCHS=arm64 COMPILER_INDEX_STORE_ENABLE=NO | xcbeautify
+          swift build --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --triple arm64-apple-ios17.0-simulator
 
   sonarcloud-scan:
     name: SonarCloud scan

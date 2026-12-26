@@ -515,6 +515,23 @@ extension UnitTests {
 			#expect((error as? CocoaError)?.code == .fileReadNoPermission, "\(error)")
 		}
 
+		/// The folder's own type can still be read, so only the enumeration of its items fails. An empty listing would tell a caller that every item was deleted.
+		@Test
+		func fetchItemListOfUnreadableFolder() async throws {
+			try makeLockedFolder()
+			let error = try await #require(throws: (any Error).self) { try await provider.fetchItemList(forFolderAt: CloudPath("/locked"), withPageToken: nil) }
+			#expect((error as? CocoaError)?.code == .fileReadNoPermission, "\(error)")
+			try assertDirectoryContentCacheIsEmpty(provider.cache)
+		}
+
+		@Test
+		func fetchItemListWithUnreadableSubfolder() async throws {
+			try makeLockedFolder()
+			try makeFile()
+			let itemList = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			#expect(itemList.items.map(\.name).sorted() == ["file", "locked"])
+		}
+
 		/// See the rationale on the metadata variant.
 		@Test
 		func downloadFileWithReadPermissionError() async throws {

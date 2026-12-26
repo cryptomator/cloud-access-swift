@@ -96,10 +96,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 			let readingIntent = NSFileAccessIntent.readingIntent(with: url)
 			let childNames = try await coordinated(readingIntent, operation, convert: convertStandardError) { coordinatedURL in
 				try self.validateIsFolder(at: coordinatedURL)
-				guard let directoryEnumerator = FileManager.default.enumerator(at: coordinatedURL, includingPropertiesForKeys: [], options: .skipsSubdirectoryDescendants) else {
-					throw CloudProviderError.pageTokenInvalid
-				}
-				return try self.readNames(of: directoryEnumerator)
+				return try self.readNames(ofFolderAt: coordinatedURL)
 			}
 			try await fillCacheAfterCheck(snapshot, url: url, childNames: childNames)
 		}
@@ -113,8 +110,16 @@ public final class LocalFileSystemProvider: CloudProvider {
 	}
 
 	/// Reads each item in an autorelease pool of its own, because the enumerator returns autoreleased URLs. Without it, the URLs of the whole folder would stay in memory, which can exceed the memory limit of the File Provider extension.
-	private func readNames(of directoryEnumerator: FileManager.DirectoryEnumerator) throws -> TemporaryNameFile {
-		return try TemporaryNameFile { append in
+	private func readNames(ofFolderAt url: URL) throws -> TemporaryNameFile {
+		// The enumerator doesn't descend into subfolders, so it reports only an error of reading this folder. Without the handler, a folder that can't be read would list as empty.
+		var enumerationError: Error?
+		guard let directoryEnumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [], options: .skipsSubdirectoryDescendants, errorHandler: { _, error in
+			enumerationError = error
+			return false
+		}) else {
+			throw CloudProviderError.pageTokenInvalid
+		}
+		let names = try TemporaryNameFile { append in
 			while true {
 				let isFinished = try autoreleasepool {
 					guard let childURL = directoryEnumerator.nextObject() as? URL else {
@@ -128,6 +133,10 @@ public final class LocalFileSystemProvider: CloudProvider {
 				}
 			}
 		}
+		if let enumerationError {
+			throw enumerationError
+		}
+		return names
 	}
 
 	private func fillCacheAfterCheck(_ snapshot: DirectoryContentSnapshot, url: URL, childNames: TemporaryNameFile) async throws {

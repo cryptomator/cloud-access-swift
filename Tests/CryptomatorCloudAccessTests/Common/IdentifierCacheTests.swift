@@ -191,7 +191,8 @@ extension UnitTests {
 			let cases: [(invalidated: String, kept: [String])] = [
 				("/a", ["/ab", "/A/x", "/a_b", "/a.", "/a0"]),
 				("/a_b", ["/aXb/x"]),
-				("/a%", ["/abc"])
+				("/a%", ["/abc"]),
+				("/\u{E9}", ["/e\u{301}", "/e\u{301}/x"])
 			]
 			for (invalidated, kept) in cases {
 				let cache = try kind.makeProbe()
@@ -252,15 +253,17 @@ extension UnitTests {
 		}
 
 		@Test(arguments: [("0123456789abcdef", "0123456789ABCDEF"), ("0123456789abcdef", "123456789ABCDEF")])
-		func updateWithOtherSpellingOfPersonalDriveIdentifierKeepsSubPaths(driveIdentifier: String, otherSpelling: String) throws {
+		func updateWithOtherSpellingOfPersonalDriveIdentifierStoresItAndKeepsSubPaths(driveIdentifier: String, otherSpelling: String) throws {
 			let cache = try IdentifierCache<MicrosoftGraphItem>()
 			let child = MicrosoftGraphItem(cloudPath: CloudPath("/foo/bar"), identifier: "B", driveIdentifier: driveIdentifier, itemType: .file, isRemoteItem: false)
+			let respelledFolder = MicrosoftGraphItem(cloudPath: CloudPath("/foo"), identifier: "F", driveIdentifier: otherSpelling, itemType: .folder, isRemoteItem: false)
 			try cache.addOrUpdate(MicrosoftGraphItem(cloudPath: CloudPath("/foo"), identifier: "F", driveIdentifier: driveIdentifier, itemType: .folder, isRemoteItem: false))
 			try cache.addOrUpdate(child)
 
-			try cache.addOrUpdate(MicrosoftGraphItem(cloudPath: CloudPath("/foo"), identifier: "F", driveIdentifier: otherSpelling, itemType: .folder, isRemoteItem: false))
+			try cache.addOrUpdate(respelledFolder)
 
 			#expect(cache.get(child.cloudPath) == child)
+			#expect(cache.get(respelledFolder.cloudPath) == respelledFolder)
 		}
 
 		@Test(arguments: [("abc", "def"), ("b!Ab", "b!ab"), ("0123456789abcdef", "0123456789abcdee"), ("0123456789abcdef", "+123456789abcdef"), ("0123456789abcdef", nil)] as [(String, String?)])

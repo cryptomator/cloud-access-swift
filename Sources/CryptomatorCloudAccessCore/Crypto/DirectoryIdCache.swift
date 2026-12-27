@@ -413,7 +413,7 @@ final class DirectoryIdCache: Sendable {
 	/// Returns the number of removed rows.
 	@discardableResult
 	private static func deleteSubtree(atKey key: String, in db: Database) throws -> Int {
-		return try CachedEntry.filter(CloudPathSubtree.condition(Column(CachedEntry.cleartextPathKey), path: key)).deleteAll(db)
+		return try CloudPathSubtree.deleteRows(from: CachedEntry.databaseTableName, pathColumn: CachedEntry.cleartextPathKey, path: key, in: db)
 	}
 
 	/// Called only inside a database write, see `generation`.

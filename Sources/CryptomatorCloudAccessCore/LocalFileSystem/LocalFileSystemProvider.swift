@@ -501,7 +501,8 @@ public final class LocalFileSystemProvider: CloudProvider {
 	func getItemName(forItemAt url: URL) -> String {
 		CloudAccessDDLogDebug("LocalFileSystemProvider: getItemName(forItemAt: \(url)) called")
 		let name = url.lastPathComponent
-		// iCloud Drive offloads an item as `.<name>.icloud`, so a dot-named `.foo` becomes `..foo.icloud` and keeps its leading dot. A name that starts with `_` gets a second leading dot, presumably so that the placeholder doesn't start with AppleDouble's `._`. That makes `._foo` share the placeholder of `_foo`. It is read as `_foo`, because the listing leaves out a dot-named item anyway.
+		// iOS 27.3.1 keeps an offloaded iCloud Drive file under its own name, as a dataless file, which Apple's iOS 16.4 release notes mention too. Whether an earlier version still replaces it by a placeholder is unchecked. Placeholders are therefore decoded, because an app can take a file for deleted if the listing leaves it out.
+		// A placeholder is named `.<name>.icloud`, so a dot-named `.foo` becomes `..foo.icloud` and keeps its leading dot. A name that starts with `_` gets a second leading dot, presumably so that the placeholder doesn't start with AppleDouble's `._`. That makes `._foo` share the placeholder of `_foo`. It is read as `_foo`, because the listing leaves out a dot-named item anyway.
 		// See: https://github.com/cryptomator/cloud-access-swift/issues/19
 		guard var originalName = name.removingUTF8Suffix(".icloud")?.removingUTF8Prefix(".") else {
 			return name

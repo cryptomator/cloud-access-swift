@@ -92,7 +92,7 @@ struct ChangeMark: Sendable {
 /**
  Keeps the items of the paths that a provider resolved in a database file of its own, so that a large folder's items don't stay in memory. The file is deleted when the cache is released.
 
- A response can be processed long after its request was sent. A delete or move trusts the cached row without a request, so a row that a late response wrote could direct it at the wrong item. Each committed mutation therefore records what it changed. A delete or move records its paths and its item, also when its request fails, because the server may have applied it. An upload or folder creation records its path, and also its item if the response reports the item elsewhere. An upload that was refused because the file isn't the expected version records its path. A read's write is refused, and a mutation's commit leaves its path uncached, if the path or the item has a newer record than the `ChangeMark` that the operation took. The records outlive the rows, because invalidation deletes rows. They cover only the mutations of this cache's provider object.
+ A response can be processed long after its request was sent. A delete or move trusts the cached row without a request, so a row that a late response wrote could direct it at the wrong item. Each committed mutation therefore records what it changed. A delete or move records its paths and its item, also when its request fails, because the server may have applied it. An upload or folder creation records its path, and also its item if the response reports the item elsewhere. An upload that was refused because the file isn't the expected version records its path. A failed mutation in a folder that may be in the trash records the paths of the folder and of all folders that contain it, except the root. A read's write is refused, and a mutation's commit leaves its path uncached, if the path or the item has a newer record than the `ChangeMark` that the operation took. The records outlive the rows, because invalidation deletes rows. They cover only the mutations of this cache's provider object.
  */
 final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 	/// What a guarded write of a read's response did.
@@ -295,6 +295,18 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 		try dbQueue.write { db in
 			try deleteSubtree(of: cloudPath, in: db)
 			try recordChange(at: cloudPath, in: db)
+		}
+	}
+
+	/// Commits a failed mutation after which a folder on the path may be in the trash: removes the rows of the folder at the path, of all folders that contain it except the root, and of everything below them. It records a change of each of these folders' paths, because a listing that began before can still return a trashed folder, and its parent can be cached again by then.
+	func invalidateFolders(along folderPath: CloudPath) throws {
+		try dbQueue.write { db in
+			var path = CloudPath.root
+			for name in folderPath.pathComponents.dropFirst() {
+				path = path.appendingPathComponent(name)
+				try deleteSubtree(of: path, in: db)
+				try recordChange(at: path, in: db)
+			}
 		}
 	}
 

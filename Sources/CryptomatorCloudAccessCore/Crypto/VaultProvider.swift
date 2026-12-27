@@ -13,6 +13,12 @@ import Foundation
 
  A folder move on S3 copies and then deletes, so it can leave a second reference to the moved folder's directory at its source, after `CloudProviderError.moveCompletedWithSourceRemaining`, after another error whose delete outcome is unknown, or after a crash between the copy and the delete. Deleting that source, or a folder that contains it, would delete the moved folder's content. `moveFolder(from:to:onCommit:)` hands out a receipt for each move that can leave such a reference, and `cleanupMoveSource(_:)` deletes the reference once the move's target is verified. A caller can lock folder deletes in the vault from the receipt until its cleanup resolves.
 
+ Another device can move a folder away and create a new one at its path, while the vault provider remembers the old folder from an earlier call. The next call that uses the folder notices that if the folder's parent was listed again meanwhile, or if an upload, a folder creation or a move into the folder failed. Until then, every call but a folder delete still goes to the old folder.
+
+ If the call that notices the new folder only reads, it goes to that folder. If it would change something in the folder, it does nothing and throws. A file delete and a move out of the folder throw `CloudProviderError.itemNotFound`, although the new folder can hold an item of the name. An upload, a folder creation and a move into it throw `CloudProviderError.parentFolderDoesNotExist`. Every later call goes to the new folder.
+
+ A folder delete checks this itself, without a listing, and throws `itemNotFound`, too. On Box, Google Drive, Microsoft Graph and pCloud, a folder that was replaced since its parent was last listed can go unnoticed, also by a folder delete, because these providers remember the identifiers of items.
+
  Only a vault whose storage is S3 hands out receipts. On any other storage, `moveFolder(from:to:onCommit:)` moves like `moveFolder(from:to:)` without calling `onCommit`, and the cleanup answers `.unresolved` without a request.
  */
 public protocol VaultProvider: CloudProvider {

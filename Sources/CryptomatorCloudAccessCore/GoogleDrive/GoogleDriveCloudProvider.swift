@@ -17,6 +17,9 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	private static let lookupFields = "nextPageToken,files(id,name,mimeType,shortcutDetails)"
 	private static let moveFields = "id,name,modifiedTime,mimeType,shortcutDetails"
 	private static let versionCheckFields = "etag,headRevisionId,labels(trashed)"
+	private static let folderCheckFields = "trashed"
+	private static let storedItemCheckFields = "headRevisionId,mimeType,parents"
+	private static let emptinessCheckFields = "nextPageToken,files(id)"
 
 	private let client: GoogleDriveClient
 	private let identifierCache: IdentifierCache<GoogleDriveItem>
@@ -82,6 +85,8 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	 With `.replaceVersion`, an additional request compares the version before the transfer, and Google Drive checks when it stores the file that it hasn't changed since. Because Google Drive also counts a change of the metadata, a file that is renamed in between is refused, too. An upload session that expired looks like a file that is gone, so it is also reported as `CloudProviderError.itemAlreadyExists`.
 
 	 If another client moves the file to the trash in between, Google Drive stores the content in the trashed file. The upload throws `CloudProviderError.itemAlreadyExists` then, too.
+
+	 With any other mode and below the root, an additional request checks after the transfer whether the parent folder is in the trash, because Google Drive accepts files into a trashed folder. If the folder is in the trash, the upload throws `CloudProviderError.parentFolderDoesNotExist` and tries to delete the file, unless it replaced one or another client moved or changed it meanwhile. If the folder is gone, the upload throws the same error and leaves the file, which is usually gone with the folder. If the check fails, the upload throws its error and leaves the file. Google Drive reports a folder that went to the trash with a folder that contains it only after some seconds, so the upload can miss that.
 	 */
 	@concurrent
 	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
@@ -96,6 +101,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		}
 	}
 
+	/// Below the root, an additional request checks afterwards whether the parent folder is in the trash, as after an upload. If the folder is in the trash, the call throws `CloudProviderError.parentFolderDoesNotExist` and tries to delete the new folder, unless another client moved it or put an item into it meanwhile. If the folder is gone, the call throws the same error and leaves the new folder, which is usually gone with it. If the check fails, the call throws its error and leaves the new folder. It can miss a parent folder that went to the trash some seconds ago with a folder that contains it.
 	@concurrent
 	public func createFolder(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
@@ -202,15 +208,22 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		let parentItem = upload.parent
 		let localFile = upload.file
 		return try await performUpload("uploadFile(for: \(parentItem.identifier), from: \(localFile.url), to: \(cloudPath.path))", mode: mode) {
-			let file = if let version = mode.expectedVersion {
-				try await uploadFile(from: localFile, replacing: version, of: upload.existing, progress: progress, onTaskCreation: onTaskCreation)
-			} else {
-				try await client.upload(from: localFile, name: cloudPath.lastPathComponent, parentID: parentItem.resolvedIdentifier, existingFileID: upload.existing?.resolvedIdentifier, progress: progress, onTaskCreation: onTaskCreation)
+			if let version = mode.expectedVersion {
+				let file = try await uploadFile(from: localFile, replacing: version, of: upload.existing, progress: progress, onTaskCreation: onTaskCreation)
+				return try commit(upload, of: file, to: cloudPath)
 			}
-			// The cache keeps a replaced shortcut at its path, so that deleting the path deletes the shortcut, not the target that received the content.
-			try identifierCache.commitMutation(upload.existing ?? GoogleDriveItem(cloudPath: cloudPath, file: file), ifStillBelow: parentItem, unchangedSince: upload.changeMark)
-			return try convertToCloudItemMetadata(file, at: cloudPath).replacingVersion(with: nil)
+			return try await preflight.uncachingFoldersOnFailure(along: parentItem.cloudPath, unless: isQuotaRefusal) {
+				let file = try await client.upload(from: localFile, name: cloudPath.lastPathComponent, parentID: parentItem.resolvedIdentifier, existingFileID: upload.existing?.resolvedIdentifier, progress: progress, onTaskCreation: onTaskCreation)
+				try await checkFolder(parentItem, ofStoredItem: file, isNew: upload.existing == nil)
+				return try commit(upload, of: file, to: cloudPath)
+			}
 		}
+	}
+
+	/// The cache keeps a replaced shortcut at its path, so that deleting the path deletes the shortcut, not the target that received the content.
+	private func commit(_ upload: Preflight.Upload, of file: GoogleDriveFile, to cloudPath: CloudPath) throws -> CloudItemMetadata {
+		try identifierCache.commitMutation(upload.existing ?? GoogleDriveItem(cloudPath: cloudPath, file: file), ifStillBelow: upload.parent, unchangedSince: upload.changeMark)
+		return try convertToCloudItemMetadata(file, at: cloudPath).replacingVersion(with: nil)
 	}
 
 	/// Uploads the file as new content of the existing file, or of a shortcut's target, if it is still the version. The version is the revision of the content, but Drive takes only an `etag` as the condition of an upload, so one request reads both together.
@@ -235,11 +248,75 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	private func createFolder(_ creation: Preflight.CreateFolder, with name: String) async throws {
 		let parentItem = creation.parent
 		try await perform("createFolder(for: \(parentItem.identifier), with: \(name))") {
-			let folder = try await withoutCancellation {
-				try await self.client.createFolder(name: name, parentID: parentItem.resolvedIdentifier)
+			try await preflight.uncachingFoldersOnFailure(along: parentItem.cloudPath) {
+				let folder = try await withoutCancellation {
+					try await self.client.createFolder(name: name, parentID: parentItem.resolvedIdentifier)
+				}
+				try await checkFolder(parentItem, ofStoredItem: folder, isNew: true)
+				try identifierCache.commitMutation(GoogleDriveItem(cloudPath: parentItem.cloudPath.appendingPathComponent(name), file: folder), ifStillBelow: parentItem, unchangedSince: creation.changeMark)
 			}
-			try identifierCache.commitMutation(GoogleDriveItem(cloudPath: parentItem.cloudPath.appendingPathComponent(name), file: folder), ifStillBelow: parentItem, unchangedSince: creation.changeMark)
 		}
+	}
+
+	/// Whether Google Drive refused an upload for its storage quota. The upload stored nothing then, so the cached folders can stay. Without this exception, a queue of uploads into a full Drive would drop them again and again, and other operations would have to look them up each time.
+	private func isQuotaRefusal(_ error: Error) -> Bool {
+		guard case GoogleDriveError.apiError(statusCode: 403, reason: "storageQuotaExceeded", _) = error else {
+			return false
+		}
+		return true
+	}
+
+	/**
+	 Checks after an upload or a folder creation that the folder isn't in the trash or gone, and otherwise throws `CloudProviderError.parentFolderDoesNotExist`. The item is stored, so this runs to its end even if the task is cancelled meanwhile. It asks for the folder, because a new item in a trashed folder never reports the trash itself, and a replaced one does so late.
+
+	 A new item in a trashed folder is deleted, while a replaced one belongs to the folder and stays there. If the folder was erased, nothing is deleted, because Google Drive erases a folder's items with it. An item that still exists can have been moved away before. It can also be left over in a shared folder that another account erased, because erasing a folder erases only the items in it that the erasing account owns.
+	 */
+	private func checkFolder(_ folderItem: GoogleDriveItem, ofStoredItem storedItem: GoogleDriveFile, isNew: Bool) async throws {
+		guard folderItem.cloudPath != .root else {
+			return
+		}
+		try await withoutCancellation {
+			let folder: GoogleDriveFile
+			do {
+				folder = try await self.client.file(id: folderItem.resolvedIdentifier, fields: GoogleDriveCloudProvider.folderCheckFields)
+			} catch GoogleDriveError.apiError(statusCode: 404, _, _) {
+				throw CloudProviderError.parentFolderDoesNotExist
+			}
+			guard let isTrashed = folder.trashed else {
+				throw GoogleDriveError.unexpectedContent
+			}
+			guard isTrashed else {
+				return
+			}
+			if isNew {
+				await self.deleteStoredItem(storedItem, in: folderItem)
+			}
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+	}
+
+	/// Deletes an item that was stored in a trashed folder, unless another client moved it out of the folder or changed its content since, because the deletion is final and takes everything in a folder with it. A failure is only logged, so that the mutation reports the missing folder.
+	private func deleteStoredItem(_ storedItem: GoogleDriveFile, in folderItem: GoogleDriveItem) async {
+		guard let identifier = storedItem.id else {
+			return
+		}
+		try? await perform("deleteStoredItem(\(identifier), in: \(folderItem.identifier))") {
+			let currentItem = try await client.file(id: identifier, fields: GoogleDriveCloudProvider.storedItemCheckFields)
+			guard currentItem.parents?.contains(folderItem.resolvedIdentifier) == true, try await hasUnchangedContent(currentItem, withID: identifier, since: storedItem) else {
+				CloudAccessDDLogDebug("GoogleDriveCloudProvider: deleteStoredItem(\(identifier), in: \(folderItem.identifier)) keeps the item, because it was moved or changed")
+				return
+			}
+			try await client.delete(id: identifier, isSentOnce: true)
+		}
+	}
+
+	/// Whether a file still has the revision that was stored, or a new folder is still empty. A folder has no revision, so its items are listed. Without an answer, the content counts as changed.
+	private func hasUnchangedContent(_ currentItem: GoogleDriveFile, withID identifier: String, since storedItem: GoogleDriveFile) async throws -> Bool {
+		guard currentItem.mimeType == GoogleDriveJSON.folderMimeType else {
+			return currentItem.headRevisionId != nil && currentItem.headRevisionId == storedItem.headRevisionId
+		}
+		let children = try await client.files(query: GoogleDriveClient.query(inFolderIncludingTrash: identifier), pageSize: 1, pageToken: nil, fields: GoogleDriveCloudProvider.emptinessCheckFields)
+		return children.files?.isEmpty == true && children.nextPageToken == nil
 	}
 
 	/// Deletes a shortcut itself, not its target.

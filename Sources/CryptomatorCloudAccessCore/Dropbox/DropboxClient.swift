@@ -69,9 +69,13 @@ final class DropboxClient: SplitSessionClient, Sendable {
 		_ = try await data(DropboxClient.rpcRequest("files/create_folder_v2", body: DropboxArgument.json(CreateFolderArgument(path: path))), repeatable: false, canMeetOwnResult: true)
 	}
 
-	/// Its response isn't decoded, so that a body that fails to parse can't fail an item that was deleted.
-	func delete(path: String) async throws {
-		_ = try await data(DropboxClient.rpcRequest("files/delete_v2", body: DropboxArgument.json(PathArgument(path: path))), repeatable: false)
+	/**
+	 Its response isn't decoded, so that a body that fails to parse can't fail an item that was deleted.
+
+	 - Parameter isSentOnce: Whether an error response is thrown at once instead of being retried after a delay, during which another client could change what a check found.
+	 */
+	func delete(path: String, isSentOnce: Bool = false) async throws {
+		_ = try await data(DropboxClient.rpcRequest("files/delete_v2", body: DropboxArgument.json(PathArgument(path: path))), repeatable: false, isSentOnce: isSentOnce)
 	}
 
 	/// Its response isn't decoded, so that a body that fails to parse can't fail an item that was moved.
@@ -159,20 +163,21 @@ final class DropboxClient: SplitSessionClient, Sendable {
 
 	 - Parameter canMeetOwnResult: Whether a repeated request finds its name taken if an earlier attempt was applied.
 	 */
-	private func data(_ request: URLRequest, repeatable: Bool, canMeetOwnResult: Bool = false, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
+	private func data(_ request: URLRequest, repeatable: Bool, isSentOnce: Bool = false, canMeetOwnResult: Bool = false, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
 		var ambiguousStatusCode: Int?
-		let policy = DropboxClient.policy(repeatable: repeatable, onAmbiguousRetry: { ambiguousStatusCode = $0 })
+		let policy = DropboxClient.policy(repeatable: repeatable, isSentOnce: isSentOnce, onAmbiguousRetry: { ambiguousStatusCode = $0 })
 		let (response, outcome) = try await transport.data(request, bodyLogging: bodyLogging, policy: policy)
 		return try DropboxClient.successfulBody(of: response, outcome, for: request, ambiguousStatusCode: canMeetOwnResult ? ambiguousStatusCode : nil)
 	}
 
 	/**
 	 - Parameter repeatable: Whether the request is sent again after a transient transport error.
+	 - Parameter isSentOnce: Whether no error response is retried. A rejected token is still refreshed.
 	 - Parameter onAmbiguousRetry: Gets the status of each 5xx after which the request is repeated, because Dropbox may have applied that attempt.
 	 */
-	private static func policy(repeatable: Bool, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) -> RetryPolicy {
+	private static func policy(repeatable: Bool, isSentOnce: Bool = false, onAmbiguousRetry: @escaping (Int) -> Void = { _ in /* Nothing observes the retries. */ }) -> RetryPolicy {
 		return RetryPolicy(retriesTransportErrors: repeatable, isRetryable: { response, outcome in
-			DropboxError.isRetryable(statusCode: response.statusCode, summary: DropboxErrorResponse.decode(from: outcome.data)?.errorSummary)
+			!isSentOnce && DropboxError.isRetryable(statusCode: response.statusCode, summary: DropboxErrorResponse.decode(from: outcome.data)?.errorSummary)
 		}, failure: DropboxClient.apiError(of:_:), retryDelay: DropboxClient.retryDelay(for:_:attempt:), refreshesUnauthorized: { response, outcome in
 			!DropboxErrorResponse.isUserSuspended(summary: DropboxErrorResponse.summary(of: outcome.data, statusCode: response.statusCode))
 		}, onAmbiguousRetry: onAmbiguousRetry)

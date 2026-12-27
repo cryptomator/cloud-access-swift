@@ -86,11 +86,13 @@ enum S3XML {
 		return eTag
 	}
 
+	/// Returns the ETag of the completed object, or `nil` if the result names none.
 	/// - Throws: `S3ResponseError.unparseableResult` if the body is no `CompleteMultipartUploadResult`.
-	static func validateCompleteMultipartUploadResult(_ body: Data) throws {
-		guard S3XMLElement.rootName(of: body) == "CompleteMultipartUploadResult" else {
+	static func completeMultipartUploadETag(in body: Data) throws -> String? {
+		guard let root = S3XMLElement.parse(body), root.name == "CompleteMultipartUploadResult" else {
 			throw S3ResponseError.unparseableResult
 		}
+		return root.text(of: "ETag")
 	}
 
 	/**

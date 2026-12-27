@@ -866,6 +866,56 @@ extension IntegrationTests {
 			}
 		}
 
+		/**
+		 Another device moves two folders away and creates new ones at their paths, each with a file of the same name. Once this device has listed the parent, a delete is refused and reads go to the new folder.
+
+		 The delete is this device's next operation after the listing, because any other one would already correct what the device remembers. The wait for the new folders uses devices of its own.
+		 */
+		@Test(arguments: IntegrationBackend.selectedVaults)
+		func foldersReplacedByAnotherDevice(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let sandbox = try await context.makeSandbox()
+				let folders = ["FolderWithDelete", "FolderWithReads"].map { sandbox.appendingPathComponent($0) }
+				let movedFolders = folders.map { sandbox.appendingPathComponent("Moved\($0.lastPathComponent)") }
+				let newContent = "Content in the new folder"
+				let newFileURL = try makeLocalFile(in: context.tmpDirURL, content: newContent)
+				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				let filePath: (CloudPath) -> CloudPath = { $0.appendingPathComponent("file.txt") }
+				for folder in folders {
+					try await context.createPrerequisiteFolder(at: folder)
+					try await context.uploadPrerequisite("old", to: filePath(folder))
+				}
+				_ = try await context.provider.fetchItemListExhaustively(forFolderAt: sandbox)
+				for folder in folders {
+					_ = try await context.provider.fetchItemListExhaustively(forFolderAt: folder)
+				}
+
+				let otherDevice = try await context.makeProviderOfOtherDevice()
+				for (folder, movedFolder) in zip(folders, movedFolders) {
+					try await otherDevice.moveFolder(from: folder, to: movedFolder)
+					try await Conformance.waitUntilOtherDevicesSeeNothing(at: folder, in: context)
+					try await otherDevice.createFolder(at: folder)
+					_ = try await otherDevice.uploadFile(from: newFileURL, to: filePath(folder), mode: .createOnly)
+				}
+				for (folder, movedFolder) in zip(folders, movedFolders) {
+					try await Conformance.waitUntilOtherDevicesSee(fileWithSize: newContent.utf8.count, at: filePath(folder), in: context)
+					try await Conformance.waitUntilOtherDevicesSee(fileWithSize: "old".utf8.count, at: filePath(movedFolder), in: context)
+				}
+
+				_ = try await context.provider.fetchItemListExhaustively(forFolderAt: sandbox)
+				try await expectCloudProviderError(.itemNotFound) { try await context.provider.deleteFile(at: filePath(folders[0])) }
+				let movedFileExists = try await otherDevice.checkForItemExistence(at: filePath(movedFolders[0]))
+				let newFileExists = try await otherDevice.checkForItemExistence(at: filePath(folders[0]))
+				let listedSizes = try await context.provider.fetchItemListExhaustively(forFolderAt: folders[1]).items.map(\.size)
+				_ = try await context.provider.downloadFile(from: filePath(folders[1]), to: downloadURL)
+
+				#expect(movedFileExists, "The refused delete reached the file in the folder that was moved away")
+				#expect(newFileExists, "The refused delete reached the file in the new folder")
+				#expect(listedSizes == [newContent.utf8.count])
+				#expect(try String(contentsOf: downloadURL, encoding: .utf8) == newContent)
+			}
+		}
+
 		// MARK: - Helpers
 
 		private static let testContentForSandboxItems = "AAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBABABABABABBABABABBABABABABABAB"
@@ -917,6 +967,30 @@ extension IntegrationTests {
 				return cloudPaths == expectedCloudPaths
 			}
 			return ColdListing(cloudPaths: cloudPaths, provider: provider, recorder: recorder)
+		}
+
+		/// Waits until a device that starts with cold caches sees a file of the size. Each look uses a new one, so that no cache can hold on to what an earlier look saw.
+		private static func waitUntilOtherDevicesSee(fileWithSize size: Int, at cloudPath: CloudPath, in context: IntegrationTestContext) async throws {
+			let isVisible = try await eventually(on: context.backend.kind) {
+				do {
+					return try await context.makeProviderOfOtherDevice().fetchItemMetadata(at: cloudPath).size == size
+				} catch CloudProviderError.itemNotFound {
+					return false
+				}
+			}
+			guard isVisible else {
+				throw IntegrationTestError.itemNotVisible(cloudPath)
+			}
+		}
+
+		/// Waits like `waitUntilOtherDevicesSee(fileWithSize:at:in:)` until the item is gone.
+		private static func waitUntilOtherDevicesSeeNothing(at cloudPath: CloudPath, in context: IntegrationTestContext) async throws {
+			let isGone = try await eventually(on: context.backend.kind) {
+				try await !context.makeProviderOfOtherDevice().checkForItemExistence(at: cloudPath)
+			}
+			guard isGone else {
+				throw IntegrationTestError.itemStillVisible(cloudPath)
+			}
 		}
 
 		/// Waits until the account's provider sees every item that the recorder's calls created since the last wait, so that the next step doesn't fail on the visibility lag.

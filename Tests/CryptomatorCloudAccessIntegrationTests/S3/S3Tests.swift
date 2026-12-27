@@ -56,8 +56,23 @@ extension IntegrationTests.ProviderSpecific {
 		func versionSavedDuringMultipartUploadIsKept() async throws {
 			try await withIntegrationFixture(S3Tests.backend) { context in
 				try await expectChunkedUploadToLoseRace(ofLength: 5 * S3Tests.mebibyte + 1024, in: context) { hooks in
-					let client = try S3Client(credential: IntegrationTestSecrets.s3Credential, configuration: HTTPClientSupport.hardened(.default), metadataConfiguration: nil, hooks: hooks)
-					return S3CloudProvider(client: client, maxPageSize: .max, multipartUploadThreshold: 5 * S3Tests.mebibyte, minPartSize: 5 * S3Tests.mebibyte)
+					try S3Tests.makeMultipartProvider(hooks: hooks)
+				}
+			}
+		}
+
+		@Test(arguments: [false, true])
+		func folderDeletedDuringUploadIsNoticed(replacesFile: Bool) async throws {
+			try await withIntegrationFixture(S3Tests.backend) { context in
+				try await expectSingleRequestUploadToNoticeDeletedFolder(replacesFile: replacesFile, in: context)
+			}
+		}
+
+		@Test
+		func folderDeletedDuringMultipartUploadIsNoticed() async throws {
+			try await withIntegrationFixture(S3Tests.backend) { context in
+				try await expectChunkedUploadToNoticeDeletedFolder(in: context) { hooks in
+					try S3Tests.makeMultipartProvider(multipartUploadThreshold: 0, hooks: hooks)
 				}
 			}
 		}
@@ -144,6 +159,12 @@ extension IntegrationTests.ProviderSpecific {
 			_ = try await context.makeProvider().downloadFile(from: target.appendingPathComponent("file.txt"), to: downloadURL)
 			#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "content")
 			#expect(try await vault.cleanupMoveSource(receipt) == .resolved)
+		}
+
+		/// Returns a provider that uploads a file of more than the threshold, by default 5 MiB, in parts of 5 MiB.
+		private static func makeMultipartProvider(multipartUploadThreshold: Int = 5 * mebibyte, hooks: SplitURLSession.Hooks) throws -> S3CloudProvider {
+			let client = try S3Client(credential: IntegrationTestSecrets.s3Credential, configuration: HTTPClientSupport.hardened(.default), metadataConfiguration: nil, hooks: hooks)
+			return S3CloudProvider(client: client, maxPageSize: .max, multipartUploadThreshold: multipartUploadThreshold, minPartSize: 5 * mebibyte)
 		}
 
 		/// Compares the credentials outside `#expect`, which would print both, secret key included, on a failure.

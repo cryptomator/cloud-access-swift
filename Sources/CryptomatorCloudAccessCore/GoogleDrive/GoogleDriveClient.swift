@@ -19,7 +19,7 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	typealias TokenSource = any BearerTokenSource
 
 	private static let logLabel = "GoogleDriveClient"
-	private static let uploadFields = "id,name,modifiedTime,size,mimeType"
+	private static let uploadFields = "id,name,modifiedTime,size,headRevisionId,mimeType"
 	private static let versionUploadFields = "id,title,modifiedDate,fileSize,mimeType,labels(trashed)"
 
 	private let tokenSource: any BearerTokenSource
@@ -63,8 +63,9 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 		return try await GoogleDriveJSON.decode(GoogleDriveFile.self, from: data(request))
 	}
 
-	func delete(id: String) async throws {
-		_ = try await data(HTTPClientSupport.request("DELETE", GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true")])))
+	/// - Parameter isSentOnce: Whether an error response is thrown at once instead of being retried after a delay, during which another client could change what a check found.
+	func delete(id: String, isSentOnce: Bool = false) async throws {
+		_ = try await data(HTTPClientSupport.request("DELETE", GoogleDriveClient.apiURL(GoogleDriveClient.filePath(id: id), parameters: [("supportsAllDrives", "true")])), isSentOnce: isSentOnce)
 	}
 
 	/// Renames the item, and moves it if `addParents` and `removeParents` are given.
@@ -84,9 +85,14 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 		return try await GoogleDriveJSON.decode(GoogleDriveAbout.self, from: data(request, bodyLogging: .omitted))
 	}
 
+	/// The query of all items in a folder, those in the trash included.
+	static func query(inFolderIncludingTrash folderID: String) -> String {
+		return "'\(escapedQueryValue(folderID))' in parents"
+	}
+
 	/// The query of the items in a folder that aren't trashed and, if a name is given, whose names contain it. Google matches `name contains` by prefix of words, so the caller compares the names.
 	static func query(inFolder folderID: String, named name: String? = nil) -> String {
-		var query = "'\(escapedQueryValue(folderID))' in parents"
+		var query = query(inFolderIncludingTrash: folderID)
 		if let name {
 			query += " and name contains '\(escapedQueryValue(name))'"
 		}
@@ -268,13 +274,14 @@ final class GoogleDriveClient: SplitSessionClient, Sendable {
 	// MARK: - Requests
 
 	/// Sends a request on the metadata session and returns the body of its successful response.
-	private func data(_ request: URLRequest, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
-		let (response, outcome) = try await transport.data(request, bodyLogging: bodyLogging, policy: GoogleDriveClient.policy(for: request))
+	private func data(_ request: URLRequest, isSentOnce: Bool = false, bodyLogging: HTTPDebugLogger.BodyLogging = .logged) async throws -> Data {
+		let (response, outcome) = try await transport.data(request, bodyLogging: bodyLogging, policy: GoogleDriveClient.policy(for: request, isSentOnce: isSentOnce))
 		return try GoogleDriveClient.successfulBody(of: response, outcome, for: request)
 	}
 
-	private static func policy(for request: URLRequest) -> RetryPolicy {
-		return RetryPolicy(retriesTransportErrors: request.httpMethod == "GET", isRetryable: GoogleDriveClient.isRetryable(_:_:), failure: { response, outcome in GoogleDriveClient.apiError(of: response, outcome, for: request) })
+	/// - Parameter isSentOnce: Whether no error response is retried. A rejected token is still refreshed.
+	private static func policy(for request: URLRequest, isSentOnce: Bool = false) -> RetryPolicy {
+		return RetryPolicy(retriesTransportErrors: request.httpMethod == "GET", isRetryable: { !isSentOnce && GoogleDriveClient.isRetryable($0, $1) }, failure: { response, outcome in GoogleDriveClient.apiError(of: response, outcome, for: request) })
 	}
 
 	private static func isRetryable(_ response: HTTPURLResponse, _ outcome: SplitURLSession.Outcome) -> Bool {

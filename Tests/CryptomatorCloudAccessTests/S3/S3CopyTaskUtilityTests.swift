@@ -36,7 +36,7 @@ extension UnitTests {
 				partCopy,
 				partCopy,
 				partCopy,
-				URLProtocolMock.handler(body: S3MockResponse.completeMultipartUploadResult, onRequest: requests.record)
+				URLProtocolMock.handler(body: S3MockResponse.completeMultipartUploadResult(), onRequest: requests.record)
 			]
 
 			try await copyTaskUtility.copy(S3CopyRequest(sourceKey: "a.txt", targetKey: "b.txt", itemSize: 25))
@@ -64,7 +64,7 @@ extension UnitTests {
 				} else if parameters.keys.contains("partNumber") {
 					"<CopyPartResult><ETag>\"etag\"</ETag></CopyPartResult>"
 				} else if parameters.keys.contains("uploadId") {
-					S3MockResponse.completeMultipartUploadResult
+					S3MockResponse.completeMultipartUploadResult()
 				} else {
 					S3MockResponse.copyObjectResult
 				}

@@ -629,7 +629,10 @@ extension S3Client {
 enum S3MockResponse {
 	static let defaultObjectSize = 7
 	static let defaultLastModified = "2026-10-18T12:34:56.000Z"
-	static let completeMultipartUploadResult = "<CompleteMultipartUploadResult><ETag>\"etag\"</ETag></CompleteMultipartUploadResult>"
+	static func completeMultipartUploadResult(eTag: String? = "\"etag\"") -> String {
+		return "<CompleteMultipartUploadResult>\(eTag.map { "<ETag>\($0)</ETag>" } ?? "")</CompleteMultipartUploadResult>"
+	}
+
 	static let copyObjectResult = "<CopyObjectResult><ETag>\"etag\"</ETag></CopyObjectResult>"
 	static func deleteResult(errors: [(key: String, code: String?)]) -> String {
 		let entries = errors.map { error in

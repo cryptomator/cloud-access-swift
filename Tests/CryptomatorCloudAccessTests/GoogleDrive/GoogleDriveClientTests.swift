@@ -276,7 +276,7 @@ extension UnitTests {
 			let (sessionRequest, put) = try (#require(requests.requests.first), #require(requests.requests.last))
 			#expect(sessionRequest.httpMethod == "POST")
 			#expect(sessionRequest.url?.path == "/upload/drive/v3/files")
-			#expect(try URLProtocolMock.queryParameters(of: sessionRequest) == ["uploadType": "resumable", "supportsAllDrives": "true", "fields": "id,name,modifiedTime,size,mimeType"])
+			#expect(try URLProtocolMock.queryParameters(of: sessionRequest) == ["uploadType": "resumable", "supportsAllDrives": "true", "fields": "id,name,modifiedTime,size,headRevisionId,mimeType"])
 			#expect(sessionRequest.value(forHTTPHeaderField: "X-Upload-Content-Type") == "application/octet-stream")
 			#expect(sessionRequest.value(forHTTPHeaderField: "X-Upload-Content-Length") == "12")
 			#expect(try (["name": "file.txt", "parents": ["P"]] as NSDictionary) == (JSONSerialization.jsonObject(with: URLProtocolMock.body(of: sessionRequest)) as? NSDictionary))
@@ -580,6 +580,17 @@ enum GoogleDriveMockResponse {
 
 	static func folder(id: String, name: String) -> String {
 		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"application/vnd.google-apps.folder","modifiedTime":"\#(modifiedTime)"}"#
+	}
+
+	/// The response to the check of a folder after an upload or a folder creation.
+	static func folderCheck(isTrashed: Bool) -> String {
+		return #"{"trashed":\#(isTrashed)}"#
+	}
+
+	/// The response to the check of an item that was stored in a trashed folder, before its deletion.
+	static func storedItemCheck(parentID: String, revision: String?, isFolder: Bool = false) -> String {
+		let revisionMember = revision.map { #","headRevisionId":"\#($0)""# } ?? ""
+		return #"{"parents":["\#(parentID)"],"mimeType":"\#(isFolder ? "application/vnd.google-apps.folder" : "text/plain")"\#(revisionMember)}"#
 	}
 
 	static func shortcut(id: String, name: String, targetID: String, targetMimeType: String?) -> String {

@@ -866,7 +866,72 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.count == 1)
 		}
 
+		// MARK: - Cached Items in Listings
+
+		/// Another device moved the folder away and created a new one, whose items must not be reached through the old folder's rows.
+		@Test
+		func listingReplacesCachedFolderAndDropsItemsBelow() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFolder),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "5", name: "x")])),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "5", name: "x")),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.folderEntry(id: "4", name: "folder")])),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "9", name: "x")]), onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "9", name: "x"), onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/folder/x"))
+
+			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/folder/x"))
+
+			#expect(requests.requests.map(\.url?.path) == ["/2.0/folders/4/items", "/2.0/files/9"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file can be renamed after the listing, and a delete by its ID would then follow it.
+		@Test
+		func listingLeavesUncachedItemUncached() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot, onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFile(at: CloudPath("/file.txt")) }
+
+			#expect(requests.requests.map(\.url?.path) == ["/2.0/folders/0/items"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Late Responses
+
+		/// The listing's response names the file at the path that a delete freed and a new folder took, so it must not replace the folder's row.
+		@Test
+		func lateListingKeepsNewItemAtPath() async throws {
+			let tokenSource = HookedTokenSource()
+			let provider = try BoxCloudProvider(client: .mocked(tokenSource: tokenSource), maxPageSize: .max)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = downloadPreparation() + [
+				URLProtocolMock.handler(statusCode: 204),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot),
+				URLProtocolMock.handler(statusCode: 201, body: BoxMockResponse.folderEntry(id: "8", name: "file.txt")),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(statusCode: 204, onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+			tokenSource.setHook(atCall: 3) {
+				try await provider.deleteFile(at: CloudPath("/file.txt"))
+				try await provider.createFolder(at: CloudPath("/file.txt"))
+			}
+
+			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			try await provider.deleteFolder(at: CloudPath("/file.txt"))
+
+			#expect(requests.requests.map(\.url?.path) == ["/2.0/folders/8"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
 
 		/// A lookup that returns after a rename and a new item at the name would cache the renamed item at the name, so its result is refused and the path resolves to the new item's row.
 		@Test

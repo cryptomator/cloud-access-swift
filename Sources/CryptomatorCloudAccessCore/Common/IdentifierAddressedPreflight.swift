@@ -9,11 +9,11 @@
 import Foundation
 
 /**
- Resolves the paths of a provider that addresses its items by identifiers, and decides whether a mutation may proceed, before the provider sends its request. It also commits a move or a delete to the cache once its request returns or fails, and drops the cached item of an upload that was refused because the file isn't the expected version.
+ Resolves the paths of a provider that addresses its items by identifiers, and decides whether a mutation may proceed, before the provider sends its request. It also commits a move or a delete to the cache once its request returns or fails. It drops the cached item of an upload that was refused because the file isn't the expected version. If a request fails that may have stored an item in a trashed folder, it drops the cached folders on the path.
 
  A target is judged by a fresh lookup in the parent folder that the write goes to, not by the item that the cache holds at its path, because another client may have moved, renamed, trashed or replaced that item. The only exception is an upload's `fastPath`, which must confirm the cached item with a request. Each method returns the items that it judged, so that the request names exactly them.
 
- It checks for cancellation before every lookup that it sends, and each `prepare…` and `resolveSource` method checks once more before it returns. `commitMove` and `commitDelete` don't check, because the request is the commit point, and neither does `performUpload`, because `prepareUpload` and the transfer do.
+ It checks for cancellation before every lookup that it sends, and each `prepare…` and `resolveSource` method checks once more before it returns. `commitMove` and `commitDelete` don't check, because the request is the commit point, and neither do `performUpload` and `uncachingFoldersOnFailure`, because the `prepare…` methods and the transfer do.
  */
 struct IdentifierAddressedPreflight<Item: IdentifierCacheItem> {
 	/// The items that a move names: the source, the folder that it was found in and the folder that it moves into, with the mark taken before they were resolved.
@@ -171,6 +171,26 @@ struct IdentifierAddressedPreflight<Item: IdentifierCacheItem> {
 			if mode.expectedVersion != nil {
 				commitAfterFailedRequest(operation: "performUpload(to: \(cloudPath.path))") {
 					try cache.invalidatePath(cloudPath)
+				}
+			}
+			throw error
+		}
+	}
+
+	/**
+	 Runs the requests that store an item in the folder at the path.
+
+	 If they fail, the folder can be in the trash, and the item can exist although its response was lost. A cached identifier would still lead a later operation to both, so this drops the rows of the folder and of all folders that contain it, and the next use of the path looks every level up. The error is rethrown unchanged, and a failed write of the cache is only logged.
+
+	 - Parameter isHarmless: Whether the error proves that nothing was stored, so that the rows can stay.
+	 */
+	func uncachingFoldersOnFailure<Result>(along folderPath: CloudPath, unless isHarmless: (Error) -> Bool = { _ in false }, _ requests: () async throws -> Result) async throws -> Result {
+		do {
+			return try await requests()
+		} catch {
+			if !isHarmless(error) {
+				commitAfterFailedRequest(operation: "uncachingFoldersOnFailure(along: \(folderPath.path))") {
+					try cache.invalidateFolders(along: folderPath)
 				}
 			}
 			throw error

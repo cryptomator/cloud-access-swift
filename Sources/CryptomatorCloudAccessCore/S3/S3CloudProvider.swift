@@ -9,6 +9,26 @@
 import Foundation
 
 public final class S3CloudProvider: CloudProvider, CommitPointMoving {
+	/// What the start of a folder's recursive listing shows. S3 has no folders, so an upload compares it before and after its transfer to notice that the folder was deleted in between.
+	private struct FolderTrace {
+		/// Whether the folder has a marker object. It sorts first, so the start of the listing shows it.
+		let hasMarker: Bool
+		/// Whether the folder holds a key other than its marker and the uploaded one. A further page counts as one.
+		let hasOtherKey: Bool
+		/// Whether the listing shows any key of the folder, the uploaded one included.
+		let showsKey: Bool
+		/// The ETag of the object at the uploaded key, or `nil` if the listing doesn't show the key or names no ETag.
+		let uploadedETag: String?
+
+		init(_ listing: S3ListObjectsResult, prefix: String, uploadedKey: String) {
+			let keys = listing.contents.map(\.key)
+			self.hasMarker = keys.contains { $0.utf8.elementsEqual(prefix.utf8) }
+			self.hasOtherKey = listing.nextContinuationToken != nil || keys.contains { !$0.utf8.elementsEqual(prefix.utf8) && !$0.utf8.elementsEqual(uploadedKey.utf8) }
+			self.showsKey = !keys.isEmpty
+			self.uploadedETag = listing.contents.first { $0.key.utf8.elementsEqual(uploadedKey.utf8) }?.eTag
+		}
+	}
+
 	private let client: S3Client
 	private let copyUtility: S3CopyTaskUtility
 	private let maxPageSize: Int
@@ -132,6 +152,12 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 	 A file of more than 4768 MiB is uploaded as a multipart upload, whose part tasks aren't passed to `onTaskCreation`.
 
 	 With `.replaceVersion`, S3 checks the version when it stores the file, for a multipart upload once all parts are sent. This works on the ordinary endpoints of AWS (`s3.amazonaws.com` and `s3.<region>.amazonaws.com`, also with `dualstack` and in China with `.com.cn`), Cloudflare R2, Scaleway and OVHcloud (`s3.<region>.io.cloud.ovh.net`). On any other host, e.g., a FIPS or accelerate endpoint of AWS, files have no version, and the upload throws `itemAlreadyExists` without sending a request.
+
+	 With any other mode and below the root, the parent folder is listed before and after the transfer, because S3 accepts a file in a folder that is deleted in between. If the folder is gone afterwards, the upload throws `CloudProviderError.parentFolderDoesNotExist`. If the check after the transfer fails, the upload throws its error and leaves the file.
+
+	 If the folder had a marker object, as the folders that `createFolder` creates have, the upload then tries to delete the uploaded file. It leaves the file if another client replaced it meanwhile. It also leaves the file next to other files, because it can have replaced one that another client created there.
+
+	 A folder without a marker object counts as gone once its other files are gone. The upload then throws the same error but leaves its file, because another client may have deleted just the other files. If the uploaded file replaces the only file of such a folder, the deletion goes unnoticed.
 	 */
 	@concurrent
 	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
@@ -145,11 +171,12 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 			let key = getKey(for: cloudPath)
 			let phases = Progress.phases(of: progress, 999)
 			let expectedETag = mode.expectedVersion?.value
-			try await checkUploadTarget(at: cloudPath, mode: mode)
+			let folderTrace = try await checkUploadTarget(at: cloudPath, mode: mode)
 			try Task.checkCancellation()
 			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode)) precondition done, uploading file…")
+			let eTag: String?
 			do {
-				if let partSize {
+				eTag = if let partSize {
 					try await uploadLargeFile(from: localFile, key: key, partSize: partSize, ifMatch: expectedETag, progress: phases[0])
 				} else {
 					try await client.upload(key: key, fromFile: localFile.url, contentType: S3CloudProvider.fileContentType, ifMatch: expectedETag, progress: phases[0], onTaskCreation: onTaskCreation)
@@ -158,9 +185,12 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 				throw CloudProviderError.itemAlreadyExists
 			}
 			CloudAccessDDLogDebug("S3CloudProvider: uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode)) finished, fetching metadata…")
-			// The upload committed with its PUT or its completion, so the metadata is fetched even if the task is cancelled meanwhile.
+			// The upload committed with its PUT or its completion, so its folder is checked and the metadata is fetched even if the task is cancelled meanwhile.
 			let metadata = try await withoutCancellation {
-				try await self.getItemMetadata(at: cloudPath)
+				if let folderTrace {
+					try await self.checkFolder(ofUploadedFileAt: cloudPath, eTag: eTag, since: folderTrace)
+				}
+				return try await self.getItemMetadata(at: cloudPath)
 			}
 			phases.completeTransfer()
 			return metadata.replacingVersion(with: nil)
@@ -337,8 +367,8 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 
 	// - MARK: Upload
 
-	/// Checks that the mode allows an upload to the path and, if no item is there, that the parent folder exists. A version is refused without a request if the host can't check it when it stores the upload.
-	private func checkUploadTarget(at cloudPath: CloudPath, mode: CloudUploadMode) async throws {
+	/// Checks that the mode allows an upload to the path and, unless it names a version, that the parent folder exists. A version is refused without a request if the host can't check it when it stores the upload. Returns the trace of the parent folder, or `nil` for the root and for a version, after whose upload the folder isn't checked.
+	private func checkUploadTarget(at cloudPath: CloudPath, mode: CloudUploadMode) async throws -> FolderTrace? {
 		guard mode.expectedVersion == nil || client.endpoint.supportsConditionalWrites else {
 			throw CloudProviderError.itemAlreadyExists
 		}
@@ -346,7 +376,52 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 			try await mode.checkTarget(getItemMetadata(at: cloudPath))
 		} catch CloudProviderError.itemNotFound {
 			try mode.checkTarget(nil)
-			try await assertParentFolderExists(for: cloudPath)
+		}
+		guard mode.expectedVersion == nil, cloudPath.deletingLastPathComponent() != .root else {
+			return nil
+		}
+		let folderTrace = try await folderTrace(forUploadTo: cloudPath)
+		guard folderTrace.showsKey || folderTrace.hasOtherKey else {
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+		return folderTrace
+	}
+
+	/// Two keys are enough, because the marker sorts first and the uploaded key takes only one place.
+	private func folderTrace(forUploadTo cloudPath: CloudPath) async throws -> FolderTrace {
+		try Task.checkCancellation()
+		let prefix = getPrefix(for: cloudPath.deletingLastPathComponent())
+		let listing = try await listObjects(withPrefix: prefix, recursive: true, pageToken: nil, maxKeys: 2)
+		return FolderTrace(listing, prefix: prefix, uploadedKey: getKey(for: cloudPath))
+	}
+
+	/**
+	 Checks after an upload that its folder wasn't deleted since the trace was taken, and otherwise throws `CloudProviderError.parentFolderDoesNotExist`.
+
+	 The uploaded file is deleted only if the folder's marker is gone and one listing shows nothing in the folder but the object with the ETag of the upload. Another ETag means that another client has replaced the file, e.g., while the app was suspended after the transfer. Next to other keys, the file stays in either mode. S3 stores a `.createOnly` upload without a condition, too, so the upload can have replaced the file of another client that created the folder again without a marker.
+
+	 A folder without a marker whose other keys are gone can be healthy. Without the uploaded key it would no longer exist, so every retry would fail. If such a folder held no other key before, no listing could tell whether it was deleted, so it isn't listed.
+	 */
+	private func checkFolder(ofUploadedFileAt cloudPath: CloudPath, eTag: String?, since earlierTrace: FolderTrace) async throws {
+		guard earlierTrace.hasMarker || earlierTrace.hasOtherKey else {
+			return
+		}
+		let trace = try await folderTrace(forUploadTo: cloudPath)
+		guard earlierTrace.hasMarker ? !trace.hasMarker : !trace.hasOtherKey else {
+			return
+		}
+		if earlierTrace.hasMarker, !trace.hasOtherKey, let eTag, trace.uploadedETag == eTag {
+			await deleteUploadedFile(at: cloudPath)
+		} else {
+			CloudAccessDDLogDebug("S3CloudProvider: checkFolder(ofUploadedFileAt: \(cloudPath.path)) deletes nothing, because the folder had no marker or holds something else than the unchanged upload")
+		}
+		throw CloudProviderError.parentFolderDoesNotExist
+	}
+
+	/// Deletes the file of an upload whose folder is gone. A failure is only logged, so that the upload reports the missing folder.
+	private func deleteUploadedFile(at cloudPath: CloudPath) async {
+		try? await perform("deleteUploadedFile(at: \(cloudPath.path))") {
+			_ = try await isDeletionRefused(client.deleteObject(key: getKey(for: cloudPath), isSentOnce: true))
 		}
 	}
 
@@ -376,10 +451,10 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		return (partSize + mebibyte - 1) / mebibyte * mebibyte
 	}
 
-	/// Uploads the file as a multipart upload, one part after the other, each from a temporary file, so that no part is held in memory. The progress counts bytes, so each part's share is its length.
-	private func uploadLargeFile(from localFile: LocalUploadFile, key: String, partSize: Int, ifMatch eTag: String?, progress: Progress?) async throws {
+	/// Uploads the file as a multipart upload, one part after the other, each from a temporary file, so that no part is held in memory. The progress counts bytes, so each part's share is its length. Returns the ETag of the object, or `nil` if S3 names none.
+	private func uploadLargeFile(from localFile: LocalUploadFile, key: String, partSize: Int, ifMatch eTag: String?, progress: Progress?) async throws -> String? {
 		progress?.totalUnitCount = localFile.size
-		try await client.multipartUpload(key: key, contentType: S3CloudProvider.fileContentType, ifMatch: eTag) { uploadID in
+		return try await client.multipartUpload(key: key, contentType: S3CloudProvider.fileContentType, ifMatch: eTag) { uploadID in
 			let chunks = try LocalFileChunks(localFile)
 			var parts = [S3CompletedPart]()
 			var offset: Int64 = 0

@@ -119,7 +119,6 @@ extension UnitTests {
 			#expect(receipt.dirId == Data("dir1-id".utf8))
 			#expect(receipt.targetAncestors.isEmpty)
 			#expect(provider.files[targetDirFile] == Data("dir1-id".utf8))
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == Data("dir1-id".utf8))
 		}
 
 		/// `Directory 3 (Long)` has a shortened name, and so has the target, whose parent `Directory 1` lies in the root.
@@ -242,14 +241,33 @@ extension UnitTests {
 			await #expect(throws: CryptorMockError.notMocked) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory"), to: CloudPath("/Directory 1")) }
 		}
 
-		/// A stale cached dir ID of the source doesn't reach the target, which gets the one its dir file holds.
+		/// The dir IDs cached for both paths can be stale, so the next use of the target reads its dir file.
 		@Test(arguments: VaultTestFormat.allCases)
-		func hookedMoveCachesDirIdReadFromSource(format: VaultTestFormat) async throws {
+		func hookedMoveDropsCachedDirIds(format: VaultTestFormat) async throws {
 			let fixture = try format.makeCommittingFixture()
 			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("stale-id".utf8))
+			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 2"), dirId: Data("stale-id".utf8))
 			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"), onCommit: ReceiptRecorder().onCommit)
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == Data("dir1-id".utf8))
+			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
+		}
+
+		/// Another device replaced `Directory 1` with a folder that also holds a `Directory 2`, which the person hasn't seen yet.
+		@Test(arguments: VaultTestFormat.allCases)
+		func hookedMoveOutOfReplacedFolderChangesNothing(format: VaultTestFormat) async throws {
+			let provider = format.makeNestedProvider(references: ["\(VaultTestFormat.directory1)/dir2": "dir2-id", "\(VaultTestFormat.directory3)/dir2": "dir4-id"])
+			let fixture = try format.makeCommittingFixture(provider: provider)
+			_ = try await fixture.decorator.fetchItemMetadata(at: CloudPath("/Directory 1/Directory 2"))
+			let dirFilePath = CloudPath(format.dirFilePath("dir1", in: root))
+			try await provider.deleteFile(at: dirFilePath)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir3-id"), to: dirFilePath, mode: .createOnly)
+			_ = try await fixture.decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let recorder = ReceiptRecorder()
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1/Directory 2"), to: CloudPath("/Directory 2"), onCommit: recorder.onCommit) }
+
+			#expect(recorder.recorded.isEmpty)
+			#expect(provider.moved.isEmpty)
 		}
 
 		/// `Directory 3 (Long)` is a folder whose `.c9s` holds `dir.c9r`, and a file move of it would copy that reference.
@@ -610,19 +628,6 @@ extension UnitTests {
 			#expect(result == .resolved)
 			released.fulfill()
 			try await cancellingValue(of: creation)
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1/Directory 4 (Long)")) == nil)
-		}
-
-		/// A move into the leftover whose cleanup resolves right before the move's first change caches no path below the leftover.
-		@Test(arguments: VaultTestFormat.allCases)
-		func moveIntoLeftoverRacingCleanupCachesNothing(format: VaultTestFormat) async throws {
-			let (fixture, receipt) = try await moveWithReceipt(format: format)
-			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("dir1-id".utf8))
-			let decorator = fixture.decorator
-			try await decorator.moveFolder(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/Directory 1/Directory 4 (Long)")) { _ in
-				let result = try await decorator.cleanupMoveSource(receipt)
-				#expect(result == .resolved)
-			}
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1/Directory 4 (Long)")) == nil)
 		}
 

@@ -110,11 +110,11 @@ extension UnitTests {
 
 		/// S3 sends whitespace before the XML declaration to keep the connection of a long-running copy alive.
 		@Test
-		func whitespacePrefixedDocumentsParse() {
+		func whitespacePrefixedDocumentsParse() throws {
 			let completeResult = Data("   \n<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><ETag>\"etag-3\"</ETag></CompleteMultipartUploadResult>".utf8)
 			let error = Data("   \n<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code></Error>".utf8)
 
-			#expect(throws: Never.self) { try S3XML.validateCompleteMultipartUploadResult(completeResult) }
+			#expect(try S3XML.completeMultipartUploadETag(in: completeResult) == "\"etag-3\"")
 			#expect(S3Error(errorDocument: error, statusCode: 200)?.code == "InternalError")
 		}
 

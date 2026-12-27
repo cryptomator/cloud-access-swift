@@ -16,6 +16,11 @@ extension DirectoryIdCache {
 	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data) throws {
 		try addOrUpdate(cleartextPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration())
 	}
+
+	@discardableResult
+	func addOrUpdate(_ cleartextPath: CloudPath, dirId: Data, unlessInvalidatedSince generation: Int) throws -> Bool {
+		return try addOrUpdate(cleartextPath, dirId: dirId, confirmingMarksUpTo: latestMarkNumber(), unlessInvalidatedSince: generation) != nil
+	}
 }
 
 /// An invalidation that a lookup of `/old` can race while its read, which returns the dir ID `moved`, is held. `dirId` runs it as a cleanup does, and `path` as a move of `/old` does.
@@ -33,6 +38,40 @@ enum RacingInvalidation: CaseIterable, CustomTestStringConvertible {
 			try cache.invalidate(dirId: Data("moved".utf8))
 		case .path:
 			try cache.invalidate(CloudPath("/old"))
+		}
+	}
+}
+
+/// The dir files of a vault by cleartext path, which another device can change. It records the paths whose dir files were read.
+private final class DirFiles: Sendable {
+	private let state: OSAllocatedUnfairLock<(results: [String: Result<DirIdReadResult, any Error>], reads: [String])>
+
+	init(_ dirIds: [String: String]) {
+		self.state = OSAllocatedUnfairLock(initialState: (dirIds.mapValues { .success(.directory(Data($0.utf8))) }, []))
+	}
+
+	func set(_ path: String, to dirId: String) {
+		set(path, to: .success(.directory(Data(dirId.utf8))))
+	}
+
+	func set(_ path: String, to result: Result<DirIdReadResult, any Error>) {
+		state.withLock { $0.results[path] = result }
+	}
+
+	var read: DirectoryIdCache.DirIdReader {
+		return { [self] cleartextPath, _ in
+			try state.withLock { state in
+				state.reads.append(cleartextPath.path)
+				return try state.results[cleartextPath.path]?.get() ?? { throw CloudProviderError.itemNotFound }()
+			}
+		}
+	}
+
+	/// Returns the paths read since the last call.
+	func takeReads() -> [String] {
+		return state.withLock { state in
+			defer { state.reads = [] }
+			return state.reads
 		}
 	}
 }
@@ -551,6 +590,460 @@ extension UnitTests {
 			}
 			#expect(try cache.get(CloudPath("/one")) == nil)
 			#expect(try cache.get(CloudPath("/one/sub")) == nil)
+		}
+
+		// MARK: - Marks
+
+		/// The rows below an unchanged folder stay, so only the marked folder is read, and only once.
+		@Test
+		func markedSubfolderIsReadOnceMore() async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B", "/a/b/c": "C"])
+			try await seed(["/a/b/c"], from: dirFiles)
+
+			try cache.markSubfolders(of: .root)
+
+			#expect(try await get("/a/b/c", from: dirFiles) == "C")
+			#expect(dirFiles.takeReads() == ["/a"])
+			#expect(try await get("/a/b/c", from: dirFiles) == "C")
+			#expect(dirFiles.takeReads() == [])
+		}
+
+		/// A name that starts with a combining mark forms one `Character` with the slash before it.
+		@Test(arguments: ["/a", "/\u{DC}bung"])
+		func markSubfoldersMarksOnlyDirectSubfolders(parentPath: String) async throws {
+			let paths = ["", "/b", "/b/c", "/\u{301}b", "/\u{301}b/c", "b", "0"].map { parentPath + $0 } + ["/d", "/d/b"]
+			let dirFiles = DirFiles(Dictionary(uniqueKeysWithValues: paths.map { ($0, $0) }))
+			try await seed(paths, from: dirFiles)
+
+			try cache.markSubfolders(of: CloudPath(parentPath))
+
+			for path in paths {
+				_ = try await get(path, from: dirFiles)
+			}
+			#expect(dirFiles.takeReads() == ["\(parentPath)/b", "\(parentPath)/\u{301}b"])
+		}
+
+		@Test(arguments: [("/U\u{308}bung", "/\u{DC}bung"), ("/\u{DC}bung", "/U\u{308}bung")])
+		func markSubfoldersFindsCanonicallyEquivalentSpelling(cachedSpelling: String, listedSpelling: String) async throws {
+			let dirFiles = DirFiles([cachedSpelling: "A", "\(cachedSpelling)/b": "B"])
+			try await seed(["\(cachedSpelling)/b"], from: dirFiles)
+
+			try cache.markSubfolders(of: CloudPath(listedSpelling))
+
+			_ = try await get("\(cachedSpelling)/b", from: dirFiles)
+			#expect(dirFiles.takeReads() == ["\(cachedSpelling)/b"])
+		}
+
+		@Test
+		func markFolderMarksOnlyThatFolder() async throws {
+			let paths = ["/a", "/a/b", "/c"]
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B", "/c": "C"])
+			try await seed(paths, from: dirFiles)
+
+			try cache.markFolder(CloudPath("/a"))
+
+			for path in paths {
+				_ = try await get(path, from: dirFiles)
+			}
+			#expect(dirFiles.takeReads() == ["/a"])
+		}
+
+		@Test
+		func markFolderIgnoresRoot() async throws {
+			let dirFiles = DirFiles(["/a": "A"])
+			try await seed(["/a"], from: dirFiles)
+
+			try cache.markFolder(.root)
+
+			#expect(try await cache.get(.root, onMiss: dirFiles.read) == .directory(Data()))
+			#expect(try await get("/a", from: dirFiles) == "A")
+			#expect(dirFiles.takeReads() == [])
+		}
+
+		/// The unmarked rows of `/a/b` and `/a/b/c` lie below the directory that `/a` named before it was replaced.
+		@Test
+		func replacedAncestorIsReadBeforeUnmarkedFoldersBelowIt() async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B", "/a/b/c": "C"])
+			try await seed(["/a/b/c"], from: dirFiles)
+			dirFiles.set("/a", to: "A2")
+			dirFiles.set("/a/b", to: "B2")
+			dirFiles.set("/a/b/c", to: "C2")
+
+			try cache.markSubfolders(of: .root)
+
+			#expect(try await get("/a/b/c", from: dirFiles) == "C2")
+			#expect(dirFiles.takeReads() == ["/a", "/a/b", "/a/b/c"])
+			#expect(try await get("/a/b/c", from: dirFiles) == "C2")
+			#expect(dirFiles.takeReads() == [])
+		}
+
+		/// A listing of `/a` arrives while a lookup of `/a/b` reads the dir file of `/a`, so the lookup has to read that of `/a/b`, too. A lookup that refuses a replaced folder compares with the dir ID that was cached when it began.
+		@Test(arguments: [false, true])
+		func listingDuringReadOfAncestorMarksFolderForSameLookup(refusingReplaced: Bool) async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a/b", to: "B2")
+			try cache.markSubfolders(of: .root)
+
+			let result = await Result {
+				try await cache.get(CloudPath("/a/b"), refusingReplaced: refusingReplaced, onMiss: { cleartextPath, parentDirId in
+					if cleartextPath.path == "/a" {
+						try cache.markSubfolders(of: cleartextPath)
+					}
+					return try await dirFiles.read(cleartextPath, parentDirId)
+				})
+			}
+
+			if refusingReplaced {
+				#expect(throws: CloudProviderError.itemNotFound) { try result.get() }
+			} else {
+				#expect(try result.get() == .directory(Data("B2".utf8)))
+			}
+			#expect(dirFiles.takeReads() == ["/a", "/a/b"])
+		}
+
+		/// Another device can replace a folder as soon as this one wrote its dir file, before the creation caches it. A listing before the creation can't have shown that.
+		@Test(arguments: [false, true])
+		func createdFolderIsReadOnlyAfterListingDuringCreation(isListedDuringCreation: Bool) async throws {
+			let dirFiles = DirFiles(["/a": "A2"])
+			try cache.markSubfolders(of: .root)
+			let markBeforeCreation = cache.latestMarkNumber()
+			if isListedDuringCreation {
+				try cache.markSubfolders(of: .root)
+			}
+
+			try cache.addOrUpdate(CloudPath("/a"), dirId: Data("A".utf8), confirmingMarksUpTo: markBeforeCreation, unlessInvalidatedSince: cache.invalidationGeneration())
+
+			#expect(try await get("/a", from: dirFiles) == (isListedDuringCreation ? "A2" : "A"))
+			#expect(dirFiles.takeReads() == (isListedDuringCreation ? ["/a"] : []))
+		}
+
+		/// The folder is gone, or a file took its place.
+		@Test(arguments: [false, true])
+		func markedFolderThatIsGoneIsDroppedWithDescendants(isFile: Bool) async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a", to: isFile ? .success(.confirmedFile) : .failure(CloudProviderError.itemNotFound))
+			try cache.markSubfolders(of: .root)
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await cache.get(CloudPath("/a/b"), onMiss: dirFiles.read) }
+
+			#expect(dirFiles.takeReads() == ["/a"])
+			#expect(try cache.get(CloudPath("/a")) == nil)
+			#expect(try cache.get(CloudPath("/a/b")) == nil)
+		}
+
+		/// A lookup reads the dir file of `/a/b` in the old `/a`. Another one finds `/a` gone before the other device creates it again, so the first one may not cache what it read below the new `/a`.
+		@Test
+		func lookupBelowFolderThatWasGoneMeanwhileReadsAgain() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a"], from: dirFiles)
+			let isFirstRead = OSAllocatedUnfairLock(initialState: true)
+
+			let result = try await cache.get(CloudPath("/a/b"), onMiss: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				if isFirstRead.withLock({ isFirst in
+					defer { isFirst = false }
+					return isFirst
+				}) {
+					dirFiles.set("/a", to: .failure(CloudProviderError.itemNotFound))
+					try cache.markSubfolders(of: .root)
+					await #expect(throws: CloudProviderError.itemNotFound) { try await cache.get(CloudPath("/a"), onMiss: dirFiles.read) }
+					dirFiles.set("/a", to: "A2")
+					dirFiles.set("/a/b", to: "B2")
+				}
+				return result
+			})
+
+			#expect(result == .directory(Data("B2".utf8)))
+			#expect(try cache.get(CloudPath("/a/b")) == Data("B2".utf8))
+		}
+
+		/// Such a path would lead back into the directory of the root or of an ancestor, e.g., while another device is still writing the dir file. The mark stays, so the next use reads again.
+		@Test(arguments: ["", "A"], [false, true])
+		func dirIdRepeatingContainingOneIsRefused(repeatedDirId: String, isCached: Bool) async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			if isCached {
+				try await seed(["/a/b"], from: dirFiles)
+				try cache.markSubfolders(of: CloudPath("/a"))
+			}
+			dirFiles.set("/a/b", to: repeatedDirId)
+
+			await #expect(throws: VaultFormatError.invalidDirectoryReference) { try await cache.get(CloudPath("/a/b"), onMiss: dirFiles.read) }
+
+			dirFiles.set("/a/b", to: "B2")
+			#expect(try await get("/a/b", from: dirFiles) == "B2")
+		}
+
+		/// `itemTypeMismatch` can mean that another device is creating the folder again, so it says nothing about the folder.
+		@Test(arguments: [CloudProviderError.itemTypeMismatch, .noInternetConnection])
+		func markStaysAfterOtherError(error: CloudProviderError) async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a", to: .failure(error))
+			try cache.markSubfolders(of: .root)
+
+			await #expect(throws: error) { try await cache.get(CloudPath("/a/b"), onMiss: dirFiles.read) }
+			#expect(try cache.get(CloudPath("/a/b")) == Data("B".utf8))
+			dirFiles.set("/a", to: "A")
+			_ = dirFiles.takeReads()
+
+			#expect(try await get("/a/b", from: dirFiles) == "B")
+			#expect(dirFiles.takeReads() == ["/a"])
+		}
+
+		/// The dir file can have been read before the listing's page was made, so the read confirms nothing that the listing marked, whatever it returned. A listing of another folder doesn't matter.
+		@Test(arguments: ["A", "A2"], ["/", "/a"])
+		func listingDuringReadLeavesItsSubfoldersMarked(readDirId: String, listedPath: String) async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A"])
+			try await seed(["/a"], from: dirFiles)
+			dirFiles.set("/a", to: readDirId)
+			try cache.markSubfolders(of: .root)
+
+			_ = try await cache.get(CloudPath("/a"), onMiss: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				try cache.markSubfolders(of: CloudPath(listedPath))
+				return result
+			})
+			_ = dirFiles.takeReads()
+
+			#expect(try await get("/a", from: dirFiles) == readDirId)
+			#expect(dirFiles.takeReads() == (listedPath == "/" ? ["/a"] : []))
+		}
+
+		/// The folder has no row that the listing could mark. The dir file can have been read before the folder was replaced, or through an item ID that only the listing refreshed.
+		@Test
+		func listingDuringReadOfUncachedFolderLeavesItMarked() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A"])
+
+			let result = try await cache.get(CloudPath("/a"), onMiss: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				dirFiles.set("/a", to: "A2")
+				try cache.markSubfolders(of: .root)
+				return result
+			})
+
+			#expect(result == .directory(Data("A".utf8)))
+			#expect(try await get("/a", from: dirFiles) == "A2")
+			_ = dirFiles.takeReads()
+			#expect(try await get("/a", from: dirFiles) == "A2")
+			#expect(dirFiles.takeReads() == [])
+		}
+
+		/// Two lookups read the dir file. The slower one reads that of a replacement, which the other device then moves away again. The faster one confirms the original folder after a second listing, so its read is the newer one.
+		@Test
+		func slowerLookupDoesNotOverrideLaterConfirmation() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A"])
+			try await seed(["/a"], from: dirFiles)
+			dirFiles.set("/a", to: "A2")
+			try cache.markSubfolders(of: .root)
+
+			_ = try await cache.get(CloudPath("/a"), onMiss: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				dirFiles.set("/a", to: "A")
+				try cache.markSubfolders(of: .root)
+				_ = try await cache.get(cleartextPath, onMiss: dirFiles.read)
+				return result
+			})
+
+			#expect(try await get("/a", from: dirFiles) == "A")
+		}
+
+		/// Two lookups read the dir file. The faster one confirms the folder, then the folder is replaced and its parent listed, and then the slower one saves the dir ID that it read before. The folder stays marked, also if the listing's mark is the first since the slower lookup began.
+		@Test(arguments: [false, true])
+		func slowerLookupDoesNotConfirmLaterMark(isCached: Bool) async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A"])
+			if isCached {
+				try await seed(["/a"], from: dirFiles)
+				try cache.markSubfolders(of: .root)
+			}
+
+			let slowerResult = try await cache.get(CloudPath("/a"), onMiss: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				_ = try await cache.get(cleartextPath, onMiss: dirFiles.read)
+				dirFiles.set("/a", to: "A2")
+				try cache.markSubfolders(of: .root)
+				return result
+			})
+
+			#expect(slowerResult == .directory(Data("A".utf8)))
+			#expect(try await get("/a", from: dirFiles) == "A2")
+		}
+
+		/// The cache is corrected although the lookup is refused, so the next one goes to the new folder.
+		@Test(arguments: ["/a", "/a/b"])
+		func refusingLookupThrowsForReplacedFolderAndAncestor(path: String) async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a", to: "A2")
+			dirFiles.set("/a/b", to: "B2")
+			try cache.markSubfolders(of: .root)
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await cache.get(CloudPath(path), refusingReplaced: true, onMiss: dirFiles.read) }
+
+			#expect(dirFiles.takeReads() == ["/a"])
+			#expect(try cache.get(CloudPath("/a")) == Data("A2".utf8))
+			#expect(try await cache.get(CloudPath(path), refusingReplaced: true, onMiss: dirFiles.read) == .directory(Data((path == "/a" ? "A2" : "B2").utf8)))
+		}
+
+		/// Another lookup corrects the row while this one reads, so the row no longer differs from what this one read.
+		@Test
+		func refusingLookupThrowsIfAnotherLookupCorrectedFolder() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A"])
+			try await seed(["/a"], from: dirFiles)
+			dirFiles.set("/a", to: "A2")
+			try cache.markSubfolders(of: .root)
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await cache.get(CloudPath("/a"), refusingReplaced: true, onMiss: { cleartextPath, parentDirId in
+					_ = try await cache.get(cleartextPath, onMiss: dirFiles.read)
+					return try await dirFiles.read(cleartextPath, parentDirId)
+				})
+			}
+		}
+
+		/// Another lookup corrects the ancestor while this one reads the folder below it. The next attempt finds the ancestor unmarked and doesn't read it.
+		@Test
+		func refusingLookupThrowsIfAnotherLookupCorrectedAncestorBetweenAttempts() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			try cache.markSubfolders(of: CloudPath("/a"))
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await cache.get(CloudPath("/a/b"), refusingReplaced: true, onMiss: { cleartextPath, parentDirId in
+					let result = try await dirFiles.read(cleartextPath, parentDirId)
+					dirFiles.set("/a", to: "A2")
+					try cache.markSubfolders(of: .root)
+					_ = try await cache.get(CloudPath("/a"), onMiss: dirFiles.read)
+					return result
+				})
+			}
+			#expect(dirFiles.takeReads() == ["/a/b", "/a"])
+		}
+
+		@Test
+		func refusingLookupAcceptsUncachedFolder() async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a"], from: dirFiles)
+
+			#expect(try await cache.get(CloudPath("/a/b"), refusingReplaced: true, onMiss: dirFiles.read) == .directory(Data("B".utf8)))
+		}
+
+		/// An invalidation elsewhere refuses the write of each attempt. The last one uses no cached row, because no write would tell it that a row changed since it was read.
+		@Test
+		func lastAttemptReadsEveryLevelAndDropsDifferingRow() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a/b", to: "B2")
+			try cache.markSubfolders(of: .root)
+
+			let result = try await cache.get(CloudPath("/a/b"), onMiss: { cleartextPath, parentDirId in
+				try cache.invalidate(CloudPath("/elsewhere"))
+				return try await dirFiles.read(cleartextPath, parentDirId)
+			})
+
+			#expect(result == .directory(Data("B2".utf8)))
+			#expect(dirFiles.takeReads() == ["/a", "/a", "/a", "/a/b"])
+			#expect(try cache.get(CloudPath("/a")) == Data("A".utf8))
+			#expect(try cache.get(CloudPath("/a/b")) == nil)
+		}
+
+		/// Every attempt compares with the dir IDs that were cached when the lookup began. The first two find `/a/b` unmarked and are refused at `/a`, so only the last one reads the dir file of `/a/b`.
+		@Test
+		func lastAttemptRefusesReplacedFolder() async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set("/a/b", to: "B2")
+			try cache.markSubfolders(of: .root)
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await cache.get(CloudPath("/a/b"), refusingReplaced: true, onMiss: { cleartextPath, parentDirId in
+					try cache.invalidate(CloudPath("/elsewhere"))
+					return try await dirFiles.read(cleartextPath, parentDirId)
+				})
+			}
+
+			#expect(dirFiles.takeReads() == ["/a", "/a", "/a", "/a/b"])
+		}
+
+		/// The verification can have read the dir file before the mark was set, like a lookup.
+		@Test(arguments: ["/a", "/a/b"])
+		func verifiedDirectoryKeepsMarkSetDuringRead(markedPath: String) async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+
+			_ = try await cache.verifiedDirectory(CloudPath("/a/b"), readDirId: { cleartextPath, parentDirId in
+				let result = try await dirFiles.read(cleartextPath, parentDirId)
+				if cleartextPath.path == markedPath {
+					try cache.markFolder(cleartextPath)
+				}
+				return result
+			}, treatingAsMissing: { _ in false })
+			_ = dirFiles.takeReads()
+
+			#expect(try await get("/a/b", from: dirFiles) == "B")
+			#expect(dirFiles.takeReads() == [markedPath])
+		}
+
+		@Test
+		func verifiedDirectoryConfirmsMarkedFolders() async throws {
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			try cache.markSubfolders(of: .root)
+			try cache.markSubfolders(of: CloudPath("/a"))
+
+			_ = try await cache.verifiedDirectory(CloudPath("/a/b"), readDirId: dirFiles.read, treatingAsMissing: { _ in false })
+			_ = dirFiles.takeReads()
+
+			#expect(try await get("/a/b", from: dirFiles) == "B")
+			#expect(dirFiles.takeReads() == [])
+		}
+
+		/// Another lookup can correct the row while the dir file is read, so the row no longer differs from what the read returns.
+		@Test(arguments: ["/a", "/a/b"], [false, true])
+		func verifiedDirectoryThrowsForReplacedMarkedFolder(replacedPath: String, isCorrectedDuringRead: Bool) async throws {
+			let cache: DirectoryIdCache = cache
+			let dirFiles = DirFiles(["/a": "A", "/a/b": "B"])
+			try await seed(["/a/b"], from: dirFiles)
+			dirFiles.set(replacedPath, to: "NEW")
+			try cache.markSubfolders(of: CloudPath(replacedPath).deletingLastPathComponent())
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await cache.verifiedDirectory(CloudPath("/a/b"), readDirId: { cleartextPath, parentDirId in
+					if isCorrectedDuringRead, cleartextPath.path == replacedPath {
+						_ = try await cache.get(cleartextPath, onMiss: dirFiles.read)
+					}
+					return try await dirFiles.read(cleartextPath, parentDirId)
+				}, treatingAsMissing: { _ in false })
+			}
+		}
+
+		// MARK: - Helpers
+
+		/// Looks the paths up, so that the cache holds them, and forgets the reads.
+		private func seed(_ paths: [String], from dirFiles: DirFiles) async throws {
+			for path in paths {
+				_ = try await get(path, from: dirFiles)
+			}
+			_ = dirFiles.takeReads()
+		}
+
+		private func get(_ path: String, from dirFiles: DirFiles) async throws -> String? {
+			guard case let .directory(dirId) = try await cache.get(CloudPath(path), onMiss: dirFiles.read) else {
+				return nil
+			}
+			return String(data: dirId, encoding: .utf8)
 		}
 	}
 }

@@ -58,9 +58,10 @@ public final class BoxCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemList(forFolderAt cloudPath: CloudPath, withPageToken pageToken: String?) async throws -> CloudItemList {
 		try Task.checkCancellation()
+		let changeMark = try identifierCache.changeMark()
 		let item = try await resolvePath(forItemAt: cloudPath)
 		try Task.checkCancellation()
-		return try await fetchItemList(for: item, pageToken: pageToken)
+		return try await fetchItemList(for: item, pageToken: pageToken, changeMark: changeMark)
 	}
 
 	@concurrent
@@ -160,16 +161,18 @@ public final class BoxCloudProvider: CloudProvider {
 		}
 	}
 
-	private func fetchItemList(for folderItem: BoxItem, pageToken: String?) async throws -> CloudItemList {
+	private func fetchItemList(for folderItem: BoxItem, pageToken: String?, changeMark: ChangeMark) async throws -> CloudItemList {
 		guard folderItem.effectiveItemType == .folder else {
 			throw CloudProviderError.itemTypeMismatch
 		}
 		return try await perform("fetchItemList(for: \(folderItem.identifier), pageToken: \(pageToken ?? "nil"))") {
+			let folderItems: BoxItems
 			do {
-				return try await convertToCloudItemList(client.folderItems(id: folderItem.identifier, marker: pageToken, limit: maxPageSize), at: folderItem.cloudPath)
+				folderItems = try await client.folderItems(id: folderItem.identifier, marker: pageToken, limit: maxPageSize)
 			} catch BoxError.apiError(statusCode: 400, _, _) where pageToken != nil {
 				throw CloudProviderError.pageTokenInvalid
 			}
+			return try convertToCloudItemList(folderItems, in: folderItem, changeMark: changeMark)
 		}
 	}
 
@@ -458,17 +461,24 @@ public final class BoxCloudProvider: CloudProvider {
 		return file
 	}
 
-	private func convertToCloudItemList(_ folderItems: BoxItems, at cloudPath: CloudPath) throws -> CloudItemList {
+	/// Converts a page of the folder's items and replaces the cached item at the path of a listed one, so that a later operation reaches the listed item. A path without a cached item stays uncached, so that an operation still looks its name up, because the item can be renamed after the listing.
+	private func convertToCloudItemList(_ folderItems: BoxItems, in folderItem: BoxItem, changeMark: ChangeMark) throws -> CloudItemList {
 		guard let entries = folderItems.entries else {
 			return CloudItemList(items: [])
 		}
+		let cloudPath = folderItem.cloudPath
 		let items = try entries.compactMap { entry -> CloudItemMetadata? in
 			let name = entry.name ?? ""
 			guard name.isSinglePathComponent else {
 				CloudAccessDDLogDebug("BoxCloudProvider: skipping item \(name) in \(cloudPath.path), because its name is no single path component")
 				return nil
 			}
-			return try convertToCloudItemMetadata(entry, at: cloudPath.appendingPathComponent(name))
+			let childPath = cloudPath.appendingPathComponent(name)
+			let metadata = try convertToCloudItemMetadata(entry, at: childPath)
+			if identifierCache.get(childPath) != nil {
+				try identifierCache.addOrUpdate(BoxItem(cloudPath: childPath, entry: entry), ifStillBelow: folderItem, unchangedSince: changeMark)
+			}
+			return metadata
 		}
 		return CloudItemList(items: items, nextPageToken: folderItems.nextMarker)
 	}

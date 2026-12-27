@@ -82,10 +82,11 @@ final class S3Client: Sendable {
 	/**
 	 An object that is gone (`NoSuchKey` or 404) counts as deleted, and any other error response refuses the deletion.
 
+	 - Parameter isSentOnce: Whether a transient failure ends the deletion instead of being retried after a delay, during which another client could change what a check found.
 	 - Throws: `CancellationError` only.
 	 */
-	func deleteObject(key: String) async throws -> S3DeletionOutcome {
-		let outcome = try await deletionOutcome(of: request(method: "DELETE", key: key)) { _ in .deleted }
+	func deleteObject(key: String, isSentOnce: Bool = false) async throws -> S3DeletionOutcome {
+		let outcome = try await deletionOutcome(of: request(method: "DELETE", key: key), isSentOnce: isSentOnce) { _ in .deleted }
 		if case let .refused(.request(error as S3Error)) = outcome, error.isObjectGone {
 			return .deleted
 		}
@@ -119,10 +120,10 @@ final class S3Client: Sendable {
 	}
 
 	/// Sends a deletion request and classifies how it ended: an error response refuses the deletion, and any other failure but cancellation leaves its outcome unknown.
-	private func deletionOutcome(of request: URLRequest, result: (Data) throws -> S3DeletionOutcome) async throws -> S3DeletionOutcome {
+	private func deletionOutcome(of request: URLRequest, isSentOnce: Bool = false, result: (Data) throws -> S3DeletionOutcome) async throws -> S3DeletionOutcome {
 		var answeredBefore = false
 		do {
-			return try await send(request, onRetry: { failure in
+			return try await send(request, isSentOnce: isSentOnce, onRetry: { failure in
 				if S3Client.isErrorResponse(failure) {
 					answeredBefore = true
 				}
@@ -163,11 +164,12 @@ final class S3Client: Sendable {
 		}
 	}
 
-	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart], ifMatch eTag: String?) async throws {
+	/// - Returns: The ETag of the object, or `nil` if S3 names none.
+	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart], ifMatch eTag: String?) async throws -> String? {
 		let body = S3XML.completeMultipartUploadBody(parts: parts)
 		let headers = uploadHeaders(contentType: "application/xml", ifMatch: eTag)
-		try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: headers, body: body)) { body in
-			try S3XML.validateCompleteMultipartUploadResult(body)
+		return try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: headers, body: body)) { body in
+			try S3XML.completeMultipartUploadETag(in: body)
 		}
 	}
 
@@ -182,13 +184,15 @@ final class S3Client: Sendable {
 
 	 - Parameter eTag: The ETag that the object at the key must still have when S3 completes the upload, or `nil` to replace any object.
 	 - Parameter uploadParts: Gets the upload ID and returns the uploaded parts. It must return or throw only after every part it started finished, because S3 may keep a part that completes after the abort.
+	 - Returns: The ETag of the object, or `nil` if S3 names none.
 	 */
-	func multipartUpload(key: String, contentType: String?, ifMatch eTag: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws {
+	@discardableResult
+	func multipartUpload(key: String, contentType: String?, ifMatch eTag: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws -> String? {
 		let uploadID = try await createMultipartUpload(key: key, contentType: contentType)
 		do {
 			let parts = try await uploadParts(uploadID)
 			try Task.checkCancellation()
-			try await withoutCancellation {
+			return try await withoutCancellation {
 				try await self.completeMultipartUpload(key: key, uploadID: uploadID, parts: parts, ifMatch: eTag)
 			}
 		} catch {
@@ -224,8 +228,10 @@ final class S3Client: Sendable {
 	}
 
 	/// - Parameter eTag: The ETag that the object at the key must still have when S3 stores the upload, or `nil` to replace any object.
+	/// - Returns: The ETag of the object, or `nil` if S3 names none.
+	@discardableResult
 	// swiftlint:disable:next function_parameter_count
-	func upload(key: String, fromFile fileURL: URL, contentType: String, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws {
+	func upload(key: String, fromFile fileURL: URL, contentType: String, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> String? {
 		let headers = uploadHeaders(contentType: contentType, ifMatch: eTag)
 		let url = signer.presignedURL(method: "PUT", url: endpoint.url(forKey: key), headers: headers, expiresIn: S3Client.presignedURLLifetime, date: currentDate())
 		var request = URLRequest(url: url)
@@ -236,6 +242,7 @@ final class S3Client: Sendable {
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			_ = try S3Client.successfulBody(of: outcome)
+			return (outcome.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
 		} catch {
 			HTTPClientSupport.logFailure(of: request, urlLogging: .redacted, with: error, label: S3Client.logLabel)
 			throw error
@@ -280,11 +287,12 @@ final class S3Client: Sendable {
 
 	 A cancelled task stops the request instead of retrying it, also during the wait before a retry. The first attempt is sent and a running attempt finishes either way.
 
+	 - Parameter isSentOnce: Whether no transient failure is retried. A request that failed because of the device's clock is still sent again.
 	 - Parameter onRetry: Gets called with each failure before the request is sent again, also before the resend with the server's clock.
 	 */
-	func send<Output>(_ request: URLRequest, onRetry: (Error) -> Void = { _ in /* Nothing observes the retries. */ }, result: (Data) throws -> Output) async throws -> Output {
+	func send<Output>(_ request: URLRequest, isSentOnce: Bool = false, onRetry: (Error) -> Void = { _ in /* Nothing observes the retries. */ }, result: (Data) throws -> Output) async throws -> Output {
 		let payloadHash = request.httpBody.map(S3Signer.sha256Hex) ?? S3Signer.emptyPayloadHash
-		var retryCount = 0
+		var retryCount = isSentOnce ? S3Client.maxRetryCount : 0
 		var hasCorrectedClockSkew = false
 		while true {
 			var signedRequest = request

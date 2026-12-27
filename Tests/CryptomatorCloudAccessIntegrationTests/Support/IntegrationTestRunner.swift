@@ -86,6 +86,17 @@ struct IntegrationTestContext: Sendable {
 		return try fixture.makeProvider()
 	}
 
+	/// A new provider of the backend that shares no cache with `provider`, also not the item IDs of the account's provider, like another device.
+	func makeProviderOfOtherDevice() async throws -> CloudProvider {
+		return try await fixture.makeProvider(over: backend.kind.makeProvider())
+	}
+
+	/// `makeProviderOfOtherDevice()` with a recorder of the calls that reach its own raw provider, which is how a test sees the ciphertext paths of a vault.
+	func makeRecordingProviderOfOtherDevice() async throws -> (provider: CloudProvider, recorder: PathRecordingProvider) {
+		let recorder = try await PathRecordingProvider(delegate: backend.kind.makeProvider())
+		return try (fixture.makeProvider(over: recorder), recorder)
+	}
+
 	/// A provider that lists at most 3 items per page.
 	func makeLimitedProvider() throws -> CloudProvider {
 		return try fixture.makeLimitedProvider()

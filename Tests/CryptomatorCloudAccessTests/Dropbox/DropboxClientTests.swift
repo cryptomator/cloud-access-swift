@@ -417,12 +417,13 @@ enum DropboxMockResponse {
 	static let serverModified = "2026-10-21T08:15:38Z"
 	static let rev = "0123456789abcdef"
 
-	static func file(name: String, size: Int = 7, tagged: Bool = true) -> String {
+	static func file(name: String, size: Int = 7, rev: String = rev, tagged: Bool = true) -> String {
 		return #"{\#(tagged ? #"".tag":"file","# : "")"name":"\#(name)","id":"id:\#(name)","size":\#(size),"server_modified":"\#(serverModified)","client_modified":"\#(serverModified)","rev":"\#(rev)"}"#
 	}
 
-	static func folder(name: String) -> String {
-		return #"{".tag":"folder","name":"\#(name)","id":"id:\#(name)"}"#
+	/// - Parameter id: The folder's ID, which defaults to one made from its name.
+	static func folder(name: String, id: String? = nil) -> String {
+		return #"{".tag":"folder","name":"\#(name)","id":"\#(id ?? "id:\(name)")"}"#
 	}
 
 	static func listing(_ entries: [String], cursor: String = "CURSOR", hasMore: Bool = false) -> String {

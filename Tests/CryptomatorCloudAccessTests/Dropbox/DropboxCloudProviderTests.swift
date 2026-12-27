@@ -648,7 +648,120 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		// MARK: - Folders Deleted During Uploads
+
+		/// Dropbox creates a folder again that is deleted during an upload. The new folder has another ID. Only the unchanged upload may be deleted, with the new folder if that holds nothing else, once and without a retry. With `.replace`, the upload stays next to other items, because it can have replaced another client's file. A failed deletion isn't thrown, so the last response shows whether the upload sent one more request.
+		@Test(arguments: [false, true])
+		func uploadChecksItsFolderAfterTransfer(isLarge: Bool) async throws {
+			let file = DropboxMockResponse.file(name: "file.txt")
+			let otherFile = DropboxMockResponse.file(name: "other.txt")
+			let newFolder = DropboxCloudProviderTests.folderLookup(id: "id:NEW")
+			let listing: ([String], Bool) -> MockResponse = { DropboxCloudProviderTests.response(to: "/2/files/list_folder", path: "id:NEW", body: DropboxMockResponse.listing($0, hasMore: $1)) }
+			let gone = DropboxMockResponse.error("path/not_found/..")
+			let lostConnection: MockResponse = { _ in throw URLError(.networkConnectionLost) }
+			let cases = [
+				FolderCheckCase(name: "same folder", responses: [DropboxCloudProviderTests.folderLookup(id: "id:OLD")], expectedError: nil),
+				FolderCheckCase(name: "folder that holds only the upload", responses: [newFolder, listing([file], false)], deletedPath: "id:NEW", expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "folder that holds another file", responses: [newFolder, listing([otherFile, file], false)], deletedPath: "id:file.txt", keepsReplacedFile: true, expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "folder with a further page", responses: [newFolder, listing([file], true)], deletedPath: "id:file.txt", keepsReplacedFile: true, expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "folder that doesn't list the upload", responses: [newFolder, listing([otherFile], false)], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "folder whose file was changed", responses: [newFolder, listing([DropboxMockResponse.file(name: "file.txt", rev: "fedcba9876543210")], false)], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "listing without IDs", responses: [newFolder, listing([#"{".tag":"file","name":"file.txt","rev":"\#(DropboxMockResponse.rev)"}"#], false)], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "failed listing", responses: [newFolder, DropboxCloudProviderTests.response(to: "/2/files/list_folder", path: "id:NEW", statusCode: 409, body: gone)], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "failed deletion", responses: [newFolder, listing([file], false)], deletedPath: "id:NEW", deletionResponse: URLProtocolMock.handler(statusCode: 409, body: DropboxMockResponse.error("path_lookup/not_found/..")), expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "deletion that Dropbox is too busy for", responses: [newFolder, listing([file], false)], deletedPath: "id:NEW", deletionResponse: URLProtocolMock.handler(statusCode: 429), expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "missing folder", responses: [DropboxCloudProviderTests.response(to: "/2/files/get_metadata", path: "/folder", statusCode: 409, body: gone)], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "file in place of the folder", responses: [DropboxCloudProviderTests.response(to: "/2/files/get_metadata", path: "/folder", body: DropboxMockResponse.file(name: "folder"))], expectedError: CloudProviderError.parentFolderDoesNotExist),
+				FolderCheckCase(name: "folder without an ID", responses: [DropboxCloudProviderTests.response(to: "/2/files/get_metadata", path: "/folder", body: #"{".tag":"folder","name":"folder"}"#)], expectedError: DropboxError.unexpectedContent),
+				FolderCheckCase(name: "lost connection", responses: Array(repeating: lostConnection, count: 5), expectedError: CloudProviderError.noInternetConnection)
+			]
+			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: isLarge ? 7 : 8, uploadSessionChunkLength: 16)
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			for testCase in cases {
+				for mode in [CloudUploadMode.createOnly, .replace] {
+					let deletedPath = mode == .replace && testCase.keepsReplacedFile ? nil : testCase.deletedPath
+					let deletions = RequestRecorder()
+					let deletionResponse: MockResponse = { request in
+						deletions.record(request)
+						return try testCase.deletionResponse(request)
+					}
+					URLProtocolMock.requestHandler = [DropboxCloudProviderTests.folderLookup(id: "id:OLD")] + DropboxCloudProviderTests.transferResponses(isLarge: isLarge) + testCase.responses + (deletedPath == nil ? [] : [deletionResponse]) + [URLProtocolMock.handler(body: "{}")]
+
+					var thrownError: Error?
+					do {
+						_ = try await provider.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+					} catch {
+						thrownError = error
+					}
+
+					#expect(String(describing: thrownError) == String(describing: testCase.expectedError), "\(testCase.name), \(mode)")
+					#expect(deletions.requests.map(\.url?.path) == (deletedPath == nil ? [] : ["/2/files/delete_v2"]), "\(testCase.name), \(mode)")
+					#expect(deletions.requests.map(DropboxCloudProviderTests.path(inBodyOf:)) == (deletedPath.map { [$0] } ?? []), "\(testCase.name), \(mode)")
+					#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name), \(mode)")
+				}
+			}
+		}
+
+		/// Without the ID, a folder that is created again couldn't be told from the checked one.
+		@Test
+		func uploadIntoFolderWithoutIDSendsNoTransfer() async {
+			URLProtocolMock.requestHandler = [DropboxCloudProviderTests.response(to: "/2/files/get_metadata", path: "/folder", body: #"{".tag":"folder","name":"folder"}"#)] + DropboxCloudProviderTests.transferResponses(isLarge: false)
+
+			await #expect(throws: DropboxError.unexpectedContent) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL), to: CloudPath("/folder/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [false, true])
+		func uploadOfVersionOrToRootDoesNotCheckFolderAfterTransfer(isLarge: Bool) async throws {
+			let provider = DropboxCloudProvider(client: .mocked(), maxPageSize: .max, uploadSessionThreshold: isLarge ? 7 : 8, uploadSessionChunkLength: 16)
+			let localURL = try makeLocalFile(in: tmpDirURL)
+
+			URLProtocolMock.requestHandler = [DropboxCloudProviderTests.folderLookup(id: "id:OLD")] + DropboxCloudProviderTests.transferResponses(isLarge: isLarge)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), mode: .replaceVersion(CloudItemVersion(DropboxMockResponse.rev)), progress: nil, onTaskCreation: nil)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+			URLProtocolMock.requestHandler = DropboxCloudProviderTests.transferResponses(isLarge: isLarge)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file is stored by then, so the check runs to its end with its retries, and the deletion follows.
+		@Test
+		func uploadCancelledDuringFolderCheckStillDeletesItsFile() async throws {
+			let provider: DropboxCloudProvider = provider
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let canceller = TaskCanceller<CloudItemMetadata>()
+			URLProtocolMock.requestHandler = [DropboxCloudProviderTests.folderLookup(id: "id:OLD")] + DropboxCloudProviderTests.transferResponses(isLarge: false) + [
+				URLProtocolMock.handler(statusCode: 503, onRequest: { _ in
+					canceller.cancel()
+				}),
+				DropboxCloudProviderTests.folderLookup(id: "id:NEW"),
+				DropboxCloudProviderTests.response(to: "/2/files/list_folder", path: "id:NEW", body: DropboxMockResponse.listing([DropboxMockResponse.file(name: "file.txt")])),
+				DropboxCloudProviderTests.response(to: "/2/files/delete_v2", path: "id:NEW", body: "{}")
+			]
+
+			let task = canceller.start {
+				try await provider.uploadFile(from: localURL, to: CloudPath("/folder/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
+			}
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await cancellingValue(of: task) }
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Helpers
+
+		/// Answers the metadata request of `/folder`.
+		private static func folderLookup(id: String) -> MockResponse {
+			return response(to: "/2/files/get_metadata", path: "/folder", body: DropboxMockResponse.folder(name: "folder", id: id))
+		}
+
+		/// The responses to the transfer of `file.txt`, for an upload session with one chunk if `isLarge`.
+		private static func transferResponses(isLarge: Bool) -> [MockResponse] {
+			let file = DropboxMockResponse.file(name: "file.txt", tagged: false)
+			guard isLarge else {
+				return [response(to: "/2/files/upload", body: file)]
+			}
+			return [response(to: "/2/files/upload_session/start", body: uploadSessionStart), response(to: "/2/files/upload_session/append_v2", body: "null"), response(to: "/2/files/upload_session/finish", body: file)]
+		}
 
 		private static func incorrectOffset(_ correctOffset: Int) -> String {
 			return #"{"error_summary":"incorrect_offset/..","error":{".tag":"incorrect_offset","correct_offset":\#(correctOffset)}}"#
@@ -658,12 +771,17 @@ extension UnitTests {
 		private static func response(to route: String, path: String? = nil, statusCode: Int = 200, body: String) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
 			let response = URLProtocolMock.handler(statusCode: statusCode, body: body)
 			return { request in
-				let argument = try? JSONSerialization.jsonObject(with: URLProtocolMock.body(of: request)) as? [String: Any]
-				guard request.url?.path == route, path == nil || argument?["path"] as? String == path else {
+				guard request.url?.path == route, path == nil || self.path(inBodyOf: request) == path else {
 					throw URLProtocolMockError.unexpectedRequest
 				}
 				return try response(request)
 			}
+		}
+
+		/// Returns the `path` of the request's JSON argument.
+		private static func path(inBodyOf request: URLRequest) -> String? {
+			let argument = try? JSONSerialization.jsonObject(with: URLProtocolMock.body(of: request)) as? [String: Any]
+			return argument?["path"] as? String
 		}
 
 		private static func argument(of request: URLRequest) -> [String: Any]? {
@@ -674,6 +792,21 @@ extension UnitTests {
 			return try #require((argument(of: request)?["cursor"] as? [String: Any])?["offset"] as? Int)
 		}
 	}
+}
+
+private typealias MockResponse = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)
+
+private struct FolderCheckCase {
+	let name: String
+	/// The responses to the requests between the transfer and the deletion.
+	let responses: [MockResponse]
+	/// The ID that the upload deletes, or `nil` if everything must stay.
+	var deletedPath: String?
+	var deletionResponse: MockResponse = URLProtocolMock.handler(body: "{}")
+	/// Whether an upload with `.replace` deletes nothing.
+	var keepsReplacedFile = false
+	/// `nil` if the upload succeeds.
+	let expectedError: Error?
 }
 
 private struct TransferCase {

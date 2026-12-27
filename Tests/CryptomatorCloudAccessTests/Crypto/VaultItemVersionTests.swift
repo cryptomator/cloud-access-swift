@@ -31,14 +31,13 @@ private enum VersionedVault: CaseIterable, CustomTestStringConvertible {
 	}
 
 	func makeDecorator(over provider: CloudProvider) throws -> any CloudProvider {
-		let vaultPath = VaultTestFormat.vaultPath
 		switch self {
 		case .vf6:
-			return try VaultFormat6ProviderDecorator(shortening: VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath), vaultPath: vaultPath, cryptor: CryptorMock.vaultFormat6())
+			return try VaultTestFormat.vf6.makeDecorator(provider: provider, cryptor: CryptorMock.vaultFormat6(), stacking: .shortening)
 		case .vf7:
-			return try VaultFormat7ProviderDecorator(shortening: VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath), vaultPath: vaultPath, cryptor: CryptorMock.vaultFormat7())
+			return try VaultTestFormat.vf7.makeDecorator(provider: provider, cryptor: CryptorMock.vaultFormat7(), stacking: .shortening)
 		case .vf8:
-			return try VaultFormat8ProviderDecorator(shortening: VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath), vaultPath: vaultPath, cryptor: CryptorMock.vaultFormat7())
+			return try VaultFormat8ProviderDecorator(shortening: VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: VaultTestFormat.vaultPath), vaultPath: VaultTestFormat.vaultPath, cryptor: CryptorMock.vaultFormat7())
 		}
 	}
 }

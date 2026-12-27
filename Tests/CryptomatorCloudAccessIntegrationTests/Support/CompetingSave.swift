@@ -12,76 +12,44 @@ import os
 import Testing
 @testable import CryptomatorCloudAccessCore
 
-/// Replaces a file once through a second provider, like another device, while a test's upload of the same file runs. The upload is held back until the file is saved.
+/// Replaces a file once through a second provider while a test's upload of the same file runs, see `CompetingChange`.
 final class CompetingSave: Sendable {
 	private static let content = "Saved by another device"
 
 	private let cloudPath: CloudPath
-	private let provider: CloudProvider
 	private let context: IntegrationTestContext
-	private let localURL: URL
-	private let preparation: @Sendable () async throws -> Void
-	private let hasStarted = AtomicFlag()
-	private let result = OSAllocatedUnfairLock<Result<Void, Error>?>(initialState: nil)
+	private let change: CompetingChange
 
 	/// - Parameter preparation: Runs right before the file is saved, while the upload is already held back.
 	init(at cloudPath: CloudPath, in context: IntegrationTestContext, preparation: @escaping @Sendable () async throws -> Void = {}) async throws {
+		let localURL = try makeLocalFile(in: context.tmpDirURL, content: CompetingSave.content)
 		self.cloudPath = cloudPath
-		self.provider = try await context.backend.kind.makeProvider()
 		self.context = context
-		self.localURL = try makeLocalFile(in: context.tmpDirURL, content: CompetingSave.content)
-		self.preparation = preparation
+		self.change = try await CompetingChange(in: context) { provider in
+			try await preparation()
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace)
+		}
 	}
 
 	/// Saves the file, unless an earlier call did.
 	func run() async {
-		if !hasStarted.set() {
-			await save()
-		}
+		await change.run()
 	}
 
-	/// Does the same as `run()` for a callback that can't suspend, such as a hook of `SplitURLSession`, and blocks its thread meanwhile.
+	/// Does the same as `run()` for a callback that can't suspend.
 	func runBlocking() {
-		guard !hasStarted.set() else {
-			return
-		}
-		let isSaved = DispatchSemaphore(value: 0)
-		Task {
-			await save()
-			isSaved.signal()
-		}
-		_ = isSaved.wait(timeout: .now() + .seconds(Int(testWaitTimeout.components.seconds)))
+		change.runBlocking()
 	}
 
 	/// Expects that the upload is refused although it named the version that was current when it started, and that the file saved meanwhile stays. The next lookup through the provider of the upload has to show that file, too.
 	func expectToWin(over uploadingProvider: CloudProvider, upload: () async throws -> CloudItemMetadata) async throws {
 		try await expectCloudProviderError(.itemAlreadyExists) {
-			let uploadResult: Result<CloudItemMetadata, Error>
-			do {
-				uploadResult = try await .success(upload())
-			} catch {
-				uploadResult = .failure(error)
-			}
-			guard let result = result.withLock({ $0 }) else {
-				throw IntegrationTestError.uploadNotInterrupted
-			}
-			try result.get()
-			return try uploadResult.get()
+			try await change.result(ofInterrupted: upload)
 		}
 		_ = try await context.version(ofFileWithSize: CompetingSave.content.utf8.count, at: cloudPath, through: uploadingProvider)
 		let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
-		_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
+		_ = try await change.provider.downloadFile(from: cloudPath, to: downloadURL)
 		#expect(try String(contentsOf: downloadURL, encoding: .utf8) == CompetingSave.content)
-	}
-
-	private func save() async {
-		do {
-			try await preparation()
-			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace)
-			result.withLock { $0 = .success(()) }
-		} catch {
-			result.withLock { $0 = .failure(error) }
-		}
 	}
 }
 

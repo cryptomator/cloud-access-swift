@@ -73,13 +73,17 @@ public extension CloudProvider {
 
 	/**
 	 Convenience wrapper for `deleteFile()` that also satisfies if the item is not present.
+
+	 A vault provider also throws `CloudProviderError.itemNotFound` when another device replaced the folder of the file, although the new folder can hold a file of the name. The error is therefore rethrown if an item exists at the path.
 	 */
 	@concurrent
 	func deleteFileIfExisting(at cloudPath: CloudPath) async throws {
 		do {
 			try await deleteFile(at: cloudPath)
 		} catch CloudProviderError.itemNotFound {
-			return
+			if try await checkForItemExistence(at: cloudPath) {
+				throw CloudProviderError.itemNotFound
+			}
 		}
 	}
 

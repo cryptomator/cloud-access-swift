@@ -104,8 +104,7 @@ final class PCloudClient: SplitSessionClient, Sendable {
 		let login = try tokenSource.login()
 		let condition = hash.map { [("ifhash", String($0))] } ?? []
 		let parameters = [("folderid", String(parentID)), ("filename", name), ("nopartial", "1")] + condition + PCloudClient.formatParameters
-		var request = try HTTPClientSupport.request("POST", HTTPClientSupport.url(host: login.apiHost, percentEncodedPath: "/uploadfile", parameters: parameters))
-		request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+		var request = try PCloudClient.request(for: "uploadfile", host: login.apiHost, queryParameters: parameters, contentType: "application/octet-stream")
 		// The token stays out of the query, because the system logs the URL of a failed request.
 		request.setValue("Bearer \(login.accessToken)", forHTTPHeaderField: "Authorization")
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
@@ -159,8 +158,7 @@ final class PCloudClient: SplitSessionClient, Sendable {
 		var retryCount = 0
 		while true {
 			let login = try tokenSource.login()
-			var request = try HTTPClientSupport.request("POST", HTTPClientSupport.url(host: login.apiHost, percentEncodedPath: "/\(command)", parameters: []))
-			request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+			var request = try PCloudClient.request(for: command, host: login.apiHost, queryParameters: [], contentType: "application/x-www-form-urlencoded")
 			request.httpBody = Data(HTTPClientSupport.formEncoded([("access_token", login.accessToken)] + parameters).utf8)
 			let outcome = try await send(request)
 			let failure: Error
@@ -178,6 +176,18 @@ final class PCloudClient: SplitSessionClient, Sendable {
 			try Task.checkCancellation()
 			try await sleep(HTTPClientSupport.retryDelay(of: outcome, retry: retryCount))
 		}
+	}
+
+	/**
+	 Returns a `POST` of the API method, whose body the caller adds.
+
+	 pCloud closes the connection after it has answered a request with a body, although it promises to keep it open if the request asks for keep-alive, as `URLSession` does by default. The close can come some milliseconds after the answer. A request that `URLSession` sends on the connection in between fails with `URLError.networkConnectionLost`, so `Connection: close` keeps `URLSession` from using the connection again.
+	 */
+	private static func request(for command: String, host: String, queryParameters: [(String, String)], contentType: String) throws -> URLRequest {
+		var request = try HTTPClientSupport.request("POST", HTTPClientSupport.url(host: host, percentEncodedPath: "/\(command)", parameters: queryParameters))
+		request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+		request.setValue("close", forHTTPHeaderField: "Connection")
+		return request
 	}
 
 	// MARK: - Outcomes

@@ -86,6 +86,7 @@ extension UnitTests {
 
 				let request = try #require(requests.requests.first, "\(command.name)")
 				#expect(request.url?.path == "/\(command.name)", "\(command.name)")
+				#expect(request.value(forHTTPHeaderField: "Connection") == "close", "\(command.name)")
 				#expect(try command.parameters.merging(["access_token": PCloudCredential.stubAccessToken]) { first, _ in first } == URLProtocolMock.formParameters(of: request), "\(command.name)")
 			}
 		}
@@ -103,6 +104,7 @@ extension UnitTests {
 			#expect(request.httpMethod == "POST")
 			#expect(request.url?.path == "/uploadfile")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+			#expect(request.value(forHTTPHeaderField: "Connection") == "close")
 			#expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(PCloudCredential.stubAccessToken)")
 			let query = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedQuery })
 			#expect(query.contains("filename=a%2Bb.txt"), "\(query)")

@@ -50,12 +50,25 @@ struct IntegrationTestContext: Sendable {
 		let localURL = try makeLocalFile(in: tmpDirURL, content: content)
 		_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 		try await waitUntilVisible(cloudPath, through: provider, on: backend.kind)
+		try await waitUntilListed(cloudPath, size: content.utf8.count)
 	}
 
-	/// Uploads a file that the operation under test needs, and returns its version once a lookup shows it. The content must differ in length from the file's content before.
+	/// Uploads a file that the operation under test needs, waits until it is visible, and returns its version. The content must differ in length from the file's content before.
 	func uploadVersion(_ content: String, to cloudPath: CloudPath, mode: CloudUploadMode = .createOnly) async throws -> CloudItemVersion {
 		_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: content), to: cloudPath, mode: mode)
-		return try await version(ofFileWithSize: content.utf8.count, at: cloudPath, through: provider)
+		let version = try await version(ofFileWithSize: content.utf8.count, at: cloudPath, through: provider)
+		try await waitUntilListed(cloudPath, size: content.utf8.count)
+		return version
+	}
+
+	/// Waits until a listing shows the file with the size, if the provider's listings can lag behind its lookups. pCloud finds a file by its cached ID before a listing shows it, while the target of an upload or move is looked up through a listing.
+	private func waitUntilListed(_ cloudPath: CloudPath, size: Int) async throws {
+		guard backend.kind.isEventuallyConsistent else {
+			return
+		}
+		_ = try await eventually(on: backend.kind) {
+			try await provider.fetchItemListExhaustively(forFolderAt: cloudPath.deletingLastPathComponent()).items.contains { $0.cloudPath == cloudPath && $0.size == size }
+		}
 	}
 
 	/// Waits until the provider's lookup shows a file of the size, so that a lagging one doesn't return the version before, and returns its version.

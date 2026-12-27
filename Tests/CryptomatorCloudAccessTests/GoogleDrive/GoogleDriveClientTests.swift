@@ -582,7 +582,7 @@ enum GoogleDriveMockResponse {
 		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"application/vnd.google-apps.folder","modifiedTime":"\#(modifiedTime)"}"#
 	}
 
-	/// The response to the check of a folder after an upload or a folder creation.
+	/// The response to the check whether a folder is in the trash.
 	static func folderCheck(isTrashed: Bool) -> String {
 		return #"{"trashed":\#(isTrashed)}"#
 	}

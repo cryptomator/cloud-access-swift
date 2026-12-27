@@ -296,6 +296,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "T2", name: "target.txt"), onRequest: record),
 				URLProtocolMock.handler(body: "content", onRequest: record),
 				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder, onRequest: record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.folderCheck(isTrashed: false), onRequest: record),
 				URLProtocolMock.handler(body: fileShortcut, onRequest: record),
 				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder, onRequest: record),
 				URLProtocolMock.handler(body: GoogleDriveMockResponse.folder(id: "N", name: "new"), onRequest: record),
@@ -316,7 +317,7 @@ extension UnitTests {
 
 			#expect(!shortcutMetadata.isAlias)
 			let sent = requests.requests
-			try #require(sent.count == 18)
+			try #require(sent.count == 19)
 			#expect(sent[1].url?.path == "/drive/v3/files/T1")
 			#expect(try URLProtocolMock.queryParameter("q", of: sent[2]) == "'T1' in parents and trashed = false")
 			#expect(try URLProtocolMock.queryParameter("q", of: sent[3]) == "'T1' in parents and name contains 'file.txt' and trashed = false")
@@ -324,11 +325,12 @@ extension UnitTests {
 			#expect(sent[6].url?.path == "/drive/v3/files/T1")
 			#expect(sent[8].url?.path == "/drive/v3/files/T2")
 			#expect(sent[9].url?.path == "/download/drive/v3/files/T2")
-			#expect(try [sent[11].httpMethod, sent[11].url?.path, URLProtocolMock.queryParameter("addParents", of: sent[11]), URLProtocolMock.queryParameter("removeParents", of: sent[11])] == ["PATCH", "/drive/v3/files/S2", "T1", "root"])
-			#expect(try (["name": "new", "parents": ["T1"], "mimeType": GoogleDriveJSON.folderMimeType] as NSDictionary) == (JSONSerialization.jsonObject(with: URLProtocolMock.body(of: sent[13])) as? NSDictionary))
-			#expect(sent[14].url?.path == "/drive/v3/files/T1")
-			#expect(try [sent[16].url?.path, URLProtocolMock.queryParameter("addParents", of: sent[16]), URLProtocolMock.queryParameter("removeParents", of: sent[16])] == ["/drive/v3/files/F", "root", "T1"])
-			#expect([sent[17].httpMethod, sent[17].url?.path] == ["DELETE", "/drive/v3/files/S1"])
+			#expect(try [sent[11].httpMethod, sent[11].url?.path, URLProtocolMock.queryParameter("fields", of: sent[11])] == ["GET", "/drive/v3/files/T1", "trashed"])
+			#expect(try [sent[12].httpMethod, sent[12].url?.path, URLProtocolMock.queryParameter("addParents", of: sent[12]), URLProtocolMock.queryParameter("removeParents", of: sent[12])] == ["PATCH", "/drive/v3/files/S2", "T1", "root"])
+			#expect(try (["name": "new", "parents": ["T1"], "mimeType": GoogleDriveJSON.folderMimeType] as NSDictionary) == (JSONSerialization.jsonObject(with: URLProtocolMock.body(of: sent[14])) as? NSDictionary))
+			#expect(sent[15].url?.path == "/drive/v3/files/T1")
+			#expect(try [sent[17].url?.path, URLProtocolMock.queryParameter("addParents", of: sent[17]), URLProtocolMock.queryParameter("removeParents", of: sent[17])] == ["/drive/v3/files/F", "root", "T1"])
+			#expect([sent[18].httpMethod, sent[18].url?.path] == ["DELETE", "/drive/v3/files/S1"])
 		}
 
 		/// Replacing a shortcut writes the content to its target, and the path stays the shortcut, so that deleting it afterwards deletes only the shortcut.
@@ -867,6 +869,60 @@ extension UnitTests {
 			}
 		}
 
+		/// Drive would accept the move into a trashed folder, so the check comes before it and nothing is moved.
+		@Test
+		func moveIntoFolderThatIsGoneMovesNothingAndUncachesPath() async throws {
+			let cases = GoogleDriveCloudProviderTests.folderCheckCases(after: [], cleanupCases: []).filter { $0.expectedError as? CloudProviderError == .parentFolderDoesNotExist }
+			try #require(cases.map(\.name) == ["trashed, no new item", "gone"])
+			for testCase in cases {
+				let provider = try GoogleDriveCloudProvider(client: .mocked())
+
+				try await expectFailureAndUncachedPath(of: testCase, after: moveLookups()) {
+					try await provider.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/a/b/moved.txt"))
+				}
+			}
+		}
+
+		/// The failure says nothing about the folder, so its identifiers stay.
+		@Test
+		func moveWithFailedFolderCheckMovesNothingAndKeepsPathCached() async throws {
+			let cases = GoogleDriveCloudProviderTests.folderCheckCases(after: [], cleanupCases: []).filter { !($0.expectedError is CloudProviderError) }
+			try #require(cases.map(\.name) == ["forbidden", "no answer"])
+			for testCase in cases {
+				let provider = try GoogleDriveCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				URLProtocolMock.requestHandler = nestedFolderLookups() + moveLookups() + testCase.responses + [
+					URLProtocolMock.handler(body: GoogleDriveMockResponse.folder(id: "B", name: "b"), onRequest: requests.record)
+				]
+
+				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await provider.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/a/b/moved.txt")) }
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/a/b"))
+
+				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
+				#expect(requests.requests.map { [$0.httpMethod, $0.url?.path] } == [["GET", "/drive/v3/files/B"]], "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		@Test
+		func moveCancelledDuringFolderCheckMovesNothing() async {
+			let provider: GoogleDriveCloudProvider = provider
+			let canceller = TaskCanceller<Void>()
+			URLProtocolMock.requestHandler = nestedFolderLookups() + moveLookups() + [
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.folderCheck(isTrashed: false), onRequest: { _ in
+					canceller.cancel()
+				}),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "moved.txt"))
+			]
+
+			let task = canceller.start {
+				try await provider.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/a/b/moved.txt"))
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
 		/// The upload goes to the shortcut's target, so the new file lies in the target. An upload with `.replace` that found no file creates one, too.
 		@Test(arguments: [CloudUploadMode.createOnly, .replace])
 		func uploadIntoTrashedFolderBehindShortcutDeletesNewFile(mode: CloudUploadMode) async {
@@ -1388,6 +1444,11 @@ extension UnitTests {
 		/// The lookups of `/a` and `/a/b`.
 		private func nestedFolderLookups() -> [MockResponse] {
 			return [GoogleDriveMockResponse.folder(id: "A", name: "a"), GoogleDriveMockResponse.folder(id: "B", name: "b")].map { URLProtocolMock.handler(body: GoogleDriveMockResponse.files([$0])) }
+		}
+
+		/// The lookups of a move of `/file.txt` that follow those of the target's folder: the source and the free name.
+		private func moveLookups() -> [MockResponse] {
+			return [GoogleDriveCloudProviderTests.rootWithFile, GoogleDriveCloudProviderTests.emptyFolder].map { URLProtocolMock.handler(body: $0) }
 		}
 
 		/// The answers to the check of a folder after which a mutation throws. The cleanup cases follow the answer that the folder is in the trash. Without them, nothing does, because the mutation stored no new item.

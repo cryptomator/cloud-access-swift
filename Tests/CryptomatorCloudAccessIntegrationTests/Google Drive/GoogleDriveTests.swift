@@ -101,7 +101,60 @@ extension IntegrationTests.ProviderSpecific {
 			}
 		}
 
-		/// How long a folder has been in the trash before a test uses it, so that Google Drive's own delay can't be what lets a new item miss it.
+		/// Google Drive accepts a move into a trashed folder, so only the check before the move keeps the file. The provider is that of another device, so that no other test can drop the folder's ID from its cache while the folder is in the trash.
+		@Test
+		func moveIntoTrashedFolderIsRefused() async throws {
+			try await withIntegrationFixture(GoogleDriveTests.backend) { context in
+				let sandbox = try await context.makeSandbox()
+				let source = sandbox.appendingPathComponent("file.txt")
+				let folder = sandbox.appendingPathComponent("folder")
+				let provider = try await context.makeProviderOfOtherDevice()
+				try await context.uploadPrerequisite("content", to: source)
+				try await provider.createFolder(at: folder)
+				let trashedFolder = try await TrashableFolder(at: folder)
+				try await trashedFolder.moveToTrash()
+				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
+
+				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await provider.moveFile(from: source, to: folder.appendingPathComponent("moved.txt")) }
+				let names = try await trashedFolder.names()
+				let sourceExists = try await provider.checkForItemExistence(at: source)
+				try await trashedFolder.erase()
+
+				#expect(names == [])
+				#expect(sourceExists)
+			}
+		}
+
+		/// The vault still remembers the directory of the target folder, which another device put in the trash.
+		@Test
+		func vaultMoveIntoTrashedDirectoryIsRefused() async throws {
+			try await withIntegrationFixture(IntegrationBackend(.googleDrive, .vf8)) { context in
+				let (provider, recorder) = try await context.makeRecordingProviderOfOtherDevice()
+				let sandbox = try await context.makeSandbox()
+				let source = sandbox.appendingPathComponent("file.txt")
+				let folder = sandbox.appendingPathComponent("folder")
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "content")
+				try await provider.createFolder(at: folder)
+				_ = try await provider.uploadFile(from: localURL, to: folder.appendingPathComponent("other.txt"), mode: .createOnly)
+				let directory = try #require(recorder.paths(of: .uploadFile).last).deletingLastPathComponent()
+				_ = try await provider.uploadFile(from: localURL, to: source, mode: .createOnly)
+				let trashedDirectory = try await TrashableFolder(at: directory)
+				let namesBefore = try await trashedDirectory.names()
+				try await trashedDirectory.moveToTrash()
+				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
+
+				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await provider.moveFile(from: source, to: folder.appendingPathComponent("moved.txt")) }
+				let names = try await trashedDirectory.names()
+				let sourceExists = try await provider.checkForItemExistence(at: source)
+				try await trashedDirectory.erase()
+
+				#expect(!namesBefore.isEmpty)
+				#expect(Set(names) == Set(namesBefore))
+				#expect(sourceExists)
+			}
+		}
+
+		/// How long a folder has been in the trash before a test uses it, so that Google Drive's own delay can't be what lets a new or moved item miss it.
 		private static let timeInTrash: Duration = .seconds(5)
 	}
 }

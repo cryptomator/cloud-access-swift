@@ -123,6 +123,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		try await deleteItem(for: item)
 	}
 
+	/// Right before a move to another folder below the root, an additional request checks whether that folder is in the trash, because Google Drive would accept the move, and the file would disappear with the folder. If the folder is in the trash or gone, the call throws `CloudProviderError.parentFolderDoesNotExist`. If the check fails, the call throws its error. In both cases, nothing is moved. The call can miss a folder that another client trashes meanwhile, or that went to the trash some seconds ago with a folder that contains it.
 	@concurrent
 	public func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
@@ -130,6 +131,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		try await moveItem(move, to: targetCloudPath)
 	}
 
+	/// Checks the target's parent folder like `moveFile(from:to:)`.
 	@concurrent
 	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
@@ -276,16 +278,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 			return
 		}
 		try await withoutCancellation {
-			let folder: GoogleDriveFile
-			do {
-				folder = try await self.client.file(id: folderItem.resolvedIdentifier, fields: GoogleDriveCloudProvider.folderCheckFields)
-			} catch GoogleDriveError.apiError(statusCode: 404, _, _) {
-				throw CloudProviderError.parentFolderDoesNotExist
-			}
-			guard let isTrashed = folder.trashed else {
-				throw GoogleDriveError.unexpectedContent
-			}
-			guard isTrashed else {
+			guard try await self.isTrashed(folderItem) else {
 				return
 			}
 			if isNew {
@@ -293,6 +286,37 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 			}
 			throw CloudProviderError.parentFolderDoesNotExist
 		}
+	}
+
+	/// Checks before a move that the folder it goes into isn't in the trash or gone, and otherwise throws `CloudProviderError.parentFolderDoesNotExist` and drops the cached rows of the folder's path. If the check itself fails, its error is thrown and the rows stay, because it says nothing about the folder.
+	private func checkFolder(beforeMoveInto folderItem: GoogleDriveItem) async throws {
+		guard folderItem.cloudPath != .root else {
+			return
+		}
+		try await preflight.uncachingFoldersOnFailure(along: folderItem.cloudPath, unless: isFailedFolderCheck) {
+			guard try await !isTrashed(folderItem) else {
+				throw CloudProviderError.parentFolderDoesNotExist
+			}
+		}
+		try Task.checkCancellation()
+	}
+
+	private func isFailedFolderCheck(_ error: Error) -> Bool {
+		return error as? CloudProviderError != .parentFolderDoesNotExist
+	}
+
+	/// Whether the folder is in the trash. Throws `CloudProviderError.parentFolderDoesNotExist` if it is gone.
+	private func isTrashed(_ folderItem: GoogleDriveItem) async throws -> Bool {
+		let folder: GoogleDriveFile
+		do {
+			folder = try await client.file(id: folderItem.resolvedIdentifier, fields: GoogleDriveCloudProvider.folderCheckFields)
+		} catch GoogleDriveError.apiError(statusCode: 404, _, _) {
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+		guard let isTrashed = folder.trashed else {
+			throw GoogleDriveError.unexpectedContent
+		}
+		return isTrashed
 	}
 
 	/// Deletes an item that was stored in a trashed folder, unless another client moved it out of the folder or changed its content since, because the deletion is final and takes everything in a folder with it. A failure is only logged, so that the mutation reports the missing folder.
@@ -334,6 +358,8 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	 Moves a shortcut itself, not its target, and moves out of and into the target of a shortcut to a folder.
 
 	 It sends no parent change if the source's folder and the target's folder resolve to the same identifier, so that a move through a shortcut to the folder that holds the item is a rename too.
+
+	 Before a move into another folder below the root, it checks that folder. A check after the move would have to move the item back, which could fail or meet another client's change, and the item can be the only copy.
 	 */
 	private func moveItem(_ move: Preflight.Move, to targetCloudPath: CloudPath) async throws {
 		let sourceItem = move.source
@@ -341,6 +367,9 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		let addParents = isRename ? nil : move.targetParent.resolvedIdentifier
 		let removeParents = isRename ? nil : move.sourceParent.resolvedIdentifier
 		try await perform("moveItem(for: \(sourceItem.identifier), from: \(sourceItem.cloudPath.path), to: \(targetCloudPath.path))") {
+			if !isRename {
+				try await checkFolder(beforeMoveInto: move.targetParent)
+			}
 			try await preflight.commitMove(move, to: targetCloudPath) {
 				let file = try await withoutCancellation {
 					try await self.client.update(id: sourceItem.identifier, name: targetCloudPath.lastPathComponent, addParents: addParents, removeParents: removeParents, fields: GoogleDriveCloudProvider.moveFields)

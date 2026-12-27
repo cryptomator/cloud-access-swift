@@ -525,7 +525,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 		}
 	}
 
-	/// Reads the metadata of several items in one coordinated access, because the coordination of an access takes far longer than reading an item's metadata. Reads them one by one if that access isn't granted within `maxWaitForSeveralItems`. Leaves out an item that can't be found.
+	/// Reads the metadata of several items in one coordinated access, because the coordination of an access takes far longer than reading an item's metadata. Reads them one by one if that access isn't granted within `maxWaitForSeveralItems`. Leaves out an item that can't be found or was moved to another folder.
 	private func getItemMetadata(forExistingItemsAt urls: [URL], parentCloudPath: CloudPath) async throws -> [CloudItemMetadata] {
 		let operation = "getItemMetadata(forExistingItemsAt: \(urls.count) URLs, parentCloudPath: \(parentCloudPath.path))"
 		CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) called")
@@ -534,7 +534,9 @@ public final class LocalFileSystemProvider: CloudProvider {
 			return try await coordinated(readingIntents, operation, maxWait: urls.count > 1 ? LocalFileSystemProvider.maxWaitForSeveralItems : nil, convert: convertStandardError) { coordinatedURLs in
 				try zip(urls, coordinatedURLs).compactMap { url, coordinatedURL in
 					do {
-						return try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath)
+						// A moved item is still looked up at its old URL, because another item can have taken its place.
+						let itemURL = self.isMovedToAnotherFolder(itemAt: url, coordinatedURL: coordinatedURL) ? url : coordinatedURL
+						return try self.readItemMetadata(forItemAt: url, coordinatedURL: itemURL, parentCloudPath: parentCloudPath)
 					} catch where self.convertStandardError(error) as? CloudProviderError == .itemNotFound {
 						CloudAccessDDLogDebug("LocalFileSystemProvider: skipping item \(url), because it can't be found: \(error)")
 						return nil
@@ -549,6 +551,24 @@ public final class LocalFileSystemProvider: CloudProvider {
 			}
 			return items
 		}
+	}
+
+	/**
+	 Tells whether the coordinated URL followed the item into another folder. It follows every move that another writer reports to its file coordinator before the access is granted, a rename included.
+
+	 Compares the folders by their identity, because the coordinated URL can spell the same folder differently, e.g., through a symbolic link. If nothing is at the folder's path anymore, the folder itself was moved, and its items count as not moved. Otherwise the listing would leave out every item of this access.
+	 */
+	private func isMovedToAnotherFolder(itemAt url: URL, coordinatedURL: URL) -> Bool {
+		guard coordinatedURL != url, let folderIdentifier = parentFolderIdentifier(ofItemAt: url) else {
+			return false
+		}
+		return !folderIdentifier.isEqual(parentFolderIdentifier(ofItemAt: coordinatedURL))
+	}
+
+	private func parentFolderIdentifier(ofItemAt url: URL) -> (any NSObjectProtocol)? {
+		// A symbolic link has an identifier of its own.
+		let folderURL = url.deletingLastPathComponent().resolvingSymlinksInPath()
+		return try? folderURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
 	}
 
 	private func readItemMetadata(forItemAt url: URL, coordinatedURL: URL, parentCloudPath: CloudPath?) throws -> CloudItemMetadata {

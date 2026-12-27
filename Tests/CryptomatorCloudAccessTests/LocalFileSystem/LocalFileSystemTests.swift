@@ -125,6 +125,26 @@ extension UnitTests {
 			#expect(itemList.items.map(\.name).sorted() == names.filter { $0 != deletedName }.sorted())
 		}
 
+		@Test(arguments: ["dir/renamed", "link/renamed"])
+		func fetchItemListLeavesOutItemMovedToAnotherFolderButNotRenamedOne(newPath: String) async throws {
+			let items = try await fetchItemList(whileMoving: ["dir/a": "other/a", "dir/b": newPath], reaching: "renamed")
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir/renamed")])
+		}
+
+		@Test
+		func fetchItemListReturnsItemThatTookPlaceOfMovedOne() async throws {
+			let items = try await fetchItemList(whileMoving: ["dir/a": "other/a", "dir/b": "dir/renamed"], thenCreating: "dir/a", reaching: "renamed")
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir/a"), CloudPath("/dir/renamed")])
+			#expect(items.first?.size == "new file".utf8.count)
+		}
+
+		/// The iOS app takes a missing item for a deleted one and drops its downloaded copy.
+		@Test
+		func fetchItemListKeepsItemsOfFolderMovedMeanwhile() async throws {
+			let items = try await fetchItemList(whileMoving: ["dir": "other/dir"], reaching: "a")
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir/a"), CloudPath("/dir/b")])
+		}
+
 		@Test
 		func fetchItemListGivesWayToWriterThatAsksForSecondItem() async throws {
 			#expect(try await fetchItemListWithStuckWriter() == ["a", "b", "c"])
@@ -1202,6 +1222,74 @@ extension UnitTests {
 		}
 
 		/**
+		 Lists the folder `/dir`, which holds the files `a` and `b`, and returns the listed items, sorted by name. Once the listing has enumerated the folder and waits for the items' metadata, another writer moves items. The writer has access to them by then, so the listing's coordinated URLs follow the moves.
+
+		 The writer can move the items before the listing asks for them. Such an attempt doesn't reach the case, so it is repeated.
+
+		 - Parameter moves: The new path of each item that the writer moves, by its path. The folder `other` exists, and `link` is a symbolic link to `dir`.
+		 - Parameter newFilePath: Where the writer creates a file with the content `new file` after the moves.
+		 - Parameter followedName: The name of an item that is listed only if its coordinated URL followed its move.
+		 */
+		private func fetchItemList(whileMoving moves: [String: String], thenCreating newFilePath: String? = nil, reaching followedName: String) async throws -> [CloudItemMetadata] {
+			for attempt in 0 ..< 10 {
+				let rootURL = tmpDirURL.appending(component: "\(attempt)", directoryHint: .isDirectory)
+				let folderURL = rootURL.appending(component: "dir", directoryHint: .isDirectory)
+				for url in [folderURL, rootURL.appending(component: "other", directoryHint: .isDirectory)] {
+					try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+				}
+				try FileManager.default.createSymbolicLink(at: rootURL.appending(component: "link", directoryHint: .notDirectory), withDestinationURL: folderURL)
+				for name in ["a", "b", ".hidden"] {
+					_ = try makeLocalFile(in: folderURL, named: name, content: "")
+				}
+				let isWriting = DispatchSemaphore(value: 0)
+				let isListingWaiting = DispatchSemaphore(value: 0)
+				// The listing asks whether the hidden file is in iCloud between the enumeration and the coordinated access to the other files.
+				let provider = try makeProvider(rootURL: rootURL, isUbiquitousItem: { _ in
+					Self.moveItems(moves, in: rootURL, thenCreating: newFilePath) {
+						isWriting.signal()
+						Self.waitUntilListingAskedForItems(isListingWaiting)
+					}
+					_ = isWriting.wait(timeout: testWaitDeadline())
+					return false
+				}, sleep: { _ in
+					isListingWaiting.signal()
+					try await Task.sleep(for: testWaitTimeout * 10)
+				})
+				let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil)
+				if itemList.items.contains(where: { $0.name == followedName }) {
+					return itemList.items.sorted { $0.name < $1.name }
+				}
+			}
+			Issue.record("No listing returned \(followedName): it left the item out or never waited for the writer")
+			return []
+		}
+
+		/// Moves the items in one coordinated access without waiting for it. Runs `beforeMoving` once the access is granted.
+		private static func moveItems(_ moves: [String: String], in rootURL: URL, thenCreating newFilePath: String?, beforeMoving: @escaping @Sendable () -> Void) {
+			// After the call that asks for the access, only its accessor uses the coordinator.
+			nonisolated(unsafe) let coordinator = NSFileCoordinator()
+			let targetURLs = moves.values.map { rootURL.appending(path: $0) }
+			let intents = moves.keys.map { NSFileAccessIntent.writingIntent(with: rootURL.appending(path: $0), options: .forMoving) }
+			coordinator.coordinate(with: intents, queue: OperationQueue()) { error in
+				beforeMoving()
+				do {
+					if let error {
+						throw error
+					}
+					for (sourceURL, targetURL) in zip(intents.map(\.url), targetURLs) {
+						try FileManager.default.moveItem(at: sourceURL, to: targetURL)
+						coordinator.item(at: sourceURL, didMoveTo: targetURL)
+					}
+					if let newFilePath {
+						try Data("new file".utf8).write(to: rootURL.appending(path: newFilePath))
+					}
+				} catch {
+					Issue.record(error)
+				}
+			}
+		}
+
+		/**
 		 Lists the files `a`, `b` and `c` while something else writes `a` and then asks to write `b` through a second file coordinator, and returns the listed names.
 
 		 The writer can get `b` before the listing asks for it. Such an attempt doesn't reach the case, so it is repeated.
@@ -1231,9 +1319,7 @@ extension UnitTests {
 				Thread.detachNewThread {
 					NSFileCoordinator().coordinate(writingItemAt: urls[0], options: [], error: nil) { _ in
 						isWritingFirst.fulfill()
-						_ = isListingWaiting.wait(timeout: testWaitDeadline())
-						// The timer that signals this starts before the listing asks for its items, so give the listing time to ask.
-						Thread.sleep(forTimeInterval: 0.2)
+						Self.waitUntilListingAskedForItems(isListingWaiting)
 						isAskingForSecond.fulfill()
 						NSFileCoordinator().coordinate(writingItemAt: urls[1], options: [], error: nil) { _ in
 							isWritingSecond.fulfill()
@@ -1254,9 +1340,16 @@ extension UnitTests {
 			return []
 		}
 
-		private func makeProvider(sleep: @escaping @Sendable (Duration) async throws -> Void) throws -> LocalFileSystemProvider {
+		/// Waits in a writer that holds an item until the listing waits for it. `isListingWaiting` is signaled by the timer that limits the listing's wait.
+		private static func waitUntilListingAskedForItems(_ isListingWaiting: DispatchSemaphore) {
+			_ = isListingWaiting.wait(timeout: testWaitDeadline())
+			// The timer starts before the listing asks for its items, so give the listing time to ask.
+			Thread.sleep(forTimeInterval: 0.2)
+		}
+
+		private func makeProvider(rootURL: URL? = nil, isUbiquitousItem: @escaping @Sendable (URL) -> Bool = { _ in false }, sleep: @escaping @Sendable (Duration) async throws -> Void) throws -> LocalFileSystemProvider {
 			let cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)
-			return LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess, sleep: sleep)
+			return LocalFileSystemProvider(rootURL: rootURL ?? tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess, isUbiquitousItem: isUbiquitousItem, sleep: sleep)
 		}
 
 		/// Denies everyone the permissions of an access control list, which are finer than the POSIX ones.

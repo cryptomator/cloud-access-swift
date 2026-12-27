@@ -124,8 +124,8 @@ extension UnitTests {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: .root)
 			let otherSnapshot = DirectoryContentSnapshot(folderEnumerationPath: .root)
 			for (index, (item, otherItem)) in zip(rootItems, otherRootItems).enumerated() {
-				try cache.save(item, in: snapshot, index: Int64(index + 1))
-				try cache.save(otherItem, in: otherSnapshot, index: Int64(index + 1))
+				try cache.save([item], in: snapshot, startingAt: Int64(index + 1))
+				try cache.save([otherItem], in: otherSnapshot, startingAt: Int64(index + 1))
 			}
 
 			let firstPage = try cache.publish(snapshot)
@@ -193,6 +193,98 @@ extension UnitTests {
 			#expect(try Array(rootItems.suffix(1)) == cache.getPage(for: .root, pageToken: pageToken).items)
 		}
 
+		/// The cache saves 50 elements at once. The counts cover an empty listing, an incomplete and a full group, and one element more than one and two full groups.
+		@Test(arguments: [0, 1, 49, 50, 51, 101])
+		func publishSnapshotKeepsEveryElement(count: Int) async throws {
+			cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: 40)
+			let items = (0 ..< count).map { index in
+				let name = String(format: "%03d", index)
+				return CloudItemMetadata(name: name, cloudPath: CloudPath("/\(name)"), itemType: .file, lastModifiedDate: nil, size: index)
+			}
+
+			var pages = try await [cache.publishSnapshot(of: .root) { writer in
+				for item in items {
+					try writer.append(item)
+				}
+			}]
+			while let pageToken = pages.last?.nextPageToken {
+				try pages.append(cache.getPage(for: .root, pageToken: pageToken))
+			}
+
+			#expect(pages.flatMap(\.items) == items)
+		}
+
+		@Test
+		func publishSnapshotSavesElementsInGroups() async throws {
+			let cache = DirectoryContentCacheMock()
+			cache.maxElementsPerSave = 2
+			cache.publishReturnValue = CloudItemList(items: [])
+
+			_ = try await cache.publishSnapshot(of: .root) { writer in
+				for item in rootItems + subFolderItems {
+					try writer.append(item)
+				}
+			}
+
+			#expect(cache.saveStartingAtReceivedInvocations.map(\.elements) == [Array(rootItems.prefix(2)), [rootItems[2], subFolderItems[0]], [subFolderItems[1]]])
+			#expect(cache.saveStartingAtReceivedInvocations.map(\.index) == [1, 3, 5])
+			#expect(cache.publishCallsCount == 1)
+		}
+
+		/// The last group is saved only after the fill, so its failure must still keep the snapshot from being published without it.
+		@Test
+		func publishSnapshotDiscardsSnapshotWhoseLastGroupCannotBeSaved() async {
+			let cache = DirectoryContentCacheMock()
+			cache.maxElementsPerSave = 2
+			cache.saveStartingAtClosure = { _, _, index in
+				if index == 3 {
+					throw CocoaError(.fileWriteOutOfSpace)
+				}
+			}
+
+			await #expect(throws: CocoaError.self) {
+				try await cache.publishSnapshot(of: .root) { writer in
+					for item in rootItems {
+						try writer.append(item)
+					}
+				}
+			}
+
+			#expect(cache.saveStartingAtReceivedInvocations.map(\.index) == [1, 3])
+			#expect(cache.discardCallsCount == 1)
+			#expect(!cache.publishCalled)
+		}
+
+		/// The second of three elements completes a group, so the third one is saved after the fill.
+		@Test(arguments: [(cancelledAfterFill: true, savedIndices: [Int64(1)]), (cancelledAfterFill: false, savedIndices: [1, 3])])
+		func publishSnapshotDiscardsSnapshotOfTaskCancelledAroundLastSave(cancelledAfterFill: Bool, savedIndices: [Int64]) async {
+			let cache = DirectoryContentCacheMock()
+			cache.maxElementsPerSave = 2
+			cache.publishReturnValue = CloudItemList(items: [])
+			cache.saveStartingAtClosure = { _, _, index in
+				if index == 3 {
+					withUnsafeCurrentTask { $0?.cancel() }
+				}
+			}
+			let items = rootItems
+
+			let listing = Task {
+				try await cache.publishSnapshot(of: .root) { writer in
+					for item in items {
+						try writer.append(item)
+					}
+					if cancelledAfterFill {
+						withUnsafeCurrentTask { $0?.cancel() }
+					}
+				}
+			}
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
+
+			#expect(cache.saveStartingAtReceivedInvocations.map(\.index) == savedIndices)
+			#expect(cache.discardCallsCount == 1)
+			#expect(!cache.publishCalled)
+		}
+
 		@Test
 		func discardUnpublishedSnapshot() throws {
 			let snapshot = try fillSnapshot(of: .root, with: rootItems)
@@ -216,9 +308,7 @@ extension UnitTests {
 
 		private func fillSnapshot(of folderPath: CloudPath, with items: [CloudItemMetadata]) throws -> DirectoryContentSnapshot {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: folderPath)
-			for (index, item) in items.enumerated() {
-				try cache.save(item, in: snapshot, index: Int64(index + 1))
-			}
+			try cache.save(items, in: snapshot, startingAt: 1)
 			return snapshot
 		}
 

@@ -101,6 +101,93 @@ extension UnitTests {
 			#expect(names.filter { $0 != deletedName } == otherItemList.items.map(\.name).sorted())
 		}
 
+		/// The listing reads the metadata of its items in groups. The deleted item is in the middle of the second one, whose metadata is read only after the first one was saved.
+		@Test
+		func fetchItemListLeavesOutOnlyItemDeletedMeanwhile() async throws {
+			let groupSize = LocalFileSystemProvider.maxItemsPerCoordination
+			for index in 0 ..< groupSize * 2 + 1 {
+				_ = try makeLocalFile(in: tmpDirURL, named: "file \(index)", content: "")
+			}
+			let enumerator = try #require(FileManager.default.enumerator(at: tmpDirURL, includingPropertiesForKeys: [], options: .skipsSubdirectoryDescendants))
+			let names = enumerator.compactMap { ($0 as? URL)?.lastPathComponent }
+			let deletedName = names[groupSize + groupSize / 2]
+			let deletedURL = tmpDirURL.appending(component: deletedName, directoryHint: .notDirectory)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				if count == 1 {
+					try? FileManager.default.removeItem(at: deletedURL)
+				}
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+
+			#expect(!FileManager.default.fileExists(atPath: deletedURL.path))
+			#expect(itemList.items.map(\.name).sorted() == names.filter { $0 != deletedName }.sorted())
+		}
+
+		@Test
+		func fetchItemListGivesWayToWriterThatAsksForSecondItem() async throws {
+			#expect(try await fetchItemListWithStuckWriter() == ["a", "b", "c"])
+		}
+
+		@Test
+		func fetchItemListThatGivesWayLeavesOutOnlyDeletedItem() async throws {
+			let deletedURL = tmpDirURL.appending(component: "c", directoryHint: .notDirectory)
+			let names = try await fetchItemListWithStuckWriter { removeItemRecordingFailure(at: deletedURL) }
+			#expect(names == ["a", "b"])
+		}
+
+		/// Something else writes `a` until the listing ended, so a listing that asked for `a` again would never end.
+		@Test
+		func fetchItemListCancelledWhileItWaitsForWriterEnds() async throws {
+			let urls = try ["a", "b"].map { try makeLocalFile(in: tmpDirURL, named: $0, content: "") }
+			let isWriting = TestSignal("The writer has the item")
+			let isListingEnded = DispatchSemaphore(value: 0)
+			let isListingWaiting = TestSignal("The listing waits")
+			let isListingCancelled = TestSignal("The listing is cancelled")
+			let provider = try makeProvider { _ in
+				isListingWaiting.fulfill()
+				await isListingCancelled.wait()
+			}
+			Thread.detachNewThread {
+				NSFileCoordinator().coordinate(writingItemAt: urls[0], options: [], error: nil) { _ in
+					isWriting.fulfill()
+					isListingEnded.wait()
+				}
+			}
+			defer {
+				isListingEnded.signal()
+			}
+			await isWriting.wait()
+			let listing = Task {
+				try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			}
+			await isListingWaiting.wait()
+			listing.cancel()
+			isListingCancelled.fulfill()
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
+		}
+
+		/// A timer that ran on would keep its file coordinator alive for seconds.
+		@Test
+		func fetchItemListEndsTimerOfGrantedAccess() async throws {
+			for name in ["a", "b"] {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			let isTimerCancelled = TestSignal("The timer is cancelled")
+			let provider = try makeProvider { _ in
+				do {
+					// Outlasts the wait below, so that only the cancellation can end it.
+					try await Task.sleep(for: testWaitTimeout * 10)
+				} catch {
+					isTimerCancelled.fulfill()
+					throw error
+				}
+			}
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			await isTimerCancelled.wait()
+		}
+
 		@Test
 		func fetchItemListWithNotFoundError() async {
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
@@ -137,6 +224,37 @@ extension UnitTests {
 			let items = itemList.items.sorted { $0.name < $1.name }
 			#expect(items.map(\.name) == ["dir", "file"])
 			#expect(items.map(\.cloudPath) == [CloudPath("/dir"), CloudPath("/file")])
+		}
+
+		@Test
+		func fetchItemListContinuesAfterManyHiddenItems() async throws {
+			for index in 0 ..< LocalFileSystemProvider.maxItemsPerCoordination * 10 {
+				_ = try makeLocalFile(in: tmpDirURL, named: ".\(index)", content: "")
+			}
+			let names = ["a", "b", "c"]
+			for name in names {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(itemList.items.map(\.name).sorted() == names)
+		}
+
+		/// Nothing in a temporary folder is in iCloud Drive, so the test itself reports the placeholder as an iCloud item. It then also creates the file under its real name, because the listing reads the metadata there. The enumeration is over by then, so it doesn't list that file.
+		@Test
+		func fetchItemListKeepsPlaceholderOfOffloadedItem() async throws {
+			let tmpDirURL: URL = tmpDirURL
+			for name in [".file.icloud", ".hiddenFile"] {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			let cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess, isUbiquitousItem: { url in
+				guard url.lastPathComponent == ".file.icloud" else {
+					return false
+				}
+				return FileManager.default.createFile(atPath: tmpDirURL.appending(component: "file", directoryHint: .notDirectory).path, contents: nil)
+			})
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			#expect(itemList.items.map(\.cloudPath) == [CloudPath("/file")])
 		}
 
 		@Test
@@ -314,7 +432,8 @@ extension UnitTests {
 		@Test
 		func uploadFileWithReplaceExistingKeepsOriginalIfFolderTakesNoNewFile() async throws {
 			let folderURL = try makeFolder(withFileNamed: "file")
-			try denyAddingFiles(to: folderURL)
+			// On a folder, `write` is the permission to create or rename files.
+			try deny("write", at: folderURL)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
 			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/dir/file"), mode: .replace) }
 			#expect((error as? CocoaError)?.code == .fileWriteNoPermission, "\(error)")
@@ -715,6 +834,18 @@ extension UnitTests {
 			#expect(itemList.items.map(\.name).sorted() == ["file", "locked"])
 		}
 
+		/// The listing must fail instead of leaving the item out, because the iOS app takes a missing item for a deleted one.
+		@Test
+		func fetchItemListWithUnreadableAttributesOfOneItem() async throws {
+			for name in ["file 0", "file 1", "file 2"] {
+				_ = try makeLocalFile(in: tmpDirURL, named: name, content: "")
+			}
+			try deny("readattr,readextattr", at: tmpDirURL.appending(component: "file 1", directoryHint: .notDirectory))
+			let error = try await #require(throws: (any Error).self) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
+			#expect((error as? CocoaError)?.code == .fileReadNoPermission, "\(error)")
+			try assertDirectoryContentCacheIsEmpty(provider.cache)
+		}
+
 		/// See the rationale on the metadata variant.
 		@Test
 		func downloadFileWithReadPermissionError() async throws {
@@ -819,11 +950,11 @@ extension UnitTests {
 				FileManager.default.createFile(atPath: dirURL.appending(component: name, directoryHint: .notDirectory).path, contents: nil, attributes: nil)
 			}
 			let recorder = SecurityScopedAccessRecorder()
-			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: recorder.securityScopedAccess)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: recorder.securityScopedAccess)
 			_ = recorder.takeEvents()
-			let cache = try #require(provider.cache as? DirectoryContentDBCache)
 			// A snapshot that fits on its first page is deleted when it's published, so its rows exist only until then.
-			recorder.isOperationFinished = { (try? rowCount(of: "entries", in: cache)) == 2 }
+			recorder.isOperationFinished = { (try? rowCount(of: "entries", in: cache.cache)) == 2 }
 			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil)
 			#expect([.start(dirURL.path), .stop(dirURL.path, isOperationFinished: true)] == recorder.takeEvents())
 		}
@@ -921,7 +1052,8 @@ extension UnitTests {
 				FileManager.default.createFile(atPath: dirURL.appending(component: name, directoryHint: .notDirectory).path, contents: nil, attributes: nil)
 			}
 			let recorder = SecurityScopedAccessRecorder()
-			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: recorder.securityScopedAccess)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: recorder.securityScopedAccess)
 			// Stopping the access to the folder is the last step of the fill, after every child was saved.
 			recorder.isOperationFinished = {
 				withUnsafeCurrentTask { $0?.cancel() }
@@ -933,7 +1065,8 @@ extension UnitTests {
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
 			recorder.isOperationFinished = { true }
 
-			try assertDirectoryContentCacheIsEmpty(provider.cache)
+			#expect(cache.saveCount == 3)
+			try assertDirectoryContentCacheIsEmpty(cache.cache)
 		}
 
 		@Test
@@ -1068,12 +1201,70 @@ extension UnitTests {
 			return folderURL
 		}
 
-		/// Denies everyone to create a file in the folder or to rename one there. Its files can still be deleted, which POSIX permissions can't express.
-		private func denyAddingFiles(to folderURL: URL) throws {
-			// The UUID stands for the group `everyone`. On a folder, `write` is the permission to add files.
-			let accessControlList = try #require(acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::deny:write\n"))
+		/**
+		 Lists the files `a`, `b` and `c` while something else writes `a` and then asks to write `b` through a second file coordinator, and returns the listed names.
+
+		 The writer can get `b` before the listing asks for it. Such an attempt doesn't reach the case, so it is repeated.
+
+		 - Parameter whileStuck: Runs while the writer and the listing wait for each other.
+		 */
+		private func fetchItemListWithStuckWriter(whileStuck: @escaping @Sendable () -> Void = { /* Nothing changes meanwhile. */ }) async throws -> [String] {
+			for _ in 0 ..< 10 {
+				let urls = try ["a", "b", "c"].map { try makeLocalFile(in: tmpDirURL, named: $0, content: "") }
+				let isWritingFirst = TestSignal("The writer has the first item")
+				let isListingWaiting = DispatchSemaphore(value: 0)
+				// Only the read of the whole group may limit its wait. If a read of a single item did too, it would fulfill this a second time, which fails the test.
+				let isWaitLimited = TestSignal("The listing limits its wait")
+				let isAskingForSecond = TestSignal("The writer asks for the second item")
+				let isWritingSecond = TestSignal("The writer has the second item")
+				let isStuck = OSAllocatedUnfairLock(initialState: false)
+				let provider = try makeProvider { _ in
+					isWaitLimited.fulfill()
+					isListingWaiting.signal()
+					await isAskingForSecond.wait()
+					try await Task.sleep(for: .milliseconds(200))
+					if isWritingSecond.fulfillmentCount == 0 {
+						isStuck.withLock { $0 = true }
+						whileStuck()
+					}
+				}
+				Thread.detachNewThread {
+					NSFileCoordinator().coordinate(writingItemAt: urls[0], options: [], error: nil) { _ in
+						isWritingFirst.fulfill()
+						_ = isListingWaiting.wait(timeout: testWaitDeadline())
+						// The timer that signals this starts before the listing asks for its items, so give the listing time to ask.
+						Thread.sleep(forTimeInterval: 0.2)
+						isAskingForSecond.fulfill()
+						NSFileCoordinator().coordinate(writingItemAt: urls[1], options: [], error: nil) { _ in
+							isWritingSecond.fulfill()
+						}
+					}
+				}
+				await isWritingFirst.wait()
+				let listing = Task {
+					try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+				}
+				let itemList = try await cancellingValue(of: listing)
+				await isWritingSecond.wait()
+				if isStuck.withLock({ $0 }) {
+					return itemList.items.map(\.name).sorted()
+				}
+			}
+			Issue.record("The writer never had to wait for the listing")
+			return []
+		}
+
+		private func makeProvider(sleep: @escaping @Sendable (Duration) async throws -> Void) throws -> LocalFileSystemProvider {
+			let cache = try DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)
+			return LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess, sleep: sleep)
+		}
+
+		/// Denies everyone the permissions of an access control list, which are finer than the POSIX ones.
+		private func deny(_ permissions: String, at url: URL) throws {
+			// The UUID stands for the group `everyone`.
+			let accessControlList = try #require(acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::deny:\(permissions)\n"))
 			defer { acl_free(UnsafeMutableRawPointer(accessControlList)) }
-			try #require(acl_set_file(folderURL.path, ACL_TYPE_EXTENDED, accessControlList) == 0, "errno \(errno)")
+			try #require(acl_set_file(url.path, ACL_TYPE_EXTENDED, accessControlList) == 0, "errno \(errno)")
 		}
 
 		/// Creates the file `/locked/file` and the folder `/locked/dir`, and takes every permission from `/locked` until the test ends.

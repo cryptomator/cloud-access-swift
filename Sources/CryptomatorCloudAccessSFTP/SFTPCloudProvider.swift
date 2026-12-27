@@ -68,13 +68,13 @@ public final class SFTPCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			return try cache.getPage(for: cloudPath, pageToken: pageToken)
 		}
 		return try await perform("fetchItemList(forFolderAt: \(cloudPath.path))", onlyReads: true) { operation in
-			try await cache.publishSnapshot(of: cloudPath) { snapshot in
-				try await operation.withChannel { try await fillCache(snapshot, path: operation.path(for: cloudPath), on: $0) }
+			try await cache.publishSnapshot(of: cloudPath) { writer in
+				try await operation.withChannel { try await fillCache(writer, path: operation.path(for: cloudPath), on: $0) }
 			}
 		}
 	}
 
-	private func fillCache(_ snapshot: DirectoryContentSnapshot, path: [UInt8], on channel: SFTPChannel) async throws {
+	private func fillCache(_ writer: DirectoryContentWriter, path: [UInt8], on channel: SFTPChannel) async throws {
 		let folder: SFTPHandle
 		do {
 			folder = try await channel.openFolder(at: path)
@@ -85,14 +85,12 @@ public final class SFTPCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 			}
 			throw SFTPError.status(status)
 		}
-		var index: Int64 = 0
 		try await channel.forEachEntry(of: folder) { entry in
 			guard let name = entry.listedName else {
 				return
 			}
 			let item = try await channel.followLink(entry.attributes, at: path + Array("/\(name)".utf8))
-			index += 1
-			try cache.save(item.metadata(at: snapshot.folderEnumerationPath.appendingPathComponent(name), isAlias: item.isLink), in: snapshot, index: index)
+			try writer.append(item.metadata(at: writer.folderEnumerationPath.appendingPathComponent(name), isAlias: item.isLink))
 		}
 		try await channel.close(folder)
 	}

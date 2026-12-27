@@ -66,20 +66,19 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 				return try directoryContentCache.getPage(for: cloudPath, pageToken: pageToken)
 			}
 			return try await restartingAfterDrop {
-				try await directoryContentCache.publishSnapshot(of: cloudPath) { snapshot in
-					try await fillCache(snapshot, path: path)
+				try await directoryContentCache.publishSnapshot(of: cloudPath) { writer in
+					try await fillCache(writer, path: path)
 				}
 			}
 		}
 	}
 
-	private func fillCache(_ snapshot: DirectoryContentSnapshot, path: SMBPath) async throws {
-		let cloudPath = snapshot.folderEnumerationPath
+	private func fillCache(_ writer: DirectoryContentWriter, path: SMBPath) async throws {
+		let cloudPath = writer.folderEnumerationPath
 		try await connection.withOpenItem(at: path, .readTarget) { folder in
 			guard folder.itemType == .folder else {
 				throw CloudProviderError.itemTypeMismatch
 			}
-			var index: Int64 = 0
 			try await folder.forEachEntry { entry in
 				guard let name = entry.name, SMBPath.isUsable(name) else {
 					CloudAccessDDLogDebug("SMBCloudProvider: skipping item \(entry.name ?? "without a valid name") in \(cloudPath.path), because no cloud path can name it")
@@ -88,9 +87,7 @@ public final class SMBCloudProvider: CloudProvider, ItemwiseFolderDeleting {
 				guard entry.itemType != .file || !TemporaryUploadName.matches(name) else {
 					return
 				}
-				index += 1
-				let metadata = SMBItem(itemType: entry.itemType, fileVersion: entry.version).metadata(at: cloudPath.appendingPathComponent(name))
-				try directoryContentCache.save(metadata, in: snapshot, index: index)
+				try writer.append(SMBItem(itemType: entry.itemType, fileVersion: entry.version).metadata(at: cloudPath.appendingPathComponent(name)))
 			}
 		}
 	}

@@ -227,23 +227,18 @@ extension UnitTests {
 
 		@Test
 		func fetchItemListWithTruncatedResponseLeavesNoRows() async throws {
-			let document = try #require(String(data: getTestData(forResource: "item-list", withExtension: "xml"), encoding: .utf8))
-			var end = document.startIndex
-			for _ in 0 ..< 3 {
-				end = try #require(document.range(of: "</d:response>", range: end ..< document.endIndex)).upperBound
-			}
-			try enqueueResponse(statusCode: 200, data: Data(document[..<end].utf8), for: baseURL)
+			let document = getMultistatusData(forHrefs: hrefsOfSavedGroup)
+			try enqueueResponse(statusCode: 200, data: document.dropLast("</d:multistatus>".utf8.count), for: baseURL)
 
 			let error = try await #require(throws: (any Error).self) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 			#expect(XMLParser.errorDomain == (error as NSError).domain)
 			try assertDirectoryContentCacheIsEmpty(provider.directoryContentCache)
 		}
 
-		/// The child before the oversized `href` is cached before the parsing aborts, so the empty cache shows that the failed fill was discarded.
 		@Test
 		func fetchItemListWithOversizedHrefLeavesNoRows() async throws {
 			let oversizedHref = baseURL.path + "/" + String(repeating: "b", count: WebDAVXMLLimits.maxTextLength)
-			try enqueueResponse(statusCode: 200, data: getMultistatusData(forHrefs: [baseURL.path + "/", baseURL.path + "/a.txt", oversizedHref]), for: baseURL)
+			try enqueueResponse(statusCode: 200, data: getMultistatusData(forHrefs: hrefsOfSavedGroup + [oversizedHref]), for: baseURL)
 
 			await #expect(throws: WebDAVProviderError.responseTooLarge) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 			try assertDirectoryContentCacheIsEmpty(provider.directoryContentCache)
@@ -1286,6 +1281,12 @@ extension UnitTests {
 			let responseStart = try #require(document.range(of: "<d:response>", options: .backwards, range: document.startIndex ..< hrefRange.lowerBound))
 			let responseEnd = try #require(document.range(of: "</d:response>", range: hrefRange.upperBound ..< document.endIndex))
 			return Data(document.replacingCharacters(in: responseStart.lowerBound ..< responseEnd.upperBound, with: "").utf8)
+		}
+
+		/// The listed folder and as many children as the cache saves at once, so that a listing which fails after them has already saved rows.
+		private var hrefsOfSavedGroup: [String] {
+			let names = (0 ..< provider.directoryContentCache.maxElementsPerSave).map { "\($0).txt" }
+			return ([""] + names).map { "\(baseURL.path)/\($0)" }
 		}
 
 		/// A listing whose first element has one attribute more than the cap, followed by a malformed tail.

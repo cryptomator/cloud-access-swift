@@ -19,11 +19,55 @@ package struct DirectoryContentSnapshot: Sendable {
 	package let folderEnumerationPath: CloudPath
 }
 
+/// Fills one snapshot, whose elements it numbers and saves in groups, because a transaction costs far more than the row that it adds.
+package final class DirectoryContentWriter {
+	private let snapshot: DirectoryContentSnapshot
+	private let cache: DirectoryContentCache
+	private var unsavedElements = [CloudItemMetadata]()
+	private var nextIndex: Int64 = 1
+
+	package var folderEnumerationPath: CloudPath {
+		return snapshot.folderEnumerationPath
+	}
+
+	init(snapshot: DirectoryContentSnapshot, cache: DirectoryContentCache) {
+		self.snapshot = snapshot
+		self.cache = cache
+	}
+
+	/// Saves the element once its group is complete, so an error can concern an element that was appended earlier. `publishSnapshot(of:fill:)` saves an incomplete last group.
+	package func append(_ element: CloudItemMetadata) throws {
+		unsavedElements.append(element)
+		if unsavedElements.count >= cache.maxElementsPerSave {
+			try saveUnsavedElements()
+		}
+	}
+
+	fileprivate func saveUnsavedElements() throws {
+		guard !unsavedElements.isEmpty else {
+			return
+		}
+		do {
+			try cache.save(unsavedElements, in: snapshot, startingAt: nextIndex)
+		} catch {
+			CloudAccessDDLogDebug("DirectoryContentWriter: saving \(unsavedElements.count) items of \(folderEnumerationPath.path) failed with error: \(error)")
+			throw error
+		}
+		nextIndex += Int64(unsavedElements.count)
+		unsavedElements.removeAll(keepingCapacity: true)
+	}
+}
+
 package protocol DirectoryContentCache: Sendable {
+	/// How many elements a `DirectoryContentWriter` collects for one `save(_:in:startingAt:)`.
+	var maxElementsPerSave: Int { get }
+
 	/**
-	 - Parameter index: The element's position in the snapshot. Positions start at 1 and must have no gaps, because pages are cut by position and end at the snapshot's element count.
+	 Saves all of the elements or, if it throws, none.
+
+	 - Parameter index: The first element's position in the snapshot. Positions start at 1 and must have no gaps, because pages are cut by position and end at the snapshot's element count.
 	 */
-	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws
+	func save(_ elements: [CloudItemMetadata], in snapshot: DirectoryContentSnapshot, startingAt index: Int64) throws
 
 	func discard(_ snapshot: DirectoryContentSnapshot) throws
 
@@ -48,12 +92,15 @@ package protocol DirectoryContentCache: Sendable {
 
 package extension DirectoryContentCache {
 	/**
-	 Fills a new snapshot of the folder, publishes it and returns its first page. If filling or publishing throws, or if the task is cancelled before the snapshot is published, the snapshot is discarded instead.
+	 Fills a new snapshot of the folder, publishes it and returns its first page. The last elements that `fill` appends are saved only after it returns. If filling, that save or publishing throws, or if the task is cancelled before the snapshot is published, the snapshot is discarded instead.
 	 */
-	func publishSnapshot(of folderEnumerationPath: CloudPath, fill: (DirectoryContentSnapshot) async throws -> Void) async throws -> CloudItemList {
+	func publishSnapshot(of folderEnumerationPath: CloudPath, fill: (DirectoryContentWriter) async throws -> Void) async throws -> CloudItemList {
 		let snapshot = DirectoryContentSnapshot(folderEnumerationPath: folderEnumerationPath)
 		do {
-			try await fill(snapshot)
+			let writer = DirectoryContentWriter(snapshot: snapshot, cache: self)
+			try await fill(writer)
+			try Task.checkCancellation()
+			try writer.saveUnsavedElements()
 			try Task.checkCancellation()
 			return try publish(snapshot)
 		} catch {
@@ -68,6 +115,7 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 	/// Declared after the database, so that the database is closed before the folder is deleted.
 	let temporaryDirectory: TemporaryDirectory
 	let maxPageSize: Int
+	package let maxElementsPerSave = 50
 
 	/// How many published snapshots of a folder that didn't fit on their first page stay readable. A snapshot that fits on its first page is deleted when it is published.
 	static let retainedSnapshotsPerFolder = 4
@@ -107,11 +155,13 @@ package struct DirectoryContentDBCache: DirectoryContentCache {
 		try DirectoryContentDBCache.migrator.migrate(dbWriter)
 	}
 
-	package func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
+	package func save(_ elements: [CloudItemMetadata], in snapshot: DirectoryContentSnapshot, startingAt index: Int64) throws {
 		try autoreleasepool {
-			_ = try dbWriter.write { db in
+			try dbWriter.write { db in
 				let statement = try db.cachedStatement(sql: DirectoryContentDBCache.insertSQL)
-				try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, element.version?.value, element.isAlias, snapshot.folderEnumerationPath])
+				for (index, element) in zip(index..., elements) {
+					try statement.execute(arguments: [snapshot.id.uuidString, index, element.name, element.itemType, element.lastModifiedDate?.timeIntervalSinceReferenceDate, element.size, element.version?.value, element.isAlias, snapshot.folderEnumerationPath])
+				}
 			}
 		}
 	}

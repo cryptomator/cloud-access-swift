@@ -133,8 +133,8 @@ public final class WebDAVCloudProvider: CloudProvider {
 		guard let inputStream = InputStream(url: tmpFileURL) else {
 			throw WebDAVProviderError.invalidResponse
 		}
-		return try await directoryContentCache.publishSnapshot(of: cloudPath) { snapshot in
-			let parser = CachePropfindResponseParser(XMLParser(stream: inputStream), responseURL: responseURL, cache: directoryContentCache, snapshot: snapshot)
+		return try await directoryContentCache.publishSnapshot(of: cloudPath) { writer in
+			let parser = CachePropfindResponseParser(XMLParser(stream: inputStream), responseURL: responseURL, writer: writer)
 			try parser.fillCache()
 			inputStream.close()
 		}

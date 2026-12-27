@@ -638,11 +638,14 @@ extension UnitTests {
 
 		@Test
 		func failedFillLeavesNoRows() async throws {
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = try PCloudCloudProvider(client: .mocked(), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: "a.txt"), #"{"isfolder":false,"name":"b.txt","modified":1792056600,"size":7}"#]))]
 
 			await #expect(throws: PCloudError.unexpectedContent) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 
-			try assertDirectoryContentCacheIsEmpty(provider.directoryContentCache)
+			#expect(cache.saveCount == 1)
+			try assertDirectoryContentCacheIsEmpty(cache.cache)
 		}
 
 		@Test

@@ -181,8 +181,8 @@ public final class PCloudCloudProvider: CloudProvider {
 				throw CloudProviderError.itemTypeMismatch
 			}
 			let itemList = try await withListing(of: item) { listing in
-				try await directoryContentCache.publishSnapshot(of: item.cloudPath) { snapshot in
-					try fillSnapshot(snapshot, from: listing, of: item, changeMark: changeMark)
+				try await directoryContentCache.publishSnapshot(of: item.cloudPath) { writer in
+					try fillSnapshot(with: writer, from: listing, of: item, changeMark: changeMark)
 				}
 			}
 			CloudAccessDDLogDebug("PCloudCloudProvider: fetchItemList(for: \(item.identifier)) received first page of \(itemList.items.count) items")
@@ -406,13 +406,12 @@ public final class PCloudCloudProvider: CloudProvider {
 	}
 
 	/**
-	 Saves the children of the listing in the snapshot and caches the items that the cache accepts (see `IdentifierCache.addOrUpdate(_:ifStillBelow:unchangedSince:)`), stopping at the next child once the task is cancelled.
+	 Appends the children of the listing to the snapshot and caches the items that the cache accepts (see `IdentifierCache.addOrUpdate(_:ifStillBelow:unchangedSince:)`), stopping at the next child once the task is cancelled.
 
 	 A name that a file and a folder share caches the folder, as `child(named:in:)` resolves it. Once a file overwrites a cached folder, the listing's folders are cached again, because that folder may be listed before the file. The overwrite drops the items cached below that folder, so they are looked up again. This happens even if the fill fails or is cancelled, and the fill's error is thrown afterwards. A cached folder that the listing no longer holds stays overwritten by the file.
 	 */
-	private func fillSnapshot(_ snapshot: DirectoryContentSnapshot, from listing: PCloudFolderListing, of folderItem: PCloudItem, changeMark: ChangeMark) throws {
-		let folderPath = snapshot.folderEnumerationPath
-		var index: Int64 = 0
+	private func fillSnapshot(with writer: DirectoryContentWriter, from listing: PCloudFolderListing, of folderItem: PCloudItem, changeMark: ChangeMark) throws {
+		let folderPath = writer.folderEnumerationPath
 		var overwroteCachedFolder = false
 		do {
 			try forEachChild(of: listing) { child in
@@ -426,8 +425,7 @@ public final class PCloudCloudProvider: CloudProvider {
 				if !child.isFolder, case let .saved(replacedItem) = outcome, replacedItem?.itemType == .folder {
 					overwroteCachedFolder = true
 				}
-				index += 1
-				try directoryContentCache.save(convertToCloudItemMetadata(child, at: childPath), in: snapshot, index: index)
+				try writer.append(convertToCloudItemMetadata(child, at: childPath))
 				return true
 			}
 		} catch {

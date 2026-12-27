@@ -66,6 +66,11 @@ private extension FileManager {
  Cloud paths are absolute and resolve against the root URL, so `CloudPath("/")` names the root URL itself and `CloudPath("/Documents/file.txt")` names `Documents/file.txt` below it. Every operation coordinates its access to the item at its cloud path with `NSFileCoordinator`. A move coordinates only its source.
  */
 public final class LocalFileSystemProvider: CloudProvider {
+	/// A coordinated read that waits for one of its items makes later writers of the others wait too, so the groups stay small. Larger ones are hardly faster.
+	static let maxItemsPerCoordination = 50
+	/// How long a coordinated read of several items waits before the items are read one by one. A program that writes one of them and then asks to write another one through a second file coordinator would otherwise wait for the read forever, and the read for the program.
+	private static let maxWaitForSeveralItems = Duration.seconds(5)
+
 	private let rootURL: URL
 	private let queue = OperationQueue()
 	private let shouldStopAccessingRootURL: Bool
@@ -73,6 +78,8 @@ public final class LocalFileSystemProvider: CloudProvider {
 	private let securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void)
 	/// Observes that the copy of an upload is complete and about to replace the file at the URL.
 	private let willReplaceFile: @Sendable (URL) -> Void
+	private let isUbiquitousItem: @Sendable (URL) -> Bool
+	private let sleep: @Sendable (Duration) async throws -> Void
 
 	/**
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. The first page of a listing reads the whole folder, whose items the provider saves on disk and returns page by page.
@@ -87,11 +94,13 @@ public final class LocalFileSystemProvider: CloudProvider {
 		try self.init(rootURL: rootURL, cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: maxPageSize), securityScopedAccess: securityScopedAccess, willReplaceFile: willReplaceFile)
 	}
 
-	init(rootURL: URL, cache: DirectoryContentCache, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void), willReplaceFile: @escaping @Sendable (URL) -> Void = { _ in }) {
+	init(rootURL: URL, cache: DirectoryContentCache, securityScopedAccess: (start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void), willReplaceFile: @escaping @Sendable (URL) -> Void = { _ in }, isUbiquitousItem: @escaping @Sendable (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) }, sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
 		precondition(rootURL.isFileURL)
 		self.rootURL = rootURL
 		self.securityScopedAccess = securityScopedAccess
 		self.willReplaceFile = willReplaceFile
+		self.isUbiquitousItem = isUbiquitousItem
+		self.sleep = sleep
 		self.shouldStopAccessingRootURL = securityScopedAccess.start(rootURL)
 		self.cache = cache
 	}
@@ -122,13 +131,13 @@ public final class LocalFileSystemProvider: CloudProvider {
 		if let pageToken {
 			return try cache.getPage(for: cloudPath, pageToken: pageToken)
 		}
-		return try await cache.publishSnapshot(of: cloudPath) { snapshot in
-			try await fillCache(snapshot, url: url)
+		return try await cache.publishSnapshot(of: cloudPath) { writer in
+			try await fillCache(writer, url: url)
 		}
 	}
 
-	private func fillCache(_ snapshot: DirectoryContentSnapshot, url: URL) async throws {
-		let cloudPath = snapshot.folderEnumerationPath
+	private func fillCache(_ writer: DirectoryContentWriter, url: URL) async throws {
+		let cloudPath = writer.folderEnumerationPath
 		let operation = "fillCache(\(cloudPath.path))"
 		try await withSecurityScopedAccess(to: url, operation) {
 			let readingIntent = NSFileAccessIntent.readingIntent(with: url)
@@ -136,7 +145,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 				try self.validateIsFolder(at: coordinatedURL)
 				return try self.readNames(ofFolderAt: coordinatedURL)
 			}
-			try await fillCacheAfterCheck(snapshot, url: url, childNames: childNames)
+			try await fillCacheAfterCheck(writer, url: url, childNames: childNames)
 		}
 	}
 
@@ -147,11 +156,15 @@ public final class LocalFileSystemProvider: CloudProvider {
 		}
 	}
 
-	/// Reads each item in an autorelease pool of its own, because the enumerator returns autoreleased URLs. Without it, the URLs of the whole folder would stay in memory, which can exceed the memory limit of the File Provider extension.
+	/**
+	 Returns the names of the folder's items. A slash in front marks the name of a hidden item, because no name holds a slash itself. The enumerator reads whether an item is hidden along with its name, which is much faster than reading it for each item later.
+
+	 Reads each item in an autorelease pool of its own, because the enumerator returns autoreleased URLs. Without it, the URLs of the whole folder would stay in memory, which can exceed the memory limit of the File Provider extension.
+	 */
 	private func readNames(ofFolderAt url: URL) throws -> TemporaryNameFile {
 		// The enumerator doesn't descend into subfolders, so it reports only an error of reading this folder. Without the handler, a folder that can't be read would list as empty.
 		var enumerationError: Error?
-		guard let directoryEnumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [], options: .skipsSubdirectoryDescendants, errorHandler: { _, error in
+		guard let directoryEnumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isHiddenKey], options: .skipsSubdirectoryDescendants, errorHandler: { _, error in
 			enumerationError = error
 			return false
 		}) else {
@@ -163,7 +176,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 					guard let childURL = directoryEnumerator.nextObject() as? URL else {
 						return true
 					}
-					try append(childURL.lastPathComponent)
+					try append((childURL.isHidden ? "/" : "") + childURL.lastPathComponent)
 					return false
 				}
 				if isFinished {
@@ -177,21 +190,13 @@ public final class LocalFileSystemProvider: CloudProvider {
 		return names
 	}
 
-	private func fillCacheAfterCheck(_ snapshot: DirectoryContentSnapshot, url: URL, childNames: TemporaryNameFile) async throws {
-		let cloudPath = snapshot.folderEnumerationPath
+	private func fillCacheAfterCheck(_ writer: DirectoryContentWriter, url: URL, childNames: TemporaryNameFile) async throws {
+		let cloudPath = writer.folderEnumerationPath
 		do {
-			var cachedItemsCount: Int64 = 0
-			while let childName = try childNames.next() {
-				try Task.checkCancellation()
-				guard let iCloudCompatibleChildURL = iCloudCompatibleURL(ofChildNamed: childName, in: url) else {
-					continue
-				}
-				do {
-					let childItemMetadata = try await getItemMetadata(forItemAt: iCloudCompatibleChildURL, parentCloudPath: cloudPath)
-					cachedItemsCount += 1
-					try cache.save(childItemMetadata, in: snapshot, index: cachedItemsCount)
-				} catch CloudProviderError.itemNotFound {
-					// Ignore item that can't be found anyway, this should not prevent fetching item list
+			while let childURLs = try nextChildURLs(from: childNames, in: url) {
+				for childItemMetadata in try await getItemMetadata(forExistingItemsAt: childURLs, parentCloudPath: cloudPath) {
+					try Task.checkCancellation()
+					try writer.append(childItemMetadata)
 				}
 			}
 			CloudAccessDDLogDebug("LocalFileSystemProvider: fillCache(\(cloudPath.path)) finished")
@@ -201,11 +206,30 @@ public final class LocalFileSystemProvider: CloudProvider {
 		}
 	}
 
-	/// Returns `nil` for a hidden item, which a listing leaves out. Runs in an autorelease pool of its own, because `isUbiquitousItem(at:)` leaves several kilobytes of autoreleased memory per call, and a listing doesn't suspend between hidden items, so nothing else would release it.
+	/// Returns the URLs of the next children that a listing doesn't leave out, at most `maxItemsPerCoordination`, or `nil` after the last one.
+	private func nextChildURLs(from childNames: TemporaryNameFile, in url: URL) throws -> [URL]? {
+		var childURLs = [URL]()
+		while childURLs.count < LocalFileSystemProvider.maxItemsPerCoordination, let childName = try childNames.next() {
+			try Task.checkCancellation()
+			if let childURL = iCloudCompatibleURL(ofChildNamed: childName, in: url) {
+				childURLs.append(childURL)
+			}
+		}
+		return childURLs.isEmpty ? nil : childURLs
+	}
+
+	/**
+	 Returns `nil` for an item that a listing leaves out: a hidden one, unless it is in iCloud and its name there has no leading dot.
+
+	 Runs in an autorelease pool of its own, because `FileManager.isUbiquitousItem(at:)` leaves several kilobytes of autoreleased memory per call. A listing doesn't suspend between hidden items, so nothing else would release it.
+
+	 - Parameter childName: A name as `readNames(ofFolderAt:)` returns it.
+	 */
 	private func iCloudCompatibleURL(ofChildNamed childName: String, in url: URL) -> URL? {
 		return autoreleasepool {
-			let childURL = url.appending(component: childName, directoryHint: .notDirectory)
-			guard !childURL.isHidden || FileManager.default.isUbiquitousItem(at: childURL) else {
+			let hiddenName = childName.removingUTF8Prefix("/")
+			let childURL = url.appending(component: hiddenName ?? childName, directoryHint: .notDirectory)
+			guard hiddenName == nil || isUbiquitousItem(childURL) else {
 				return nil
 			}
 			let iCloudCompatibleChildURL = url.appending(component: getItemName(forItemAt: childURL))
@@ -363,21 +387,36 @@ public final class LocalFileSystemProvider: CloudProvider {
 
 	// MARK: - Internal
 
+	private func coordinated<T>(_ intent: NSFileAccessIntent, _ operation: String, convert: @escaping @Sendable (Error) -> Error, body: @escaping @Sendable (URL) throws -> T) async throws -> T {
+		return try await coordinated([intent], operation, convert: convert) { try body($0[0]) }
+	}
+
 	/**
-	 Throws an error of the file coordinator itself as it is, and an error that `body` throws as `convert` maps it.
+	 Coordinates one access to several items, whose URLs `body` gets in the order of the intents. Throws an error of the file coordinator itself as it is, and an error that `body` throws as `convert` maps it.
 
 	 Uses a file coordinator per access, because accesses through the same file coordinator never wait for each other.
+
+	 - Parameter maxWait: How long to wait for the access, or `nil` for no limit. After that, the access is cancelled and the call throws `CocoaError.userCancelled`, unless `body` already runs.
 	 */
-	private func coordinated<T>(_ intent: NSFileAccessIntent, _ operation: String, convert: @escaping @Sendable (Error) -> Error, body: @escaping @Sendable (URL) throws -> T) async throws -> T {
+	private func coordinated<T>(_ intents: [NSFileAccessIntent], _ operation: String, maxWait: Duration? = nil, convert: @escaping @Sendable (Error) -> Error, body: @escaping @Sendable ([URL]) throws -> T) async throws -> T {
 		return try await withSDKContinuation { (resumer: Resumer<T>) in
-			NSFileCoordinator().coordinate(with: [intent], queue: queue) { error in
+			// `cancel()` can be called on any thread.
+			nonisolated(unsafe) let coordinator = NSFileCoordinator()
+			let timeout = maxWait.map { maxWait in
+				Task { @Sendable in
+					try await sleep(maxWait)
+					coordinator.cancel()
+				}
+			}
+			coordinator.coordinate(with: intents, queue: queue) { error in
+				timeout?.cancel()
 				if let error {
 					CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) failed coordinated access with error: \(error)")
 					resumer.resume(throwing: error)
 					return
 				}
 				do {
-					try resumer.resume(returning: body(intent.url))
+					try resumer.resume(returning: body(intents.map(\.url)))
 				} catch {
 					CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) failed with error: \(error)")
 					resumer.resume(throwing: convert(error))
@@ -482,6 +521,32 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let readingIntent = NSFileAccessIntent.readingIntent(with: url, options: .immediatelyAvailableMetadataOnly)
 		return try await coordinated(readingIntent, operation, convert: convertStandardError) { coordinatedURL in
 			try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath)
+		}
+	}
+
+	/// Reads the metadata of several items in one coordinated access, because the coordination of an access takes far longer than reading an item's metadata. Reads them one by one if that access isn't granted within `maxWaitForSeveralItems`. Leaves out an item that can't be found.
+	private func getItemMetadata(forExistingItemsAt urls: [URL], parentCloudPath: CloudPath) async throws -> [CloudItemMetadata] {
+		let operation = "getItemMetadata(forExistingItemsAt: \(urls.count) URLs, parentCloudPath: \(parentCloudPath.path))"
+		CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) called")
+		let readingIntents = urls.map { NSFileAccessIntent.readingIntent(with: $0, options: .immediatelyAvailableMetadataOnly) }
+		do {
+			return try await coordinated(readingIntents, operation, maxWait: urls.count > 1 ? LocalFileSystemProvider.maxWaitForSeveralItems : nil, convert: convertStandardError) { coordinatedURLs in
+				try zip(urls, coordinatedURLs).compactMap { url, coordinatedURL in
+					do {
+						return try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath)
+					} catch where self.convertStandardError(error) as? CloudProviderError == .itemNotFound {
+						CloudAccessDDLogDebug("LocalFileSystemProvider: skipping item \(url), because it can't be found: \(error)")
+						return nil
+					}
+				}
+			}
+		} catch CocoaError.userCancelled where urls.count > 1 {
+			var items = [CloudItemMetadata]()
+			for url in urls {
+				try Task.checkCancellation()
+				items += try await getItemMetadata(forExistingItemsAt: [url], parentCloudPath: parentCloudPath)
+			}
+			return items
 		}
 	}
 

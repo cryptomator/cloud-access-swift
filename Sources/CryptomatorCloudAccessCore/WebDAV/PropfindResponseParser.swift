@@ -262,26 +262,23 @@ final class PropfindResponseParser {
 }
 
 final class CachePropfindResponseParser {
-	let cache: DirectoryContentCache
-	let snapshot: DirectoryContentSnapshot
+	private let writer: DirectoryContentWriter
 	private let parser: PropfindResponseParser
-	private var elementsCached: Int64 = 0
 	private var isDirectory = false
 	/// The decoded path segments of the first usable element at the folder's depth, taken as the folder's own. The server may spell them differently from the request, and `String` equality treats canonically equivalent segments (NFC and NFD) as equal. Until that element arrives, an element's parent segments aren't compared with them.
 	private var folderSegments: [String]?
 	private let responseSegments: [String]
 
-	init(_ parser: XMLParser, responseURL: URL, cache: DirectoryContentCache, snapshot: DirectoryContentSnapshot) {
-		self.cache = cache
-		self.snapshot = snapshot
+	init(_ parser: XMLParser, responseURL: URL, writer: DirectoryContentWriter) {
+		self.writer = writer
 		self.responseSegments = responseURL.decodedPathSegments ?? []
 		self.parser = PropfindResponseParser(parser, responseURL: responseURL)
 	}
 
-	/// A failed cache save aborts the parsing, so that a snapshot missing an element is never published. Once the task is cancelled, the parsing stops at the next element.
+	/// A failed cache save aborts the parsing, but the last elements are saved only after this returns (see `DirectoryContentCache.publishSnapshot(of:fill:)`). Once the task is cancelled, the parsing stops at the next element.
 	/// - Throws: The error of a failed cache save, or `CancellationError`. `WebDAVProviderError.invalidResponse` if the response holds a second element at the folder's depth with another path, or no usable element of the folder itself. `CloudProviderError.itemTypeMismatch` if the folder's element is no collection. `WebDAVProviderError.responseTooLarge` if an element's text or the nesting exceeds `WebDAVXMLLimits`. Otherwise the parser's error.
 	func fillCache() throws {
-		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(snapshot.folderEnumerationPath) called")
+		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(writer.folderEnumerationPath) called")
 		try parser.parse { element in
 			try Task.checkCancellation()
 			try self.cacheElement(element)
@@ -292,7 +289,7 @@ final class CachePropfindResponseParser {
 		guard isDirectory else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(snapshot.folderEnumerationPath) finished")
+		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(writer.folderEnumerationPath) finished")
 	}
 
 	private func cacheElement(_ element: PropfindResponseElement) throws {
@@ -330,14 +327,7 @@ final class CachePropfindResponseParser {
 			CloudAccessDDLogDebug("CachePropfindResponseParser: skipping element \(element), because it isn't in the folder")
 			return
 		}
-		elementsCached += 1
-		let cloudPath = snapshot.folderEnumerationPath.appendingPathComponent(name)
-		let cloudItemMetadata = CloudItemMetadata(element, cloudPath: cloudPath)
-		do {
-			try cache.save(cloudItemMetadata, in: snapshot, index: elementsCached)
-		} catch {
-			CloudAccessDDLogDebug("CachePropfindResponseParser: caching element \(element) failed with error: \(error)")
-			throw error
-		}
+		let cloudPath = writer.folderEnumerationPath.appendingPathComponent(name)
+		try writer.append(CloudItemMetadata(element, cloudPath: cloudPath))
 	}
 }

@@ -19,11 +19,11 @@ extension UnitTests {
 		@Test
 		func responseWith403Status() throws {
 			let xmlParser = try getXMLParser(forResource: "403-status", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			let savedMetadata = cacheMock.saveInIndexReceivedInvocations.map(\.element)
-			let savedSnapshotIDs = cacheMock.saveInIndexReceivedInvocations.map(\.snapshot.id)
-			let savedCacheIndices = cacheMock.saveInIndexReceivedInvocations.map(\.index)
+			let savedMetadata = cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements)
+			let savedSnapshotIDs = cacheMock.saveStartingAtReceivedInvocations.map(\.snapshot.id)
+			let savedCacheIndices = cacheMock.saveStartingAtReceivedInvocations.map(\.index)
 			#expect([
 				CloudItemMetadata(name: "Gelöschte Dateien", cloudPath: .init("/Gelöschte Dateien"), itemType: .folder, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 09:51:59 GMT"), size: 0)
 			] == savedMetadata)
@@ -35,20 +35,20 @@ extension UnitTests {
 		@Test
 		func responseWithEmptyFolder() throws {
 			let xmlParser = try getXMLParser(forResource: "empty-folder", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(!cacheMock.saveInIndexCalled)
+			#expect(!cacheMock.saveStartingAtCalled)
 			assertCacheOnlySavedTo()
 		}
 
 		@Test
 		func responseWithFileAndFolder() throws {
 			let xmlParser = try getXMLParser(forResource: "file-and-folder", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			let savedMetadata = cacheMock.saveInIndexReceivedInvocations.map(\.element)
-			let savedSnapshotIDs = cacheMock.saveInIndexReceivedInvocations.map(\.snapshot.id)
-			let savedCacheIndices = cacheMock.saveInIndexReceivedInvocations.map(\.index)
+			let savedMetadata = cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements)
+			let savedSnapshotIDs = cacheMock.saveStartingAtReceivedInvocations.map(\.snapshot.id)
+			let savedCacheIndices = cacheMock.saveStartingAtReceivedInvocations.map(\.index)
 			#expect([
 				CloudItemMetadata(name: "0.txt", cloudPath: .init("/0.txt"), itemType: .file, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 9:49:41 GMT"), size: 54175),
 				CloudItemMetadata(name: "1.txt", cloudPath: .init("/1.txt"), itemType: .file, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 9:49:41 GMT"), size: 54175),
@@ -62,11 +62,11 @@ extension UnitTests {
 		@Test
 		func responseWithMalformattedDate() throws {
 			let xmlParser = try getXMLParser(forResource: "malformatted-date", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			let savedMetadata = cacheMock.saveInIndexReceivedInvocations.map(\.element)
-			let savedSnapshotIDs = cacheMock.saveInIndexReceivedInvocations.map(\.snapshot.id)
-			let savedCacheIndices = cacheMock.saveInIndexReceivedInvocations.map(\.index)
+			let savedMetadata = cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements)
+			let savedSnapshotIDs = cacheMock.saveStartingAtReceivedInvocations.map(\.snapshot.id)
+			let savedCacheIndices = cacheMock.saveStartingAtReceivedInvocations.map(\.index)
 			#expect([
 				CloudItemMetadata(name: "0.txt", cloudPath: .init("/0.txt"), itemType: .file, lastModifiedDate: nil, size: 54175),
 				CloudItemMetadata(name: "Gelöschte Dateien", cloudPath: .init("/Gelöschte Dateien"), itemType: .folder, lastModifiedDate: nil, size: 0)
@@ -78,15 +78,15 @@ extension UnitTests {
 
 		@Test
 		func responseWithCachingError() throws {
-			cacheMock.saveInIndexClosure = { _, _, index in
+			cacheMock.saveStartingAtClosure = { _, _, index in
 				if index == 2 {
 					throw CachingError.saveFailed
 				}
 			}
 			let xmlParser = try getXMLParser(forResource: "file-and-folder", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			#expect(throws: CachingError.saveFailed, "caching error") { try parser.fillCache() }
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1, 2])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1, 2])
 			assertCacheOnlySavedTo()
 		}
 
@@ -94,21 +94,21 @@ extension UnitTests {
 		func responseStopsAtTheNextElementOnceCancelled() async {
 			let cacheMock = cacheMock
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
-			cacheMock.saveInIndexClosure = { _, _, _ in withUnsafeCurrentTask { $0?.cancel() } }
+			cacheMock.saveStartingAtClosure = { _, _, _ in withUnsafeCurrentTask { $0?.cancel() } }
 			await #expect(throws: CancellationError.self) {
 				try await cancellingValue(of: Task {
-					let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: ["/folder/", "/folder/a.txt", "/other/", "/folder/b.txt"]), responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+					let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: ["/folder/", "/folder/a.txt", "/other/", "/folder/b.txt"]), responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 					try parser.fillCache()
 				})
 			}
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
 		@Test
 		func responseWithMalformattedXML() throws {
 			let xmlParser = try getXMLParser(forResource: "malformatted-xml", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			let error = try #require(throws: (any Error).self, "malformatted xml response") { try parser.fillCache() }
 			let nsError = error as NSError
 			#expect(XMLParser.errorDomain == nsError.domain)
@@ -117,7 +117,7 @@ extension UnitTests {
 		@Test
 		func responseWithMissingHref() throws {
 			let xmlParser = try getXMLParser(forResource: "missing-href", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			#expect(throws: WebDAVProviderError.invalidResponse, "missing href") { try parser.fillCache() }
 			assertNothingCached()
 		}
@@ -125,11 +125,11 @@ extension UnitTests {
 		@Test
 		func responseWithPartial404Status() throws {
 			let xmlParser = try getXMLParser(forResource: "partial-404-status", withExtension: "xml")
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			let savedMetadata = cacheMock.saveInIndexReceivedInvocations.map(\.element)
-			let savedSnapshotIDs = cacheMock.saveInIndexReceivedInvocations.map(\.snapshot.id)
-			let savedCacheIndices = cacheMock.saveInIndexReceivedInvocations.map(\.index)
+			let savedMetadata = cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements)
+			let savedSnapshotIDs = cacheMock.saveStartingAtReceivedInvocations.map(\.snapshot.id)
+			let savedCacheIndices = cacheMock.saveStartingAtReceivedInvocations.map(\.index)
 			#expect([
 				CloudItemMetadata(name: "0.txt", cloudPath: .init("/0.txt"), itemType: .file, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 9:49:41 GMT"), size: 54175),
 				CloudItemMetadata(name: "Gelöschte Dateien", cloudPath: .init("/Gelöschte Dateien"), itemType: .folder, lastModifiedDate: Date.date(fromRFC822: "Thu, 18 May 2017 09:51:59 GMT"), size: nil)
@@ -142,10 +142,10 @@ extension UnitTests {
 		@Test
 		func responseSkipsNamesThatAreNoSinglePathComponent() throws {
 			let xmlParser = getXMLParser(forHrefs: ["/", "/%2E%2E", "/%2e/", "/0.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect([CloudItemMetadata(name: "0.txt", cloudPath: .init("/0.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveInIndexReceivedInvocations.map(\.element))
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect([CloudItemMetadata(name: "0.txt", cloudPath: .init("/0.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements))
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
@@ -154,10 +154,10 @@ extension UnitTests {
 		func responseSkipsNamesWithEncodedSlash() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/a%2Fb", "/c%2fd/", "/folder/e%2Ff", "/folder/0.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect([CloudItemMetadata(name: "0.txt", cloudPath: .init("/folder/0.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveInIndexReceivedInvocations.map(\.element))
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect([CloudItemMetadata(name: "0.txt", cloudPath: .init("/folder/0.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements))
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
@@ -165,10 +165,10 @@ extension UnitTests {
 		func responseCachesNameStartingWithCombiningMark() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/folder/%CC%81report.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.name) == ["\u{301}report.txt"])
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/folder/\u{301}report.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.name) == ["\u{301}report.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/folder/\u{301}report.txt"])
 			assertCacheOnlySavedTo()
 		}
 
@@ -176,10 +176,10 @@ extension UnitTests {
 		func responseSkipsElementsThatAreNotOneLevelDeeper() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/folder/sub/deep.txt", "/", "/folder/ok.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect([CloudItemMetadata(name: "ok.txt", cloudPath: .init("/folder/ok.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveInIndexReceivedInvocations.map(\.element))
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect([CloudItemMetadata(name: "ok.txt", cloudPath: .init("/folder/ok.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements))
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
@@ -187,10 +187,10 @@ extension UnitTests {
 		func responseSkipsElementsOutsideTheFolder() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/other/sibling.txt", "/folder/ok.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect([CloudItemMetadata(name: "ok.txt", cloudPath: .init("/folder/ok.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveInIndexReceivedInvocations.map(\.element))
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect([CloudItemMetadata(name: "ok.txt", cloudPath: .init("/folder/ok.txt"), itemType: .file, lastModifiedDate: nil, size: nil)] == cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements))
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
@@ -199,9 +199,9 @@ extension UnitTests {
 		func responseAcceptsRepeatedFolderElement() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/folder", "/folder/ok.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/folder/ok.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/folder/ok.txt"])
 			assertCacheOnlySavedTo()
 		}
 
@@ -211,9 +211,9 @@ extension UnitTests {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/a/b"))
 			for hrefs in [["/a%2Fx/b/", "/a/b/", "/a/b/ok.txt"], ["/a/%FF/", "/a/b/", "/a/b/ok.txt"], ["/a/b/", "/a/x%2Fy", "/a/b/ok.txt"]] {
 				cacheMock = DirectoryContentCacheMock()
-				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/a/b/")), cache: cacheMock, snapshot: snapshot)
+				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/a/b/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 				try parser.fillCache()
-				#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/a/b/ok.txt"], "\(hrefs)")
+				#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/a/b/ok.txt"], "\(hrefs)")
 			}
 		}
 
@@ -223,9 +223,9 @@ extension UnitTests {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			for hrefs in [["/x%2Fy/early.txt", "/folder/", "/folder/ok.txt"], ["/x%2F%CC%81y/early.txt", "/folder/", "/folder/ok.txt"], ["/folder/", "/x%2Fy/late.txt", "/folder/ok.txt"]] {
 				cacheMock = DirectoryContentCacheMock()
-				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 				try parser.fillCache()
-				#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/folder/ok.txt"], "\(hrefs)")
+				#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/folder/ok.txt"], "\(hrefs)")
 			}
 		}
 
@@ -239,10 +239,10 @@ extension UnitTests {
 				["/a%2Fb/dav/folder/", "/dav/a%2Fb/folder/", "/dav/a%2fb/folder/ok.txt"]
 			] {
 				cacheMock = DirectoryContentCacheMock()
-				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/dav/a%2Fb/folder/")), cache: cacheMock, snapshot: snapshot)
+				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/dav/a%2Fb/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 				try parser.fillCache()
-				#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/folder/ok.txt"], "\(hrefs)")
-				#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1], "\(hrefs)")
+				#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/folder/ok.txt"], "\(hrefs)")
+				#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1], "\(hrefs)")
 				assertCacheOnlySavedTo()
 			}
 		}
@@ -252,10 +252,10 @@ extension UnitTests {
 		func responseSkipsUndecodableChildren() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/", "/folder/B%FCro.txt", "/folder/B%FCro/", "/folder/ok.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.cloudPath.path) == ["/folder/ok.txt"])
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.cloudPath.path) == ["/folder/ok.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1])
 			assertCacheOnlySavedTo()
 		}
 
@@ -263,7 +263,7 @@ extension UnitTests {
 		func responseWithUndecodableFolderElementThrows() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/B\u{FC}ro"))
 			let xmlParser = getXMLParser(forHrefs: ["/B%FCro/", "/B%FCro/a.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/B%C3%BCro/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/B%C3%BCro/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			#expect(throws: WebDAVProviderError.invalidResponse) { try parser.fillCache() }
 			assertNothingCached()
 		}
@@ -271,7 +271,7 @@ extension UnitTests {
 		@Test
 		func responseWithFolderElementThatIsNoCollectionThrows() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/file.txt"))
-			let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: ["/file.txt"]), responseURL: #require(URL(string: "/file.txt")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: ["/file.txt"]), responseURL: #require(URL(string: "/file.txt")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			#expect(throws: CloudProviderError.itemTypeMismatch) { try parser.fillCache() }
 			assertNothingCached()
 		}
@@ -280,7 +280,7 @@ extension UnitTests {
 		func responseWithSecondElementAtTheFoldersDepthThrows() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			for hrefs in [["/other/", "/folder/", "/folder/ok.txt"], ["/folder/", "/up.txt", "/folder/ok.txt"]] {
-				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+				let parser = try CachePropfindResponseParser(getXMLParser(forHrefs: hrefs), responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 				#expect(throws: WebDAVProviderError.invalidResponse, "\(hrefs)") { try parser.fillCache() }
 			}
 			assertNothingCached()
@@ -291,10 +291,10 @@ extension UnitTests {
 		func responseCachesElementsOfFolderInAnotherSpelling() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/B\u{FC}ro"))
 			let xmlParser = getXMLParser(forHrefs: ["/Bu%CC%88ro/", "/Bu%cc%88ro/a.txt", "http://example.com/B%C3%BCro/b.txt", "/Bu%CC%88ro//c.txt", "d.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "http://example.com/B%C3%BCro/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "http://example.com/B%C3%BCro/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.name) == ["a.txt", "b.txt", "c.txt", "d.txt"])
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1, 2, 3, 4])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.name) == ["a.txt", "b.txt", "c.txt", "d.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1, 2, 3, 4])
 			assertCacheOnlySavedTo()
 		}
 
@@ -302,10 +302,10 @@ extension UnitTests {
 		func responseCachesElementsBeforeTheFoldersOwnElement() throws {
 			let snapshot = DirectoryContentSnapshot(folderEnumerationPath: CloudPath("/folder"))
 			let xmlParser = getXMLParser(forHrefs: ["/folder/early.txt", "/folder/", "/folder/late.txt"])
-			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), cache: cacheMock, snapshot: snapshot)
+			let parser = try CachePropfindResponseParser(xmlParser, responseURL: #require(URL(string: "/folder/")), writer: DirectoryContentWriter(snapshot: snapshot, cache: cacheMock))
 			try parser.fillCache()
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.element.name) == ["early.txt", "late.txt"])
-			#expect(cacheMock.saveInIndexReceivedInvocations.map(\.index) == [1, 2])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.flatMap(\.elements).map(\.name) == ["early.txt", "late.txt"])
+			#expect(cacheMock.saveStartingAtReceivedInvocations.map(\.index) == [1, 2])
 			assertCacheOnlySavedTo()
 		}
 
@@ -316,7 +316,7 @@ extension UnitTests {
 		}
 
 		private func assertNothingCached() {
-			#expect(!cacheMock.saveInIndexCalled)
+			#expect(!cacheMock.saveStartingAtCalled)
 			assertCacheOnlySavedTo()
 		}
 	}

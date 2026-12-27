@@ -262,6 +262,28 @@ extension UnitTests {
 			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
 		}
 
+		/// The file overwrites the folder of its name in the first of three groups, and the listing's last group is incomplete.
+		@Test
+		func listingCachesItemsOfEveryGroupAndFolderOfSameName() async throws {
+			let requests = RequestRecorder()
+			let groupSize = provider.directoryContentCache.maxElementsPerSave
+			let files = (1 ... 2 * groupSize).map { PCloudMockResponse.fileEntry(id: UInt64(100 + $0), name: "file\($0)") }
+			let children = [PCloudMockResponse.folderEntry(id: 3, name: "x"), PCloudMockResponse.fileEntry(id: 5, name: "x")] + files
+			let fileNumbers = [1, groupSize, 2 * groupSize]
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: children)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 3, name: "x"), onRequest: requests.record)
+			] + fileNumbers.map { URLProtocolMock.handler(body: PCloudMockResponse.file(id: UInt64(100 + $0), name: "file\($0)"), onRequest: requests.record) }
+
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			for name in ["x"] + fileNumbers.map({ "file\($0)" }) {
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/\(name)"))
+			}
+
+			let parameters = try requests.requests.map(URLProtocolMock.formParameters)
+			#expect(parameters.map { $0["folderid"] ?? $0["fileid"] } == ["3"] + fileNumbers.map { "\(100 + $0)" })
+		}
+
 		@Test
 		func createFolderFindsCollidingFolder() async {
 			URLProtocolMock.requestHandler = [

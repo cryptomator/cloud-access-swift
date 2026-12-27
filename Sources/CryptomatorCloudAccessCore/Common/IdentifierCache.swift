@@ -106,6 +106,14 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 			}
 			return true
 		}
+
+		/// The item whose row the write replaced, or `nil` if there was none or the write was refused.
+		var replacedItem: Item? {
+			guard case let .saved(replacedItem) = self else {
+				return nil
+			}
+			return replacedItem
+		}
 	}
 
 	let dbQueue: DatabaseQueue
@@ -151,11 +159,28 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 	/// Caches an item that a read found, unless the parent is no longer the item cached at its path and connected to the root (see `connectedItems(along:in:)`), or a mutation changed the item's path or the item since the mark. A refusal leaves the row at the path as it is.
 	@discardableResult
 	func addOrUpdate(_ item: Item, ifStillBelow parentItem: Item, unchangedSince mark: ChangeMark) throws -> WriteOutcome {
+		return try addOrUpdate([item], ifStillBelow: parentItem, unchangedSince: mark)[0]
+	}
+
+	/**
+	 Caches items that a read found in the parent, in their order and each under the conditions of the overload for a single item. It runs one transaction and checks the parent once, because in a deep folder these two take most of the time of a single write.
+
+	 - Returns: The outcome of each item, in the order of the items.
+	 - Throws: An error of SQLite, after which none of the items is cached by this call.
+	 */
+	func addOrUpdate(_ items: [Item], ifStillBelow parentItem: Item, unchangedSince mark: ChangeMark) throws -> [WriteOutcome] {
 		try dbQueue.write { db in
-			guard try isConnected(parentItem, in: db), try !hasChanged(item, since: mark, in: db) else {
-				return .refused
+			// Both checks hold for all items, because saving an item changes no row of the parent or of a folder above it and records no change.
+			guard try isConnected(parentItem, in: db) else {
+				return items.map { _ in .refused }
 			}
-			return try .saved(replacing: save(item, in: db))
+			let hasNewerChange = try changeMark(in: db).generation > mark.generation
+			return try items.map { item in
+				guard try !hasNewerChange || !hasChanged(item, since: mark, in: db) else {
+					return .refused
+				}
+				return try .saved(replacing: save(item, in: db))
+			}
 		}
 	}
 

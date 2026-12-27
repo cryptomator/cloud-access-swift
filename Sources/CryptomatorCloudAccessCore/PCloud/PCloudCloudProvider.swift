@@ -406,13 +406,14 @@ public final class PCloudCloudProvider: CloudProvider {
 	}
 
 	/**
-	 Appends the children of the listing to the snapshot and caches the items that the cache accepts (see `IdentifierCache.addOrUpdate(_:ifStillBelow:unchangedSince:)`), stopping at the next child once the task is cancelled.
+	 Appends the children of the listing to the snapshot and caches the items that the cache accepts (see `IdentifierCache.addOrUpdate(_:ifStillBelow:unchangedSince:)`), stopping at the next child once the task is cancelled. The items before that child, or before one that fails the fill, are cached, except those of a group that can't be saved.
 
 	 A name that a file and a folder share caches the folder, as `child(named:in:)` resolves it. Once a file overwrites a cached folder, the listing's folders are cached again, because that folder may be listed before the file. The overwrite drops the items cached below that folder, so they are looked up again. This happens even if the fill fails or is cancelled, and the fill's error is thrown afterwards. A cached folder that the listing no longer holds stays overwritten by the file.
 	 */
 	private func fillSnapshot(with writer: DirectoryContentWriter, from listing: PCloudFolderListing, of folderItem: PCloudItem, changeMark: ChangeMark) throws {
 		let folderPath = writer.folderEnumerationPath
-		var overwroteCachedFolder = false
+		// With groups as large as the snapshot's, each item is cached before the snapshot saves its element. A test that acts between two elements relies on that.
+		var itemWriter = PCloudItemWriter(cache: identifierCache, folderItem: folderItem, changeMark: changeMark, maxItemsPerSave: directoryContentCache.maxElementsPerSave)
 		do {
 			try forEachChild(of: listing) { child in
 				try Task.checkCancellation()
@@ -421,20 +422,19 @@ public final class PCloudCloudProvider: CloudProvider {
 					return true
 				}
 				let childPath = folderPath.appendingPathComponent(child.name)
-				let outcome = try identifierCache.addOrUpdate(PCloudItem(cloudPath: childPath, metadata: child), ifStillBelow: folderItem, unchangedSince: changeMark)
-				if !child.isFolder, case let .saved(replacedItem) = outcome, replacedItem?.itemType == .folder {
-					overwroteCachedFolder = true
-				}
+				try itemWriter.append(PCloudItem(cloudPath: childPath, metadata: child))
 				try writer.append(convertToCloudItemMetadata(child, at: childPath))
 				return true
 			}
+			try itemWriter.saveUnsavedItems()
 		} catch {
-			if overwroteCachedFolder {
+			try? itemWriter.saveUnsavedItems()
+			if itemWriter.overwroteCachedFolder {
 				try? cacheFolders(of: listing, in: folderItem, changeMark: changeMark)
 			}
 			throw error
 		}
-		if overwroteCachedFolder {
+		if itemWriter.overwroteCachedFolder {
 			try cacheFolders(of: listing, in: folderItem, changeMark: changeMark)
 		}
 	}
@@ -469,5 +469,47 @@ public final class PCloudCloudProvider: CloudProvider {
 			throw PCloudError.unexpectedContent
 		}
 		return CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: lastModifiedDate, size: Int(truncatingIfNeeded: size), version: metadata.hash.map { CloudItemVersion(String($0)) })
+	}
+}
+
+/// Caches the listed children of a folder in groups, because each save costs a transaction and a check of the folder and of all folders above it.
+private struct PCloudItemWriter {
+	private let cache: IdentifierCache<PCloudItem>
+	private let folderItem: PCloudItem
+	private let changeMark: ChangeMark
+	private let maxItemsPerSave: Int
+	private var unsavedItems = [PCloudItem]()
+	/// Whether a saved file took the row of a folder of its name.
+	private(set) var overwroteCachedFolder = false
+
+	init(cache: IdentifierCache<PCloudItem>, folderItem: PCloudItem, changeMark: ChangeMark, maxItemsPerSave: Int) {
+		self.cache = cache
+		self.folderItem = folderItem
+		self.changeMark = changeMark
+		self.maxItemsPerSave = maxItemsPerSave
+	}
+
+	/// Saves the item once its group is complete. The caller saves an incomplete last group.
+	mutating func append(_ item: PCloudItem) throws {
+		unsavedItems.append(item)
+		if unsavedItems.count >= maxItemsPerSave {
+			try saveUnsavedItems()
+		}
+	}
+
+	/// Drops the items also if saving them fails. Their paths then keep the rows that they had.
+	mutating func saveUnsavedItems() throws {
+		guard !unsavedItems.isEmpty else {
+			return
+		}
+		defer {
+			unsavedItems.removeAll(keepingCapacity: true)
+		}
+		let outcomes = try cache.addOrUpdate(unsavedItems, ifStillBelow: folderItem, unchangedSince: changeMark)
+		for (item, outcome) in zip(unsavedItems, outcomes) {
+			if item.itemType == .file, outcome.replacedItem?.itemType == .folder {
+				overwroteCachedFolder = true
+			}
+		}
 	}
 }

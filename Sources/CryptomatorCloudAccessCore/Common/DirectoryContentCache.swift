@@ -59,7 +59,7 @@ package final class DirectoryContentWriter {
 }
 
 package protocol DirectoryContentCache: Sendable {
-	/// How many elements a `DirectoryContentWriter` collects for one `save(_:in:startingAt:)`.
+	/// How many elements a `DirectoryContentWriter` collects for one `save(_:in:startingAt:)`. A pCloud listing caches its identifiers in groups of the same size.
 	var maxElementsPerSave: Int { get }
 
 	/**

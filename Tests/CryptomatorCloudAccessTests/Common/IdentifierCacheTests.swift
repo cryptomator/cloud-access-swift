@@ -476,6 +476,20 @@ extension UnitTests {
 			#expect(cache.get(secondChild.cloudPath) == nil)
 		}
 
+		/// Two listed items can share a name, so the second one replaces the row that the first one got in the same group.
+		@Test
+		func groupSavesItemsOfOneNameInOrder() throws {
+			let cache = try IdentifierCache<BoxItem>()
+			let folder = BoxItem(cloudPath: CloudPath("/x"), identifier: "3", itemType: .folder)
+			let file = BoxItem(cloudPath: CloudPath("/x"), identifier: "5", itemType: .file)
+
+			let outcomes = try cache.addOrUpdate([folder, file], ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+
+			#expect(outcomes.map(\.didSave) == [true, true])
+			#expect(outcomes.map(\.replacedItem) == [nil, folder])
+			#expect(cache.get(CloudPath("/x")) == file)
+		}
+
 		// MARK: - Change Records
 
 		private static let parent = ProbeItem.folder("/p", 100)
@@ -536,6 +550,19 @@ extension UnitTests {
 
 			#expect(try cache.writeRead(item, parent, mark))
 			#expect(cache.holds(item))
+		}
+
+		@Test
+		func groupRefusesOnlyItemThatChanged() throws {
+			let cache = try IdentifierCache<BoxItem>()
+			let children = ["a", "b", "c"].map { BoxItem(cloudPath: CloudPath("/\($0)"), identifier: $0, itemType: .file) }
+			let mark = try cache.changeMark()
+			try cache.invalidate(children[1])
+
+			let outcomes = try cache.addOrUpdate(children, ifStillBelow: BoxItem.rootItem, unchangedSince: mark)
+
+			#expect(outcomes.map(\.didSave) == [true, false, true])
+			#expect(children.map { cache.get($0.cloudPath) } == [children[0], nil, children[2]])
 		}
 
 		@Test(arguments: CacheKind.allCases)

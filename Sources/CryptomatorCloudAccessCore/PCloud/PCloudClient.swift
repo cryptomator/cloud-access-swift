@@ -11,7 +11,7 @@ import Foundation
 /**
  Sends pCloud API requests for one account on a `SplitURLSession`.
 
- Every call is a form-encoded `POST` to the API host of the login, with the login's access token in its body. Uploads send the token in the query, and downloads send only the download tag of their file link as a cookie. Reads are retried after transient failures; mutations, uploads and downloads aren't.
+ Every call except a transfer is a form-encoded `POST` to the API host of the login, with the login's access token in its body. Uploads send the token in the `Authorization` header, and downloads send only the download tag of their file link as a cookie. Reads are retried after transient failures; mutations, uploads and downloads aren't.
 
  Log lines omit request and response bodies, which carry the access token, the file-link path and the download tag. They show a file-link URL only as its origin. Thrown errors never contain a request URL.
  */
@@ -103,9 +103,11 @@ final class PCloudClient: SplitSessionClient, Sendable {
 	func upload(fromFile fileURL: URL, parentID: UInt64, name: String, ifHash hash: UInt64?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> PCloudUploadedFile {
 		let login = try tokenSource.login()
 		let condition = hash.map { [("ifhash", String($0))] } ?? []
-		let parameters = [("access_token", login.accessToken), ("folderid", String(parentID)), ("filename", name), ("nopartial", "1")] + condition + PCloudClient.formatParameters
+		let parameters = [("folderid", String(parentID)), ("filename", name), ("nopartial", "1")] + condition + PCloudClient.formatParameters
 		var request = try HTTPClientSupport.request("POST", HTTPClientSupport.url(host: login.apiHost, percentEncodedPath: "/uploadfile", parameters: parameters))
 		request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+		// The token stays out of the query, because the system logs the URL of a failed request.
+		request.setValue("Bearer \(login.accessToken)", forHTTPHeaderField: "Authorization")
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			return try PCloudJSON.uploadedFile(in: PCloudClient.successfulBody(of: outcome))

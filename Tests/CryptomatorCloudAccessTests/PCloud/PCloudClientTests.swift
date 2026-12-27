@@ -103,9 +103,10 @@ extension UnitTests {
 			#expect(request.httpMethod == "POST")
 			#expect(request.url?.path == "/uploadfile")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+			#expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(PCloudCredential.stubAccessToken)")
 			let query = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedQuery })
 			#expect(query.contains("filename=a%2Bb.txt"), "\(query)")
-			#expect(try ["access_token": PCloudCredential.stubAccessToken, "folderid": "3", "filename": "a+b.txt", "nopartial": "1", "iconformat": "id", "timeformat": "timestamp"] == URLProtocolMock.queryParameters(of: request))
+			#expect(try URLProtocolMock.queryParameters(of: request) == ["folderid": "3", "filename": "a+b.txt", "nopartial": "1", "iconformat": "id", "timeformat": "timestamp"])
 			#expect(Data("content".utf8) == request.httpBody)
 		}
 

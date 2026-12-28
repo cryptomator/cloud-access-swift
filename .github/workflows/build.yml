@@ -56,6 +56,24 @@ jobs:
         run: |
           sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
           xcodebuild -version
+      - &slim-simulator
+        name: Slim the simulator
+        # Turns off background services that the tests don't need, because they slow down the simulator's boot and the tests. The simulator stays off, so its first boot, in the step that runs the tests, is already slim.
+        # If this step fails, the tests only run slower.
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/simslim.tar.gz" "https://github.com/MobAI-App/simslim/releases/download/v$SIMSLIM_VERSION/simslim-v$SIMSLIM_VERSION-macos-arm64.tar.gz"
+          echo "$SIMSLIM_SHA256  $RUNNER_TEMP/simslim.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/simslim.tar.gz" -C "$RUNNER_TEMP" simslim
+          udids=$(xcrun simctl list devices available -j | jq -er --arg name "$DEVICE" '.devices[][] | select(.name == $name) | .udid')
+          for udid in $udids; do
+            "$RUNNER_TEMP/simslim" on "$udid" --no-boot
+          done
+        env:
+          SIMSLIM_VERSION: '0.19.1'
+          SIMSLIM_SHA256: '75327b3b300e9c02e7f1230f6e560be91fb4fd3cccc679e3407cb3d5b2e4200d'
       - name: Install SwiftFormat and SwiftLint and run process.sh script
         background: true
         run: |
@@ -190,6 +208,7 @@ jobs:
         run: |
           sudo xcode-select -s "/Applications/Xcode_$(cat .xcode-version).app"
           xcodebuild -version
+      - *slim-simulator
       - name: Build
         run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH COMPILATION_CACHE_ENABLE_CACHING=YES | xcbeautify
       - name: Determine previous attempt

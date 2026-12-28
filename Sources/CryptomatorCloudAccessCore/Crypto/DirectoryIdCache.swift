@@ -6,6 +6,7 @@
 //  Copyright © 2020 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCryptoLib
 import Foundation
 import GRDB
 import os
@@ -422,6 +423,6 @@ final class DirectoryIdCache: Sendable {
 	}
 
 	private func key(_ cleartextPath: CloudPath) -> String {
-		return cleartextPath.path.precomposedStringWithCanonicalMapping
+		return cleartextPath.path.nfcNormalized()
 	}
 }

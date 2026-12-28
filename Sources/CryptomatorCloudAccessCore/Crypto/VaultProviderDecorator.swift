@@ -6,6 +6,7 @@
 //  Copyright © 2026 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCryptoLib
 import Foundation
 
 /// Wraps an error of a move's `onCommit`, so that no layer below converts it or takes it for a move that changed something. Its description names no detail of the underlying error, so that a provider's failure log doesn't print the caller's error.
@@ -428,11 +429,11 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		return CloudItemMetadata(name: CloudPath.root.lastPathComponent, cloudPath: .root, itemType: .folder, lastModifiedDate: metadata.lastModifiedDate, size: nil)
 	}
 
-	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source. `String` equality takes canonically equivalent spellings for equal, as the cryptor encrypts names in NFC.
+	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source. Names are compared in the form in which the cryptor encrypts them, which `String` equality doesn't match for every name (e.g. with U+0F73 before or after another combining mark).
 	private func checkTarget(_ cleartextTargetCloudPath: CloudPath, isOutside cleartextSourceCloudPath: CloudPath) throws {
 		let sourceComponents = cleartextSourceCloudPath.pathComponents
 		let targetComponents = cleartextTargetCloudPath.pathComponents
-		if targetComponents.count > sourceComponents.count, targetComponents.starts(with: sourceComponents) {
+		if targetComponents.count > sourceComponents.count, targetComponents.starts(with: sourceComponents, by: { $0.nfcNormalized().utf8.elementsEqual($1.nfcNormalized().utf8) }) {
 			throw CloudProviderError.invalidPath
 		}
 	}

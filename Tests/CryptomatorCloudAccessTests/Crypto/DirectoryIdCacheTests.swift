@@ -370,6 +370,19 @@ extension UnitTests {
 			#expect(try cache.get(writtenPath.appendingPathComponent("sub")) == nil)
 		}
 
+		/// Foundation's `precomposedStringWithCanonicalMapping` turns the first name into the second.
+		@Test
+		func keysNameWithCombiningMarkAfterCharacterAboveBMPOnItsOwn() throws {
+			let dirId = Data("foobar".utf8)
+			let otherDirId = Data("other".utf8)
+
+			try cache.addOrUpdate(CloudPath("/\u{10041}\u{308}"), dirId: dirId)
+			try cache.addOrUpdate(CloudPath("/\u{C4}"), dirId: otherDirId)
+
+			#expect(try dirId == cache.get(CloudPath("/\u{10041}\u{308}")))
+			#expect(try otherDirId == cache.get(CloudPath("/\u{C4}")))
+		}
+
 		@Test
 		func verifiedDirectoryReadsEachDirFileInItsParentsDirectory() async throws {
 			let reads = OSAllocatedUnfairLock(initialState: [String]())

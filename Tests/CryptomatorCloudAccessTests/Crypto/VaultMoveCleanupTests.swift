@@ -241,6 +241,13 @@ extension UnitTests {
 			await #expect(throws: CryptorMockError.notMocked) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory"), to: CloudPath("/Directory 1")) }
 		}
 
+		/// Both spellings of the folder encrypt to the same name, although they aren't equal as a `String`.
+		@Test(arguments: VaultTestFormat.allCases)
+		func moveFolderIntoItselfUnderReorderedCombiningMarksThrowsInvalidPath(format: VaultTestFormat) async throws {
+			let fixture = try format.makeCommittingFixture()
+			await #expect(throws: CloudProviderError.invalidPath) { try await fixture.decorator.moveFolder(from: CloudPath("/a\u{305}\u{F73}"), to: CloudPath("/a\u{F73}\u{305}/b")) }
+		}
+
 		/// The dir IDs cached for both paths can be stale, so the next use of the target reads its dir file.
 		@Test(arguments: VaultTestFormat.allCases)
 		func hookedMoveDropsCachedDirIds(format: VaultTestFormat) async throws {

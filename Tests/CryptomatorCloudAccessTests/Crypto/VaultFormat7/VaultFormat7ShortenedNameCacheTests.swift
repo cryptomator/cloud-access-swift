@@ -173,6 +173,19 @@ extension UnitTests {
 			#expect(original.path == "/foo/bar/d/2/30/\(longName)")
 		}
 
+		/// Cryptolib can't decrypt a name spelled with U+212A KELVIN SIGN for `K`, so a name file holding it doesn't name the item.
+		@Test
+		func getOriginalPathWithCanonicallyEquivalentSpelling() async {
+			let longName = "\(String(repeating: "K", count: 217)).c9r"
+			let shortened = CloudPath("/foo/bar/d/2/30/\(shortenedNameHash(of: longName, encoding: .base64url)).c9s")
+
+			await #expect(throws: VaultFormatError.invalidNameFile) {
+				try await cache.getOriginalPath(shortened) { _ in
+					return Data("\u{212A}\(longName.dropFirst())".utf8)
+				}
+			}
+		}
+
 		/// A name that isn't longer than the threshold isn't shortened, so the inflated path would address another item than the listed `.c9s`. The name file is rejected even though its name hashes to the `.c9s` name.
 		@Test
 		func getOriginalPathWithNameNotLongerThanThreshold() async {

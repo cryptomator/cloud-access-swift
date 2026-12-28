@@ -1,5 +1,5 @@
 {
-  "originHash" : "07889d4b0e118c6c95cf51ed38cca1f65244ec41ce2801069614670ba221a3b0",
+  "originHash" : "9650e46c8337b01c1d7fa3463d9fa63c4baa71ac2ade03a3b11e3ca50ea8fdb9",
   "pins" : [
     {
       "identity" : "appauth-ios",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/cryptomator/cryptolib-swift.git",
       "state" : {
-        "revision" : "b5a31ae54b007441bf3ac042253ccbf29655effa",
-        "version" : "3.1.1"
+        "revision" : "91881bc71cf2f194f2b99faf62a2771b39cf138b",
+        "version" : "3.2.0"
       }
     },
     {

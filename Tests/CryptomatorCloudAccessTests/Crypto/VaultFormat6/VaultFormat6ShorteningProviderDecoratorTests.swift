@@ -41,10 +41,11 @@ extension UnitTests {
 		/// A name of 129 characters, which old Cryptomator versions shortened and current ones keep.
 		private let legacyOriginalName = "0" + String(repeating: "A", count: 128)
 		private let legacyShortenedName = "TZWGC22CUSVOSQATCBD3274ZQV7ZI53A.lng"
-		/// A legacy name whose spelling with U+212A KELVIN SIGN for its last `K` equals it as a `String` and shortens to the same name, because the name is hashed in NFC. Cryptolib can't decrypt that spelling.
+		/// A legacy name whose spelling with U+212A KELVIN SIGN for its last `K` equals it as a `String` but shortens to another name. Cryptolib can't decrypt that spelling.
 		private let legacyOriginalNameWithK = "0" + String(repeating: "K", count: 128)
 		private let legacyOriginalNameWithKelvinSign = "0" + String(repeating: "K", count: 127) + "\u{212A}"
 		private let legacyShortenedNameWithK = "GZFZP46N7NNDDAFEEDBD52V5HV4UQVDA.lng"
+		private let legacyShortenedNameWithKelvinSign = "JEMKGZKMGE27T7CGLVLJLSKTG5E26ZEM.lng"
 		private var legacyFolders: Set<String> {
 			VaultTestFormat.rootDirectoryAncestors.union([legacyDirPath])
 		}
@@ -278,17 +279,17 @@ extension UnitTests {
 		}
 
 		/**
-		 A name file written outside Cryptomator can hold the original name with U+212A KELVIN SIGN, which shortens to the same name as the original name that the page lists. The mock finds a fixture item by `String` equality, so the lookup of that spelling reports the original item under the requested spelling, as Google Drive reports a name.
+		 A `.lng` file and its name file written outside Cryptomator can stand for the listed original name spelled with U+212A KELVIN SIGN. The mock finds a fixture item by `String` equality, so the lookup of that spelling reports the original item under the requested spelling, as Google Drive reports a name.
 
 		 The duplicate filter keeps a path's first entry, and the mock lists the original name first, so the provider reverses its pages to let the restored spelling come first.
 		 */
 		@Test
 		func fetchItemListKeepsOriginalNameWhenALegacyNameRestoresToACanonicallyEquivalentSpelling() async throws {
-			let files = legacyFiles(legacyShortenedNameWithK, nameFileContent: legacyOriginalNameWithKelvinSign).merging(["\(legacyDirPath)/\(legacyOriginalNameWithK)": Data()]) { $1 }
+			let files = legacyFiles(legacyShortenedNameWithKelvinSign, nameFileContent: legacyOriginalNameWithKelvinSign).merging(["\(legacyDirPath)/\(legacyOriginalNameWithK)": Data()]) { $1 }
 			let provider = CloudProviderMock(folders: legacyFolders, files: files, reversesPages: true)
 			provider.moveHook = { throw CloudProviderError.itemAlreadyExists }
 			let listedItems = try await provider.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil).items
-			#expect(listedItems.map(\.name) == [legacyShortenedNameWithK, legacyOriginalNameWithK])
+			#expect(listedItems.map(\.name) == [legacyShortenedNameWithKelvinSign, legacyOriginalNameWithK])
 			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
 			#expect(itemList.items.map { Array($0.name.utf8) } == [Array(legacyOriginalNameWithKelvinSign.utf8), Array(legacyOriginalNameWithK.utf8)])

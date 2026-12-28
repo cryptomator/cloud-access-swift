@@ -54,9 +54,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemMetadata(for: item)
+		return try await preflight.read(at: cloudPath) { try await fetchItemMetadata(for: $0) }
 	}
 
 	@concurrent
@@ -73,9 +71,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let (item, parentItem) = try await preflight.resolveWithParent(at: cloudPath)
-		try Task.checkCancellation()
-		let metadata = try await downloadFile(for: item, in: parentItem, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await preflight.read(at: cloudPath) { try await downloadFile(for: $0, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation) }
 		phases.completeTransfer()
 		return metadata
 	}
@@ -96,20 +92,24 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		return try await preflight.performUpload(to: cloudPath, mode: mode) {
-			// For `.createOnly`, the preflight only reports the file at the name, because `uploadLargeFile` may replace an empty one. It refuses any other file, and `uploadSmallFile` refuses every file.
-			let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, mode: mode == .createOnly ? .replace : mode)
-			let phases = Progress.phases(of: progress, 999)
-			let metadata = try await uploadFile(upload, to: cloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
-			phases.completeTransfer()
-			return metadata
+			try await preflight.correctingFoldersIfMissing(onPathOf: cloudPath) {
+				// For `.createOnly`, the preflight only reports the file at the name, because `uploadLargeFile` may replace an empty one. It refuses any other file, and `uploadSmallFile` refuses every file.
+				let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, mode: mode == .createOnly ? .replace : mode)
+				let phases = Progress.phases(of: progress, 999)
+				let metadata = try await uploadFile(upload, to: cloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+				phases.completeTransfer()
+				return metadata
+			}
 		}
 	}
 
 	@concurrent
 	public func createFolder(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let creation = try await preflight.prepareCreateFolder(at: cloudPath)
-		try await createFolder(creation, with: cloudPath.lastPathComponent)
+		try await preflight.correctingFoldersIfMissing(onPathOf: cloudPath) {
+			let creation = try await preflight.prepareCreateFolder(at: cloudPath)
+			try await createFolder(creation, with: cloudPath.lastPathComponent)
+		}
 	}
 
 	@concurrent
@@ -129,22 +129,27 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	@concurrent
 	public func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .file, operation: "moveFile")
-		try await moveItem(move, to: targetCloudPath)
+		try await preflight.correctingFoldersIfMissing(onPathOf: targetCloudPath) {
+			let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .file, operation: "moveFile")
+			try await moveItem(move, to: targetCloudPath)
+		}
 	}
 
 	@concurrent
 	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .folder, operation: "moveFolder")
-		try await moveItem(move, to: targetCloudPath)
+		try await preflight.correctingFoldersIfMissing(onPathOf: targetCloudPath) {
+			let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .folder, operation: "moveFolder")
+			try await moveItem(move, to: targetCloudPath)
+		}
 	}
 
 	// MARK: - Operations
 
-	private func fetchItemMetadata(for item: MicrosoftGraphItem) async throws -> CloudItemMetadata {
-		let driveItem = try await perform { try await client.item(at: address(of: item)) }
-		return try convertToCloudItemMetadata(driveItem, for: item)
+	private func fetchItemMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let driveItem = try await perform { try await client.item(at: address(of: read.item)) }
+		try Self.checkIsAtPath(driveItem, of: read)
+		return try convertToCloudItemMetadata(driveItem, for: read.item)
 	}
 
 	private func fetchItemList(for item: MicrosoftGraphItem, pageToken: String?, changeMark: ChangeMark) async throws -> CloudItemList {
@@ -190,20 +195,19 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		return CloudItemList(items: items, nextPageToken: collection.nextLink)
 	}
 
-	/// Whether the item, or the cached row of the folder that holds it, is a remote item, in which case the request reaches the remote item's target or an item inside it.
-	private func isReachedThroughRemoteItem(_ item: MicrosoftGraphItem, in parentItem: MicrosoftGraphItem) -> Bool {
-		return item.isRemoteItem || parentItem.isRemoteItem
+	/// Whether the item, or the folder that holds it, is a remote item, in which case the request reaches the remote item's target or an item inside it.
+	private func isReachedThroughRemoteItem(_ read: Preflight.Read) -> Bool {
+		return read.item.isRemoteItem || read.parent?.isRemoteItem == true
 	}
 
-	/// - Parameter parentItem: The cached row of the folder that holds the item, read together with the item's.
-	private func downloadFile(for item: MicrosoftGraphItem, in parentItem: MicrosoftGraphItem, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
-		guard item.effectiveItemType == .file else {
+	private func downloadFile(for read: Preflight.Read, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		guard read.item.effectiveItemType == .file else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		let itemAddress = address(of: item)
-		let isAlias = isReachedThroughRemoteItem(item, in: parentItem)
+		let itemAddress = address(of: read.item)
 		let driveItem = try await perform { try await client.itemWithDownloadURL(at: itemAddress) }
-		let remoteMetadata = try convertToCloudItemMetadata(driveItem, for: item, isAlias: isAlias)
+		try Self.checkIsAtPath(driveItem, of: read)
+		let remoteMetadata = try convertToCloudItemMetadata(driveItem, for: read.item, isAlias: isReachedThroughRemoteItem(read))
 		try Task.checkCancellation()
 		return try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			if let downloadURL = MicrosoftGraphAPI.preAuthenticatedURL(driveItem.downloadURL) {
@@ -419,6 +423,40 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 
 	private func address(of item: MicrosoftGraphItem) -> MicrosoftGraphAPI.ItemAddress {
 		return MicrosoftGraphAPI.ItemAddress(driveIdentifier: item.driveIdentifier ?? driveIdentifier, itemIdentifier: item.identifier)
+	}
+
+	/**
+	 Checks that Graph doesn't report the item of a read under another name or in another folder than the read's path has.
+
+	 The root has no name of its own, and a remote item's read returns the name and folder of its target, so neither is checked. An item directly in the root or in a remote folder is compared by name only, because the root's cached identifier isn't the one that Graph reports, and because nobody observed whether both drives spell a remote folder's identifier the same. A missing name or folder is no contradiction.
+
+	 The folder's identifier is compared without regard to case, although `isSameItem(as:)` compares it exactly, because a wrong mismatch would fail the reads of an item that is at its path. The opposite mistake isn't expected, because no two folders whose identifiers differ only in case are known.
+
+	 - Throws: `ItemLeftPathError` if the name or the folder differs.
+	 */
+	private static func checkIsAtPath(_ driveItem: MicrosoftGraphAPI.DriveItem, of read: Preflight.Read) throws {
+		guard let parentItem = read.parent, !read.item.isRemoteItem else {
+			return
+		}
+		if let name = driveItem.name, !isSameName(name, read.item.cloudPath.lastPathComponent) {
+			throw ItemLeftPathError()
+		}
+		guard parentItem.cloudPath != .root, !parentItem.isRemoteItem else {
+			return
+		}
+		if let parentIdentifier = driveItem.parentReference?.id, parentIdentifier.caseInsensitiveCompare(parentItem.identifier) != .orderedSame {
+			throw ItemLeftPathError()
+		}
+	}
+
+	/// Compares names without regard to case and Unicode normalization, because Graph also finds an item by a name that differs in these.
+	private static func isSameName(_ name: String, _ otherName: String) -> Bool {
+		return caseFolded(name) == caseFolded(otherName)
+	}
+
+	/// Decomposes the name and then maps it to lowercase and to uppercase. Both mappings together take case variants such as `ẞ`, `ß` and `SS` for equal, while either one alone misses some. The decomposition comes first, because uppercasing turns a combining iota into a letter, whose place among the other marks must not depend on the normalization or the case.
+	private static func caseFolded(_ name: String) -> String {
+		return name.decomposedStringWithCanonicalMapping.lowercased().uppercased()
 	}
 
 	/// - Parameter item: The item at the path that `driveItem` was requested for. If it is a remote item, the metadata has no version. A listing reads such an item in the user's drive and a lookup in the drive that shares it, and it isn't known whether either `cTag` is the one that Graph compares for an upload to the path.

@@ -267,7 +267,7 @@ extension UnitTests {
 			}
 		}
 
-		/// The `.lng` name holds a `K`, which the provider reports as U+212A KELVIN SIGN, a canonically equivalent spelling. A stale cached ID can reach another item, so only the same bytes confirm the file.
+		/// The `.lng` name holds a `K`, which the provider reports as U+212A KELVIN SIGN, a canonically equivalent spelling. A provider can accept an item of such a name for the path, so only the same bytes confirm the file.
 		@Test
 		func readBelowFileReportingEquivalentNameThrowsItemTypeMismatch() async throws {
 			let lngPath = CloudPath("\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng")

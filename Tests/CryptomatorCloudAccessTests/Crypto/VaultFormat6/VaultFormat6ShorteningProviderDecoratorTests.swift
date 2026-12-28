@@ -228,7 +228,7 @@ extension UnitTests {
 
 		 The test seeds the name that the item was moved to with another size than the shortened name, so that the size shows whose metadata the listing returns. The move fails before it takes effect, so the mock's files don't change. With a page size of 2 the page therefore holds both names, like a page listed during a move that copies and then deletes, and the listing returns the item once. The original name sorts before the shortened one, and the mock's page token is the start index, so with a page size of 1 the page at token `1` holds only the shortened name, like a page listed before the move.
 
-		 The shortened name stays readable, as through a stale cached ID or during a move that copies and then deletes. The metadata hook checks that the listing returns the original's metadata without reading the shortened name.
+		 The shortened name stays readable, as during a move that copies and then deletes, or on Google Drive through a stale cached ID. The metadata hook checks that the listing returns the original's metadata without reading the shortened name.
 		 */
 		@Test
 		func fetchItemListReturnsLegacyShortenedNameThatAnotherListingMoved() async throws {
@@ -252,7 +252,7 @@ extension UnitTests {
 			}
 		}
 
-		/// The metadata override reports at the original name either another name, as a stale cached ID on Box, Microsoft Graph or pCloud can, or the original name spelled with U+212A KELVIN SIGN, which equals it as a `String` but not by bytes. The test seeds the original name only so that, with a page size of 1, the page at token `1` holds only the shortened name.
+		/// The metadata override reports at the original name either another name, as Microsoft Graph does for a shared item whose target has another name, or the original name spelled with U+212A KELVIN SIGN, which equals it as a `String` but not by bytes. The test seeds the original name only so that, with a page size of 1, the page at token `1` holds only the shortened name.
 		@Test
 		func fetchItemListLeavesOutLegacyShortenedNameWhoseOriginalNameReportsAnotherName() async throws {
 			let cases = [

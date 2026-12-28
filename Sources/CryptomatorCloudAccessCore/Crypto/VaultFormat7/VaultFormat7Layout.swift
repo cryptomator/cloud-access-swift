@@ -112,7 +112,7 @@ extension C9RVaultLayout {
 
 	func didCreateDirectory(at dirPath: CloudPath, preparedFileURL: URL, in decorator: VaultProviderDecorator<Self>) async throws {}
 
-	/// `itemTypeMismatch`: the `.c9r` or `.c9s` exists and is no confirmed file, but the download found no `dir.c9r`, e.g., it's a symlink or a stale cached ID reaches it. `itemNotFound`: the `.c9r` or `.c9s` is gone, or it's a `.c9s` that is a file or holds no item file. Either way it's deleted without a walk unless it lists a `dir.c9r`, or it's a `.c9s` that holds a `contents.c9r` file. A confirmed file is no error, so it never gets here.
+	/// `itemTypeMismatch`: the `.c9r` or `.c9s` exists and is no confirmed file, but the download found no `dir.c9r`, e.g., it's a symlink or reports another name (see `reportsName(of:)`). `itemNotFound`: the `.c9r` or `.c9s` is gone, or it's a `.c9s` that is a file or holds no item file. Either way it's deleted without a walk unless it lists a `dir.c9r`, or it's a `.c9s` that holds a `contents.c9r` file. A confirmed file is no error, so it never gets here.
 	func isMissingDirFile(_ error: Error) -> Bool {
 		switch error {
 		case CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch:
@@ -135,7 +135,7 @@ extension C9RVaultLayout {
 		let holdsContentsFile = try await holdsContentsFile(referencePath, in: decorator)
 		try Task.checkCancellation()
 		if holdsContentsFile {
-			// A shortened file that couldn't be confirmed, e.g., because a stale cached ID reaches its `.c9s` after another client renamed it. Deleting the `.c9s` as a folder would delete the file.
+			// A shortened file that couldn't be confirmed, e.g., because its `.c9s` reports another name (see `reportsName(of:)`) or a later page of its listing was missing. Deleting the `.c9s` as a folder would delete the file.
 			throw CloudProviderError.itemTypeMismatch
 		}
 	}
@@ -273,7 +273,7 @@ extension C9RVaultLayout {
 	/**
 	 Tells from the physical `.c9s` of a name without a readable `dir.c9r` whether a regular file holds the name. Only a complete listing whose item files are all `contents.c9r` files, at least one, confirms it, because the item files of a `.c9s` can lie on any page. A listed `dir.c9r` file settles that it's no file at once. Its own metadata need only report its name: S3 reports an object at the `.c9s` key as a file even while the `.c9s` prefix holds items.
 
-	 - Throws: `CloudProviderError.itemNotFound` if the `.c9s` is gone, if its first page throws `itemNotFound` or `itemTypeMismatch` (e.g., because the `.c9s` is a file), or if it holds no item file, as the shortening decorator reports it. `CloudProviderError.itemTypeMismatch` if it reports another name, e.g., a renamed `.c9s` that a stale cached ID reaches, or if it lists another item file than a `contents.c9r` file. A later page that throws either error also yields `itemTypeMismatch`, because the pages listed so far can't tell. Any other failure is thrown unchanged.
+	 - Throws: `CloudProviderError.itemNotFound` if the `.c9s` is gone, if its first page throws `itemNotFound` or `itemTypeMismatch` (e.g., because the `.c9s` is a file), or if it holds no item file, as the shortening decorator reports it. `CloudProviderError.itemTypeMismatch` if it reports another name (see `reportsName(of:)`), or if it lists another item file than a `contents.c9r` file. A later page that throws either error also yields `itemTypeMismatch`, because the pages listed so far can't tell. Any other failure is thrown unchanged.
 	 */
 	private func confirmFile(inC9S c9sPath: CloudPath, in decorator: VaultProviderDecorator<Self>) async throws -> DirIdReadResult {
 		let metadata = try await decorator.physicalProvider.fetchItemMetadata(at: c9sPath)

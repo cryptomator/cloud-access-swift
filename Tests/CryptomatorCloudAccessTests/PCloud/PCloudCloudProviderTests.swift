@@ -366,6 +366,156 @@ extension UnitTests {
 			}
 		}
 
+		// MARK: - Items That Left Their Path
+
+		@Test(arguments: CheckedRead.allCases)
+		func unchangedItemIsReadWithoutFurtherRequest(read: CheckedRead) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, name: "/", contents: [PCloudMockResponse.folderEntry(id: 7, name: "parent")]), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 7, name: "parent", parentFolderID: 0, contents: [read.entry(id: 5)]), onRequest: requests.record),
+				URLProtocolMock.handler(body: read.answer(id: 5, parentFolderID: 7), onRequest: requests.record)
+			] + read.transferHandlers(onLinkRequest: requests.record)
+
+			let items = try await perform(read, on: provider, inFolderAt: CloudPath("/parent"))
+
+			#expect(items.map(\.version) == [read.version(id: 5)])
+			#expect(try sentCommands(requests) == ["/listfolder 0", "/listfolder 7", read.command(id: 5)] + (read == .download ? ["/getfilelink 5"] : []))
+			#expect(sleeps.durations.isEmpty)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The lookup accepts either normalization of a name, so the read must not take the other one for another name.
+		@Test
+		func nameInOtherNormalizationIsNoMismatch() async throws {
+			let decomposedName = "e\u{301}.txt"
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: decomposedName)])),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: decomposedName))
+			]
+
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/\u{E9}.txt"))
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Another device renamed the item or moved it to the folder 9, and then created another item at the path.
+		@Test(arguments: CheckedRead.allCases, [false, true])
+		func readOfItemThatLeftPathReturnsNewItem(read: CheckedRead, isRename: Bool) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let movedAnswer = URLProtocolMock.handler(body: isRename ? read.answer(id: 5, name: "renamed", parentFolderID: 0) : read.answer(id: 5, parentFolderID: 9), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [read.entry(id: 5)])),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [read.entry(id: 8)]), onRequest: requests.record),
+				URLProtocolMock.handler(body: read.answer(id: 8, parentFolderID: 0), onRequest: requests.record)
+			] + read.transferHandlers(onLinkRequest: requests.record)
+
+			let items = try await perform(read, on: provider, inFolderAt: .root)
+
+			#expect(items.map(\.version) == [read.version(id: 8)])
+			#expect(try sentCommands(requests) == Array(repeating: read.command(id: 5), count: 3) + ["/listfolder 0", read.command(id: 8)] + (read == .download ? ["/getfilelink 8"] : []))
+			#expect(sleeps.durations == [.milliseconds(500), .milliseconds(1500)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// For about a second after a move, pCloud can still report the item at its old place.
+		@Test(arguments: [1, 2])
+		func readWaitsUntilPCloudReportsMovedItemAtPath(outdatedAnswers: Int) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let outdatedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "old.txt"), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile)]
+				+ Array(repeating: outdatedAnswer, count: outdatedAnswers)
+				+ [URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5), onRequest: requests.record)]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7, version: CloudItemVersion("9876543210987654321"))
+			#expect(try sentCommands(requests) == Array(repeating: "/stat 5", count: outdatedAnswers + 1))
+			#expect(sleeps.durations == Array([.milliseconds(500), .milliseconds(1500)].prefix(outdatedAnswers)))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func downloadOfFileThatLeftPathRequestsNoLinkAndLeavesNoFile() async throws {
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: SleepRecorder()))
+			let requests = RequestRecorder()
+			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+			let movedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "renamed.txt"), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				movedAnswer
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
+
+			#expect(try sentCommands(requests) == ["/stat 5", "/stat 5", "/stat 5", "/listfolder 0", "/stat 5"])
+			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file moves away while the download waits for the link to serve the reported version.
+		@Test
+		func downloadChecksRepeatedMetadataBeforeItUsesLink() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let contentRequests = RequestRecorder()
+			let movedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "renamed.txt", hash: 2))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/old", hash: 1)),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 8, name: "file.txt", hash: 3)])),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 8, hash: 3)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/new", hash: 3)),
+				URLProtocolMock.handler(body: "content", onRequest: contentRequests.record)
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("3"))
+			#expect(contentRequests.requests.map(\.url?.path) == ["/new"])
+			#expect(sleeps.durations == [.milliseconds(250), .milliseconds(500), .milliseconds(1500)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only the root's child and the new folder's child are saved, not the child in the three answers for the moved folder.
+		@Test
+		func listingOfFolderThatLeftPathFillsNoSnapshot() async throws {
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: SleepRecorder()), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
+			let movedAnswer = URLProtocolMock.handler(body: CheckedRead.listing.answer(id: 5, name: "renamed", parentFolderID: 0))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [CheckedRead.listing.entry(id: 5)])),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [CheckedRead.listing.entry(id: 8)])),
+				URLProtocolMock.handler(body: CheckedRead.listing.answer(id: 8, parentFolderID: 0))
+			]
+			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/folder"), withPageToken: nil)
+
+			#expect(cache.saveCount == 2)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Uploads of a Version
 
 		/// A second device can save the file between the caller's lookup and the upload, so the condition is the hash of the caller's version, not the one that the upload's own lookup returned.
@@ -1341,6 +1491,27 @@ extension UnitTests {
 			return try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
 		}
 
+		/// Performs the read on the item of its name in the folder. Returns the listed items for a listing, and otherwise the metadata of the item.
+		private func perform(_ read: CheckedRead, on provider: PCloudCloudProvider, inFolderAt folderPath: CloudPath) async throws -> [CloudItemMetadata] {
+			let cloudPath = folderPath.appendingPathComponent(read.name)
+			switch read {
+			case .fileMetadata, .folderMetadata:
+				return try await [provider.fetchItemMetadata(at: cloudPath)]
+			case .listing:
+				return try await provider.fetchItemList(forFolderAt: cloudPath, withPageToken: nil).items
+			case .download:
+				return try await [provider.downloadFile(from: cloudPath, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)]
+			}
+		}
+
+		/// The commands of the reads that were sent, each with the identifier that it names.
+		private func sentCommands(_ recorder: RequestRecorder) throws -> [String] {
+			return try recorder.requests.map { request in
+				let identifier = try URLProtocolMock.queryParameter("fileid", of: request) ?? URLProtocolMock.queryParameter("folderid", of: request)
+				return try "\(#require(request.url).path) \(#require(identifier))"
+			}
+		}
+
 		/// Runs `operation` until its request is paused at its login, runs `intervening` meanwhile, and then lets the request go on, so that its response is processed after `intervening`.
 		private func runningWhilePaused<Value: Sendable>(_ tokenSource: PausingTokenSource, _ operation: @escaping @Sendable () async throws -> Value, intervening: () async throws -> Void) async throws -> Value {
 			let task = Task {
@@ -1376,6 +1547,52 @@ extension UnitTests {
 				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)", sourceLocation: sourceLocation)
 			}
 		}
+	}
+}
+
+/// A read that compares pCloud's answer with the path, with the responses that it gets. The hash of a file, or of a listing's only child, is the identifier of the item that the answer is about.
+enum CheckedRead: CaseIterable {
+	case fileMetadata
+	case folderMetadata
+	case listing
+	case download
+
+	private var isOfFolder: Bool {
+		return self == .folderMetadata || self == .listing
+	}
+
+	var name: String {
+		return isOfFolder ? "folder" : "file.txt"
+	}
+
+	/// The item in the listing of its folder.
+	func entry(id: UInt64) -> String {
+		return isOfFolder ? PCloudMockResponse.folderEntry(id: id, name: name) : PCloudMockResponse.fileEntry(id: id, name: name, hash: id)
+	}
+
+	/// The answer to the request that `command(id:)` names.
+	func answer(id: UInt64, name: String? = nil, parentFolderID: UInt64) -> String {
+		if isOfFolder {
+			return PCloudMockResponse.folder(id: id, name: name ?? self.name, parentFolderID: parentFolderID, contents: [PCloudMockResponse.fileEntry(id: 100, name: "child", hash: id)])
+		}
+		return PCloudMockResponse.file(id: id, name: name ?? self.name, parentFolderID: parentFolderID, hash: id)
+	}
+
+	func command(id: UInt64) -> String {
+		return isOfFolder ? "/listfolder \(id)" : "/stat \(id)"
+	}
+
+	/// The version of what the read returns for the item, which is `nil` for a folder.
+	func version(id: UInt64) -> CloudItemVersion? {
+		return self == .folderMetadata ? nil : CloudItemVersion(String(id))
+	}
+
+	/// The responses that a download gets after its metadata.
+	func transferHandlers(onLinkRequest: @escaping @Sendable (URLRequest) -> Void) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+		guard self == .download else {
+			return []
+		}
+		return [URLProtocolMock.handler(body: PCloudMockResponse.fileLink(), onRequest: onLinkRequest), URLProtocolMock.handler(body: "content")]
 	}
 }
 

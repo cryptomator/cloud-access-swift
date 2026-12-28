@@ -588,8 +588,9 @@ enum PCloudMockResponse {
 		return #"{"result":\#(code),"error":"Error \#(code)."}"#
 	}
 
-	static func folder(id: UInt64, name: String = "folder", contents: [String] = []) -> String {
-		return #"{"result":0,"metadata":{"isfolder":true,"name":"\#(name)","folderid":\#(id),"modified":1792056600,"contents":[\#(contents.joined(separator: ","))]}}"#
+	static func folder(id: UInt64, name: String = "folder", parentFolderID: UInt64? = nil, contents: [String] = []) -> String {
+		let parentMember = parentFolderID.map { #","parentfolderid":\#($0)"# } ?? ""
+		return #"{"result":0,"metadata":{"isfolder":true,"name":"\#(name)","folderid":\#(id)\#(parentMember),"modified":1792056600,"contents":[\#(contents.joined(separator: ","))]}}"#
 	}
 
 	static func fileEntry(id: UInt64, name: String, size: Int = 7, hash: UInt64 = hash) -> String {

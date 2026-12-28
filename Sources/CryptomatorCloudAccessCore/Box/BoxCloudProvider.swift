@@ -50,9 +50,9 @@ public final class BoxCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemMetadata(for: item)
+		return try await preflight.read(at: cloudPath) { read in
+			try await fetchItemMetadata(for: read)
+		}
 	}
 
 	@concurrent
@@ -69,9 +69,9 @@ public final class BoxCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		let metadata = try await downloadFile(for: item, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await preflight.read(at: cloudPath) { read in
+			try await downloadFile(for: read, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		}
 		phases.completeTransfer()
 		return metadata
 	}
@@ -135,29 +135,35 @@ public final class BoxCloudProvider: CloudProvider {
 
 	// MARK: - Operations
 
-	private func fetchItemMetadata(for item: BoxItem) async throws -> CloudItemMetadata {
-		if item.effectiveItemType == .file {
-			return try await fetchFileMetadata(for: item)
-		} else if item.effectiveItemType == .folder {
-			return try await fetchFolderMetadata(for: item)
+	private func fetchItemMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		if read.item.effectiveItemType == .file {
+			return try await fetchFileMetadata(for: read)
+		} else if read.item.effectiveItemType == .folder {
+			return try await fetchFolderMetadata(for: read)
 		} else {
 			let error = CloudProviderError.itemTypeMismatch
-			CloudAccessDDLogDebug("BoxCloudProvider: fetchItemMetadata(for: \(item.identifier)) failed with error: \(error)")
+			CloudAccessDDLogDebug("BoxCloudProvider: fetchItemMetadata(for: \(read.item.identifier)) failed with error: \(error)")
 			throw error
 		}
 	}
 
-	private func fetchFileMetadata(for item: BoxItem) async throws -> CloudItemMetadata {
+	private func fetchFileMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let item = read.item
 		assert(item.effectiveItemType == .file)
 		return try await perform("fetchFileMetadata(for: \(item.identifier))") {
-			try await convertToCloudItemMetadata(client.file(id: item.identifier), at: item.cloudPath)
+			let file = try await client.file(id: item.identifier)
+			try Self.checkIsAtPath(file, of: read)
+			return try convertToCloudItemMetadata(file, at: item.cloudPath)
 		}
 	}
 
-	private func fetchFolderMetadata(for item: BoxItem) async throws -> CloudItemMetadata {
+	private func fetchFolderMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let item = read.item
 		assert(item.effectiveItemType == .folder)
 		return try await perform("fetchFolderMetadata(for: \(item.identifier))") {
-			try await convertToCloudItemMetadata(client.folder(id: item.identifier), at: item.cloudPath)
+			let folder = try await client.folder(id: item.identifier)
+			try Self.checkIsAtPath(folder, of: read)
+			return try convertToCloudItemMetadata(folder, at: item.cloudPath)
 		}
 	}
 
@@ -176,11 +182,12 @@ public final class BoxCloudProvider: CloudProvider {
 		}
 	}
 
-	private func downloadFile(for item: BoxItem, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func downloadFile(for read: Preflight.Read, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		let item = read.item
 		guard item.effectiveItemType == .file else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		let remoteMetadata = try await fetchFileMetadata(for: item)
+		let remoteMetadata = try await fetchFileMetadata(for: read)
 		try Task.checkCancellation()
 		return try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			try await perform("downloadFile(for: \(item.identifier), to: \(localURL))") {
@@ -243,6 +250,11 @@ public final class BoxCloudProvider: CloudProvider {
 	/// Whether Box reports the entry under the path's name in the folder.
 	private static func isEntry(_ entry: BoxEntry, at cloudPath: CloudPath, in parentItem: BoxItem) -> Bool {
 		return entry.name == cloudPath.lastPathComponent && entry.parent?.id == parentItem.identifier
+	}
+
+	/// Unlike for `isEntry(_:at:in:)`, a missing name or parent is no contradiction.
+	private static func checkIsAtPath(_ entry: BoxEntry, of read: Preflight.Read) throws {
+		try read.checkIsAtPath(name: entry.name, parentIdentifier: entry.parent?.id)
 	}
 
 	private func uploadSmallNewFile(for parentItem: BoxItem, from localURL: URL, to cloudPath: CloudPath, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> BoxEntry {

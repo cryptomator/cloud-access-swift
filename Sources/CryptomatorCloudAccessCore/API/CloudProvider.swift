@@ -74,6 +74,7 @@ public protocol CloudProvider: Sendable {
 	 - Postcondition: The file is stored at `localURL`.
 	 - Postcondition: The returned metadata has the item type `.file`, and its `size` property is set to the size of the file stored at `localURL`.
 	 - Postcondition: The `lastModifiedDate` property of the returned metadata is the date that `fetchItemMetadata(at:)` reports for the file. It is never newer than the downloaded content, but it can be older if the file changes in the cloud during the download.
+	 - Postcondition: The `lastModifiedDate` and `version` properties of the metadata that the pCloud provider returns are `nil` if pCloud kept serving another version of the file than the one it reported. The content can then be outdated, so download the file again before an upload replaces it.
 	 - Returns: The metadata of the downloaded file.
 	 - Throws:
 	   - `CloudProviderError.itemNotFound` if the file does not exist at `cloudPath`.

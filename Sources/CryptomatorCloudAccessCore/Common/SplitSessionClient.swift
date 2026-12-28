@@ -20,7 +20,7 @@ extension SplitSessionClient {
 		return Self(tokenSource: tokenSource, configuration: foregroundConfiguration(), metadataConfiguration: nil, hooks: SplitURLSession.Hooks(), registry: .shared, sleep: { try await Task.sleep(for: $0) })
 	}
 
-	/// Creates a client whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on a foreground URL session.
+	/// Creates a client whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests run on foreground URL sessions.
 	static func background(tokenSource: TokenSource, sessionIdentifier: String, sharedContainerIdentifier: String?) -> Self {
 		return Self(tokenSource: tokenSource, configuration: backgroundConfiguration(sessionIdentifier: sessionIdentifier, sharedContainerIdentifier: sharedContainerIdentifier), metadataConfiguration: foregroundConfiguration(), hooks: SplitURLSession.Hooks(), registry: .shared, sleep: { try await Task.sleep(for: $0) })
 	}

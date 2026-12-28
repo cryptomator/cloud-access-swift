@@ -221,6 +221,10 @@ extension IntegrationTests {
 				let progress = Progress(totalUnitCount: 1)
 				let initialMetadata = try await context.provider.uploadFile(from: initialLocalURL, to: cloudPath, mode: .createOnly, progress: progress, onTaskCreation: nil)
 				let overwrittenMetadata = try await context.provider.uploadFile(from: overwrittenUploadURL, to: cloudPath, mode: .replace)
+				if backend.kind.isEventuallyConsistent {
+					// pCloud can still report and serve the version before for up to about a second.
+					_ = try await eventually(on: backend.kind) { try await context.provider.fetchItemMetadata(at: cloudPath).size == overwrittenTestContent.utf8.count }
+				}
 				_ = try await context.provider.downloadFile(from: cloudPath, to: overwrittenLocalURL)
 				#expect(progress.fractionCompleted == 1.0)
 				try Conformance.expectMetadata(initialMetadata, ofFile: initialLocalURL, at: cloudPath)
@@ -1040,6 +1044,10 @@ extension IntegrationTests {
 
 		private static func expectMove(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, in context: IntegrationTestContext) async throws {
 			let provider = context.provider
+			if context.backend.kind.isEventuallyConsistent {
+				// A pCloud listing can show the item at its source for up to about half a second. A lookup in that time caches the item there, and later lookups find it by its ID.
+				try await Task.sleep(for: .seconds(1))
+			}
 			let sourceIsGone = try await eventually(on: context.backend.kind) { try await !provider.checkForItemExistence(at: sourceCloudPath) }
 			let targetExists = try await eventually(on: context.backend.kind) { try await provider.checkForItemExistence(at: targetCloudPath) }
 			#expect(sourceIsGone, "The source still exists")

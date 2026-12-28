@@ -43,6 +43,15 @@ extension UnitTests {
 			#expect(throws: PCloudError.unexpectedContent) { try PCloudJSON.uploadedFile(in: Data(#"{"result":0,"metadata":[]}"#.utf8)) }
 		}
 
+		/// pCloud doesn't document the hash, so a change of its format mustn't fail every download.
+		@Test(arguments: [("9876543210987654321", PCloudMockResponse.hash), ("null", nil), (#""abc""#, nil), ("-1", nil)] as [(String, UInt64?)])
+		func fileLinkIsReadWhateverItsHash(value: String, hash: UInt64?) throws {
+			let fileLink = try PCloudJSON.fileLink(in: Data(#"{"result":0,"hosts":["c1.pcloud.com"],"path":"/a","dwltag":"TAG","hash":\#(value)}"#.utf8))
+
+			#expect(fileLink.hosts == ["c1.pcloud.com"])
+			#expect(fileLink.hash == hash)
+		}
+
 		@Test
 		func otherCodeIsAPIError() {
 			#expect(throws: PCloudError.apiError(code: 2041, message: "Connection broken.")) { try PCloudJSON.result(of: Data(#"{"result":2041,"error":"Connection broken."}"#.utf8)) }

@@ -18,7 +18,7 @@ public struct CloudItemMetadata: Equatable, Sendable {
 	/**
 	 The version of the file, which `CloudUploadMode.replaceVersion(_:)` takes. Metadata lookups, listings and downloads report it. After a download, it is never newer than the downloaded content.
 
-	 It is `nil` for anything but a file, in the metadata that an upload returns, and if the provider can't make an upload depend on the file's version, e.g., on a WebDAV server that reports no strong ETag or an S3 service that isn't known to support conditional writes.
+	 It is `nil` for anything but a file, in the metadata that an upload returns, and if the provider can't make an upload depend on the file's version, e.g., on a WebDAV server that reports no strong ETag or an S3 service that isn't known to support conditional writes. It is also `nil` after a download from pCloud if pCloud kept serving another version than the one it reported (see `CloudProvider.downloadFile(from:to:progress:onTaskCreation:)`).
 	 */
 	public let version: CloudItemVersion?
 

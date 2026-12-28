@@ -32,17 +32,33 @@ extension UnitTests {
 		// MARK: - Requests
 
 		@Test
-		func callSendsFormBodyWithAccessToken() async throws {
+		func mutationSendsFormBodyWithAccessToken() async throws {
 			let requests = RequestRecorder()
-			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 3), onRequest: requests.record)]
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 4), onRequest: requests.record)]
 
-			_ = try await client.listFolder(3, to: listingURL())
+			_ = try await client.createFolder(name: "folder", parentID: 3)
 
 			let request = try #require(requests.requests.first)
 			#expect(request.httpMethod == "POST")
-			#expect(request.url?.absoluteString == "https://eapi.pcloud.com/listfolder")
+			#expect(request.url?.absoluteString == "https://eapi.pcloud.com/createfolder")
 			#expect(request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded")
 			#expect(try URLProtocolMock.formParameters(of: request)["access_token"] == PCloudCredential.stubAccessToken)
+		}
+
+		/// pCloud keeps the connection only after a request without a body, and the system logs the URL of a failed request.
+		@Test
+		func readSendsParametersInURLAndAccessTokenInHeader() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5), onRequest: requests.record)]
+
+			_ = try await client.stat(fileID: 5, isRepeatable: false)
+
+			let request = try #require(requests.requests.first)
+			#expect(request.httpMethod == "GET")
+			#expect(request.url?.absoluteString == "https://eapi.pcloud.com/stat?fileid=5&iconformat=id&timeformat=timestamp")
+			#expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(PCloudCredential.stubAccessToken)")
+			#expect(request.value(forHTTPHeaderField: "Connection") == nil)
+			#expect(URLProtocolMock.body(of: request).isEmpty)
 		}
 
 		@Test
@@ -61,8 +77,8 @@ extension UnitTests {
 
 			_ = try await client.listFolder(3, to: listingURL())
 
-			#expect(requests.requests.first?.url?.absoluteString == "https://api.pcloud.com/listfolder")
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["access_token"] == "STORED")
+			#expect(requests.requests.first?.url?.host == "api.pcloud.com")
+			#expect(requests.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer STORED")
 		}
 
 		@Test
@@ -86,8 +102,14 @@ extension UnitTests {
 
 				let request = try #require(requests.requests.first, "\(command.name)")
 				#expect(request.url?.path == "/\(command.name)", "\(command.name)")
-				#expect(request.value(forHTTPHeaderField: "Connection") == "close", "\(command.name)")
-				#expect(try command.parameters.merging(["access_token": PCloudCredential.stubAccessToken]) { first, _ in first } == URLProtocolMock.formParameters(of: request), "\(command.name)")
+				if command.isIdempotent {
+					#expect(request.httpMethod == "GET", "\(command.name)")
+					#expect(try command.parameters == URLProtocolMock.queryParameters(of: request), "\(command.name)")
+				} else {
+					#expect(request.httpMethod == "POST", "\(command.name)")
+					#expect(request.value(forHTTPHeaderField: "Connection") == "close", "\(command.name)")
+					#expect(try command.parameters.merging(["access_token": PCloudCredential.stubAccessToken]) { first, _ in first } == URLProtocolMock.formParameters(of: request), "\(command.name)")
+				}
 			}
 		}
 
@@ -116,7 +138,7 @@ extension UnitTests {
 		func downloadSendsOnlyDownloadTagToHostOfLink() async throws {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: "content", onRequest: requests.record)]
-			let fileLink = PCloudFileLink(hosts: ["c1.pcloud.com", "c2.pcloud.com"], path: "/dir/a#b?c%d.txt", dwltag: "TAG")
+			let fileLink = PCloudFileLink(hosts: ["c1.pcloud.com", "c2.pcloud.com"], path: "/dir/a#b?c%d.txt", dwltag: "TAG", hash: nil)
 			let stagingURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
 
 			try await client.download(fileLink, to: stagingURL, progress: nil, onTaskCreation: nil)
@@ -396,8 +418,7 @@ extension UnitTests {
 
 		@Test
 		func backgroundClientRunsOnlyTransfersOnBackgroundSession() async throws {
-			let registry = BackgroundURLSessionRegistry { _ in URLProtocolMock.configuration(marker: "transfer") }
-			let backgroundClient = PCloudClient(tokenSource: PCloudCredential.stubTokenSource, configuration: .background(withIdentifier: "PCloudClientTests"), metadataConfiguration: URLProtocolMock.configuration(marker: "metadata"), registry: registry)
+			let backgroundClient = PCloudClientTests.makeBackgroundClient()
 			let markers = OSAllocatedUnfairLock(initialState: [String?]())
 			let recordMarker: @Sendable (URLRequest) -> Void = { request in
 				markers.withLock { $0.append(request.value(forHTTPHeaderField: "X-Session")) }
@@ -414,6 +435,26 @@ extension UnitTests {
 			_ = try await backgroundClient.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
 
 			#expect(markers.withLock { $0 } == ["metadata", "transfer", "transfer"])
+		}
+
+		/// A read leaves its connection open, and that connection can be dead once the system has suspended the process. The system can repeat a lost `GET`, but nobody repeats a mutation or an upload.
+		@Test(arguments: [false, true])
+		func mutationsAndUploadsStayOffSessionOfReads(isBackground: Bool) async throws {
+			let client = isBackground ? PCloudClientTests.makeBackgroundClient() : client
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			let fileURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			URLProtocolMock.requestHandler = PCloudClientTests.commands.map { URLProtocolMock.handler(body: $0.successBody) } + [URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 42))]
+
+			for command in PCloudClientTests.commands {
+				try await command.call(client)
+			}
+			_ = try await client.upload(fromFile: fileURL, parentID: 0, name: "a.txt", ifHash: nil, progress: nil, onTaskCreation: nil)
+
+			let sessions = logCapture.messages.filter { $0.hasPrefix("Session: ") }
+			#expect(sessions == PCloudClientTests.commands.map { $0.isIdempotent ? "Session: foreground reads" : "Session: foreground" } + [isBackground ? "Session: background PCloudClientTests" : "Session: foreground"])
 		}
 
 		// MARK: - Logging
@@ -479,7 +520,7 @@ extension UnitTests {
 
 		private static let formatParameters = ["iconformat": "id", "timeformat": "timestamp"]
 
-		/// Every API call of the client that sends a form body, with the parameters besides `access_token` that pcloud-sdk-swift 3.2 sent for it.
+		/// Every API call of the client besides the upload, with the parameters besides `access_token` that pcloud-sdk-swift 3.2 sent for it.
 		private static let commands = [
 			Command(name: "listfolder", parameters: ["folderid": "3", "recursive": "0"].merging(formatParameters) { $1 }, isIdempotent: true, successBody: PCloudMockResponse.folder(id: 3), call: { client in
 				let listingURL = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString, directoryHint: .notDirectory)
@@ -499,6 +540,12 @@ extension UnitTests {
 			Command(name: "renamefile", parameters: ["fileid": "5", "tofolderid": "3", "toname": "renamed.txt"].merging(formatParameters) { $1 }, isIdempotent: false, successBody: PCloudMockResponse.file(id: 5), call: { _ = try await $0.renameFile(5, toParent: 3, name: "renamed.txt") }),
 			Command(name: "deletefile", parameters: ["fileid": "5"].merging(formatParameters) { $1 }, isIdempotent: false, successBody: PCloudMockResponse.file(id: 5), call: { try await $0.deleteFile(5) })
 		]
+
+		/// Returns a client whose requests carry the marker of the background session, `transfer`, or of a foreground session, `metadata`.
+		private static func makeBackgroundClient() -> PCloudClient {
+			let registry = BackgroundURLSessionRegistry { _ in URLProtocolMock.configuration(marker: "transfer") }
+			return PCloudClient(tokenSource: PCloudCredential.stubTokenSource, configuration: .background(withIdentifier: "PCloudClientTests"), metadataConfiguration: URLProtocolMock.configuration(marker: "metadata"), registry: registry)
+		}
 
 		private func listingURL() -> URL {
 			return tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
@@ -532,7 +579,7 @@ extension PCloudClient {
 }
 
 enum PCloudMockResponse {
-	static let link = PCloudFileLink(hosts: ["c1.pcloud.com"], path: "/SECRETPATH/file.txt", dwltag: "SECRETTAG")
+	static let link = PCloudFileLink(hosts: ["c1.pcloud.com"], path: "/SECRETPATH/file.txt", dwltag: "SECRETTAG", hash: nil)
 
 	/// A hash above `Int64.max`.
 	static let hash: UInt64 = 9_876_543_210_987_654_321
@@ -553,8 +600,8 @@ enum PCloudMockResponse {
 		return #"{"isfolder":true,"name":"\#(name)","folderid":\#(id),"modified":1792056600}"#
 	}
 
-	static func file(id: UInt64, name: String = "file.txt", size: Int = 7, hash: UInt64 = hash) -> String {
-		return #"{"result":0,"metadata":\#(fileEntry(id: id, name: name, size: size, hash: hash))}"#
+	static func file(id: UInt64, name: String = "file.txt", parentFolderID: UInt64 = 0, modified: Int = 1_792_056_600, size: Int = 7, hash: UInt64 = hash) -> String {
+		return #"{"result":0,"metadata":{"isfolder":false,"name":"\#(name)","fileid":\#(id),"parentfolderid":\#(parentFolderID),"modified":\#(modified),"size":\#(size),"hash":\#(hash)}}"#
 	}
 
 	static func uploadedFile(id: UInt64, name: String = "file.txt", size: Int = 7) -> String {
@@ -569,10 +616,11 @@ enum PCloudMockResponse {
 
 	/// The metadata of the copy that `conflictedFile(id:)` reports.
 	static func conflictedCopy(id: UInt64, name: String = "file [conflicted].txt", parentFolderID: UInt64 = 0, hash: UInt64 = hash) -> String {
-		return #"{"result":0,"metadata":{"isfolder":false,"name":"\#(name)","fileid":\#(id),"parentfolderid":\#(parentFolderID),"modified":1792056600,"size":7,"hash":\#(hash)}}"#
+		return file(id: id, name: name, parentFolderID: parentFolderID, hash: hash)
 	}
 
-	static func fileLink() -> String {
-		return #"{"result":0,"hosts":["\#(link.hosts[0])"],"path":"\#(link.path)","dwltag":"\#(link.dwltag)","expires":"Mon, 19 Oct 2026 22:00:00 +0000"}"#
+	static func fileLink(path: String = link.path, hash: UInt64? = nil) -> String {
+		let hashField = hash.map { #","hash":\#($0)"# } ?? ""
+		return #"{"result":0,"hosts":["\#(link.hosts[0])"],"path":"\#(path)","dwltag":"\#(link.dwltag)","expires":"Mon, 19 Oct 2026 22:00:00 +0000"\#(hashField)}"#
 	}
 }

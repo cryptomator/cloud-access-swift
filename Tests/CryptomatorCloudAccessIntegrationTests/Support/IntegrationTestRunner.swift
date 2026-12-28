@@ -61,7 +61,7 @@ struct IntegrationTestContext: Sendable {
 		return version
 	}
 
-	/// Waits until a listing shows the file with the size, if the provider's listings can lag behind its lookups. pCloud finds a file by its cached ID before a listing shows it, while the target of an upload or move is looked up through a listing.
+	/// Waits until a listing shows the file with the size, if the provider's listings can lag behind its lookups. On pCloud, a provider that has cached the file's ID finds the file before a listing shows it. Any provider that hasn't, e.g., that of another device, finds it only through a listing.
 	private func waitUntilListed(_ cloudPath: CloudPath, size: Int) async throws {
 		guard backend.kind.isEventuallyConsistent else {
 			return

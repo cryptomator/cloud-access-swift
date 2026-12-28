@@ -79,6 +79,25 @@ struct PCloudFileLink: Decodable, Sendable {
 	let hosts: [String]
 	let path: String
 	let dwltag: String
+	/// The hash of the version that the link serves. pCloud doesn't document it, so a missing or unreadable one is `nil` instead of an error.
+	let hash: UInt64?
+}
+
+extension PCloudFileLink {
+	init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: CodingKeys.self)
+		self.hosts = try container.decode([String].self, forKey: .hosts)
+		self.path = try container.decode(String.self, forKey: .path)
+		self.dwltag = try container.decode(String.self, forKey: .dwltag)
+		self.hash = try? container.decodeIfPresent(UInt64.self, forKey: .hash)
+	}
+
+	private enum CodingKeys: String, CodingKey {
+		case hosts
+		case path
+		case dwltag
+		case hash
+	}
 }
 
 enum PCloudJSON {

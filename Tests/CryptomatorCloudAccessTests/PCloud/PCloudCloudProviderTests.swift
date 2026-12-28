@@ -199,7 +199,7 @@ extension UnitTests {
 
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/b"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "2")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "2")
 		}
 
 		@Test(arguments: [false, true])
@@ -213,7 +213,7 @@ extension UnitTests {
 			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
 			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/x"), itemType: .folder, size: nil, version: nil)
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
 		}
 
 		@Test(arguments: [false, true])
@@ -228,7 +228,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
 			#expect(itemList.items.map(\.itemType) == (fileFirst ? [.file, .folder] : [.folder, .file]))
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
 		}
 
 		@Test
@@ -244,7 +244,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["fileid"] == "5")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == "5")
 		}
 
 		@Test
@@ -259,7 +259,7 @@ extension UnitTests {
 			await #expect(throws: (any Error).self) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
 		}
 
 		/// The file overwrites the folder of its name in the first of three groups, and the listing's last group is incomplete.
@@ -280,7 +280,7 @@ extension UnitTests {
 				_ = try await provider.fetchItemMetadata(at: CloudPath("/\(name)"))
 			}
 
-			let parameters = try requests.requests.map(URLProtocolMock.formParameters)
+			let parameters = try requests.requests.map { try URLProtocolMock.queryParameters(of: $0) }
 			#expect(parameters.map { $0["folderid"] ?? $0["fileid"] } == ["3"] + fileNumbers.map { "\(100 + $0)" })
 		}
 
@@ -387,7 +387,7 @@ extension UnitTests {
 			let sent = requests.requests
 			try #require(sent.map(\.url?.path) == ["/uploadfile", "/stat", "/deletefile"])
 			#expect(try URLProtocolMock.queryParameter("ifhash", of: sent[0]) == "9876543210987654321")
-			#expect(try URLProtocolMock.formParameters(of: sent[1])["fileid"] == "9")
+			#expect(try URLProtocolMock.queryParameter("fileid", of: sent[1]) == "9")
 			#expect(try URLProtocolMock.formParameters(of: sent[2])["fileid"] == "9")
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
@@ -460,7 +460,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
 			#expect(requests.requests.map(\.url?.path) == ["/stat"])
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["fileid"] == String(fileID))
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == String(fileID))
 		}
 
 		/// The queue's last response would answer a repeated deletion.
@@ -529,17 +529,20 @@ extension UnitTests {
 			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
 			#expect(metadata.version == CloudItemVersion("2"))
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["fileid"] } == ["9", "6"])
+			#expect(requests.requests.map(\.url?.path) == ["/deletefile", "/stat"])
+			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["fileid"] == "9")
+			#expect(try requests.requests.last.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == "6")
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
-		/// pCloud ignores the condition at a free name, so the upload would create the file.
-		@Test
-		func versionOfMissingFileIsRefusedWithoutUploadAndLookedUpAgain() async throws {
+		/// pCloud ignores the condition at a free name, so the upload would create the file. The file that the listing lacks was deleted, renamed or moved to another folder.
+		@Test(arguments: [PCloudMockResponse.result(2009), PCloudMockResponse.file(id: 5, name: "renamed.txt"), PCloudMockResponse.file(id: 5, parentFolderID: 3)])
+		func versionOfMissingFileIsRefusedWithoutUploadAndLookedUpAgain(cachedFile: String) async throws {
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
 				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: cachedFile),
 				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 6, name: "file.txt", hash: 2)])),
 				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 6, hash: 2))
 			]
@@ -549,6 +552,86 @@ extension UnitTests {
 			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 
 			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// pCloud's listing can leave out a file for a moment after its upload.
+		@Test
+		func uploadOfVersionReplacesFileThatListingStillLacks() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5), onRequest: requests.record)
+			]
+			_ = try await upload(mode: .createOnly)
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			_ = try await upload(mode: .replaceVersion(version))
+
+			let sent = requests.requests
+			try #require(sent.map(\.url?.path) == ["/listfolder", "/stat", "/uploadfile"])
+			#expect(try URLProtocolMock.queryParameter("fileid", of: sent[1]) == "5")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Without the look at the file, pCloud would replace it. The queue's last response would answer the upload or the move.
+		@Test(arguments: [false, true])
+		func fileThatListingStillLacksTakesItsName(isMove: Bool) async throws {
+			let source = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 6, name: "source.txt")])
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
+			] + (isMove ? [URLProtocolMock.handler(body: source)] : []) + [
+				URLProtocolMock.handler(body: source),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: isMove ? PCloudMockResponse.file(id: 6) : PCloudMockResponse.uploadedFile(id: 5))
+			]
+			_ = try await upload(mode: .createOnly)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) {
+				if isMove {
+					try await provider.moveFile(from: CloudPath("/source.txt"), to: CloudPath("/file.txt"))
+				} else {
+					_ = try await upload(mode: .createOnly)
+				}
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// A failed look at the file doesn't prove that its name is free. The queue's last response would answer the upload, which would replace the file.
+		@Test
+		func failedLookAtFileThatListingLacksStopsUpload() async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.result(2003)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
+			]
+			_ = try await upload(mode: .createOnly)
+
+			await #expect(throws: PCloudError.apiError(code: 2003, message: "Error 2003.")) { try await upload(mode: .createOnly) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// pCloud numbers folders and files separately, so a `stat` of the folder's ID could answer for any file.
+		@Test
+		func cachedFolderThatListingLacksIsNotLookedUpAsFile() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFolder),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 4), onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+
+			try await provider.createFolder(at: CloudPath("/folder"))
+
+			#expect(requests.requests.map(\.url?.path) == ["/listfolder", "/createfolder"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -597,7 +680,7 @@ extension UnitTests {
 			#expect(firstPage.items.map(\.name) == ["a", "b"])
 			#expect(secondPage.items.map(\.name) == ["c"])
 			#expect(secondPage.nextPageToken == nil)
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["0"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["0"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -749,7 +832,72 @@ extension UnitTests {
 
 		// MARK: - Transfers
 
-		/// The version comes from the metadata request before the download, so it is never newer than the content.
+		/// Right after a replacement, the link can still serve the old version. The file can also be replaced after the metadata was read.
+		@Test(arguments: [(2, 1), (1, 2)] as [(UInt64, UInt64)])
+		func downloadRequestsMetadataAndLinkAgainUntilTheyNameSameVersion(reportedHash: UInt64, linkedHash: UInt64) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, modified: 1_792_056_500, hash: reportedHash)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/first", hash: linkedHash)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/second", hash: 2)),
+				URLProtocolMock.handler(body: "content", onRequest: requests.record)
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(metadata.lastModifiedDate == Date(timeIntervalSince1970: 1_792_056_600))
+			#expect(requests.requests.map(\.url?.path) == ["/second"])
+			#expect(sleeps.durations == [.milliseconds(250)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The app would otherwise take the old content for current and later overwrite the newer version with it.
+		@Test
+		func downloadThroughLinkOfOtherVersionReportsNeitherDateNorVersion() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let attempts = (1 ... 5).flatMap { [URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)), URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/\($0)", hash: 1))] }
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile)] + attempts + [URLProtocolMock.handler(body: "content", onRequest: requests.record)]
+			let downloadURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: downloadURL, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(metadata.lastModifiedDate == nil)
+			#expect(metadata.size == 7)
+			#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "content")
+			#expect(requests.requests.map(\.url?.path) == ["/5"])
+			#expect(sleeps.durations == [.milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Without both hashes, nothing tells whether the link serves the reported version, so the download doesn't wait for a match.
+		@Test
+		func downloadWithoutReportedHashKeepsDate() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2).replacingOccurrences(of: #","hash":2"#, with: "")),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(hash: 1)),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(metadata.lastModifiedDate == Date(timeIntervalSince1970: 1_792_056_600))
+			#expect(sleeps.durations.isEmpty)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The version comes from the metadata request before the download. Without a hash in the link, the content can still be older.
 		@Test
 		func downloadReportsVersionOfPrecedingMetadataRequest() async throws {
 			URLProtocolMock.requestHandler = [
@@ -913,7 +1061,7 @@ extension UnitTests {
 			}
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFile(at: CloudPath("/folder/x")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["8"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["8"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -1021,7 +1169,7 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFolder(at: CloudPath("/folder/y")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["8"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["8"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -1093,7 +1241,7 @@ extension UnitTests {
 			}
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/folder")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["0"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["0"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -1183,7 +1331,7 @@ extension UnitTests {
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: cloudPath) }
 
 			#expect(requests.requests.map(\.url?.path) == ["/listfolder"])
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "0")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "0")
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 

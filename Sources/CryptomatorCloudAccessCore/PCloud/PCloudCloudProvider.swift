@@ -22,6 +22,9 @@ public final class PCloudCloudProvider: CloudProvider {
 		static let folderHasActiveShares = 2028
 	}
 
+	/// The waits before the metadata and the link of a file are requested again because they name different versions. After a replacement, a link served the old version for up to 0.8 s.
+	private static let versionMismatchDelays: [Duration] = [.milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2)]
+
 	private let client: PCloudClient
 	private let identifierCache: IdentifierCache<PCloudItem>
 	let directoryContentCache: DirectoryContentCache
@@ -36,7 +39,7 @@ public final class PCloudCloudProvider: CloudProvider {
 	}
 
 	/**
-	 Creates a pCloud provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests, including folder listings, run on a foreground URL session.
+	 Creates a pCloud provider whose downloads and uploads run on the background URL session of `sessionIdentifier`, and whose other requests, including folder listings, run on foreground URL sessions.
 
 	 - Parameter maxPageSize: The maximum number of items on a page of a folder listing. pCloud lists a folder in one response, whose items the provider saves on disk and returns page by page.
 	 - Parameter sessionIdentifier: The identifier of the background URL session. Providers created with the same identifier share one session, which the first of them configures, so use a separate identifier for each account.
@@ -197,16 +200,36 @@ public final class PCloudCloudProvider: CloudProvider {
 			CloudAccessDDLogDebug("PCloudCloudProvider: downloadFile(for: \(item.identifier), to: \(localURL)) failed with error: \(error)")
 			throw error
 		}
-		let remoteMetadata = try await fetchFileMetadata(for: item)
-		try Task.checkCancellation()
-		let fileLink = try await getFileLink(for: item)
-		try Task.checkCancellation()
+		let (remoteMetadata, fileLink) = try await fetchFileMetadataAndLink(for: item)
 		let metadata = try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			try await downloadFileLink(fileLink, of: item, to: stagedFile, progress: progress, onTaskCreation: onTaskCreation)
 			return remoteMetadata
 		})
 		CloudAccessDDLogDebug("PCloudCloudProvider: downloadFile(for: \(item.identifier), to: \(localURL)) finished")
 		return metadata
+	}
+
+	/**
+	 Returns the metadata of the file and a link to its content.
+
+	 Shortly after a replacement, pCloud can report the new version and still link to the old one. If the file is replaced between the two requests, the link is the newer one instead. Both are therefore requested again after each of the `versionMismatchDelays` until their hashes match. If the hashes still differ after the last one, the metadata has neither a date nor a version, because the content can be older than the version that the cloud reports. If either hash is missing, the metadata and the link are returned unchecked.
+	 */
+	private func fetchFileMetadataAndLink(for item: PCloudItem) async throws -> (metadata: CloudItemMetadata, link: PCloudFileLink) {
+		var delays = Self.versionMismatchDelays[...]
+		while true {
+			let metadata = try await fetchFileMetadata(for: item)
+			try Task.checkCancellation()
+			let fileLink = try await getFileLink(for: item)
+			try Task.checkCancellation()
+			guard let version = metadata.version, let linkedHash = fileLink.hash, version != CloudItemVersion(String(linkedHash)) else {
+				return (metadata, fileLink)
+			}
+			guard let delay = delays.popFirst() else {
+				CloudAccessDDLogDebug("PCloudCloudProvider: fetchFileMetadataAndLink(for: \(item.identifier)) leaves out date and version, because the link still serves another version")
+				return (CloudItemMetadata(name: metadata.name, cloudPath: metadata.cloudPath, itemType: .file, lastModifiedDate: nil, size: metadata.size), fileLink)
+			}
+			try await client.sleep(delay)
+		}
 	}
 
 	private func getFileLink(for item: PCloudItem) async throws -> PCloudFileLink {
@@ -352,15 +375,37 @@ public final class PCloudCloudProvider: CloudProvider {
 		return try await preflight.resolve(at: cloudPath)
 	}
 
-	/// Returns the child of the name in the folder, preferring a folder as `child(named:in:)` does, or `nil` if the folder holds none. A missing folder throws `CloudProviderError.itemNotFound`.
+	/// Returns the child of the name in the folder, preferring a folder as `child(named:in:)` does, or `nil` if the folder holds none. If its listing has no such child, a file that the cache holds there still counts if pCloud confirms it. A missing folder throws `CloudProviderError.itemNotFound`.
 	private func getPCloudItem(for name: String, withParentItem parentItem: PCloudItem) async throws -> PCloudItem? {
 		return try await perform("getPCloudItem(for: \(name), withParentItem: \(parentItem.identifier))", mapping: [APIErrorCode.folderDoesNotExist: .itemNotFound]) {
 			guard let content = try await child(named: name, in: parentItem) else {
-				return nil
+				return try await confirmCachedFile(named: name, in: parentItem)
 			}
 			CloudAccessDDLogDebug("PCloudCloudProvider: getPCloudItem(for: \(name), withParentItem: \(parentItem.identifier)) received metadata: \(content)")
 			return try PCloudItem(cloudPath: parentItem.cloudPath.appendingPathComponent(name), metadata: content)
 		}
+	}
+
+	/// Returns the file that the cache holds under the name in the folder if pCloud confirms by its identifier that it is still there. A listing can leave out a file for about a second after its upload. Returns `nil` if the cache holds no file there, or if pCloud reports it as deleted, renamed or moved. Any other error is thrown, because the name may then be taken.
+	private func confirmCachedFile(named name: String, in parentItem: PCloudItem) async throws -> PCloudItem? {
+		let cloudPath = parentItem.cloudPath.appendingPathComponent(name)
+		guard let cachedItem = identifierCache.get(cloudPath), cachedItem.itemType == .file else {
+			return nil
+		}
+		try Task.checkCancellation()
+		let metadata: PCloudMetadata
+		do {
+			metadata = try await perform("confirmCachedFile(\(cachedItem.identifier), in: \(parentItem.identifier))", mapping: [APIErrorCode.fileDoesNotExist: .itemNotFound]) {
+				try await client.stat(fileID: cachedItem.identifier)
+			}
+		} catch CloudProviderError.itemNotFound {
+			return nil
+		}
+		guard metadata.name == name, metadata.parentFolderID == parentItem.identifier else {
+			return nil
+		}
+		CloudAccessDDLogDebug("PCloudCloudProvider: confirmCachedFile(\(cachedItem.identifier), in: \(parentItem.identifier)) received metadata: \(metadata)")
+		return try PCloudItem(cloudPath: cloudPath, metadata: metadata)
 	}
 
 	// MARK: - Helpers

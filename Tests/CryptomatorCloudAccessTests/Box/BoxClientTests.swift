@@ -330,12 +330,16 @@ enum BoxMockResponse {
 
 	/// An entry in the folder `parentID`, or without a folder if it is `nil`.
 	static func fileEntry(id: String, eTag: String = "1", name: String, size: Int = 7, modifiedAt: String = modifiedAt, parentID: String? = "0") -> String {
-		let parent = parentID.map { #","parent":{"type":"folder","id":"\#($0)"}"# } ?? ""
-		return #"{"type":"file","id":"\#(id)","etag":"\#(eTag)","name":"\#(name)","size":\#(size),"modified_at":"\#(modifiedAt)"\#(parent)}"#
+		return #"{"type":"file","id":"\#(id)","etag":"\#(eTag)","name":"\#(name)","size":\#(size),"modified_at":"\#(modifiedAt)"\#(parent(parentID))}"#
 	}
 
-	static func folderEntry(id: String, name: String) -> String {
-		return #"{"type":"folder","id":"\#(id)","etag":"1","name":"\#(name)","size":12,"modified_at":"\#(modifiedAt)"}"#
+	/// An entry in the folder `parentID`, or without a folder if it is `nil`.
+	static func folderEntry(id: String, name: String, parentID: String? = nil) -> String {
+		return #"{"type":"folder","id":"\#(id)","etag":"1","name":"\#(name)","size":12,"modified_at":"\#(modifiedAt)"\#(parent(parentID))}"#
+	}
+
+	private static func parent(_ parentID: String?) -> String {
+		return parentID.map { #","parent":{"type":"folder","id":"\#($0)"}"# } ?? ""
 	}
 
 	static func items(_ entries: [String], nextMarker: String? = nil) -> String {

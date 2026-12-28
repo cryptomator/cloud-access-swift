@@ -874,11 +874,11 @@ extension UnitTests {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFolder),
-				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "5", name: "x")])),
-				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "5", name: "x")),
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "5", name: "x", parentID: "3")])),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "5", name: "x", parentID: "3")),
 				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.folderEntry(id: "4", name: "folder")])),
-				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "9", name: "x")]), onRequest: requests.record),
-				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "9", name: "x"), onRequest: requests.record)
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "9", name: "x", parentID: "4")]), onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "9", name: "x", parentID: "4"), onRequest: requests.record)
 			]
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/folder/x"))
 
@@ -903,6 +903,94 @@ extension UnitTests {
 
 			#expect(requests.requests.map(\.url?.path) == ["/2.0/folders/0/items"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Items That Left Their Path
+
+		@Test
+		func readsOfUnchangedItemsSendNoLookupOnceCached() async throws {
+			let requests = RequestRecorder()
+			let file = BoxMockResponse.fileEntry(id: "5", name: "file.txt", parentID: "3")
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFolder, onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.items([file]), onRequest: requests.record),
+				URLProtocolMock.handler(body: file, onRequest: requests.record),
+				URLProtocolMock.handler(body: file, onRequest: requests.record),
+				URLProtocolMock.handler(body: "content", onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.folderEntry(id: "3", name: "folder", parentID: "0"), onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"type":"folder","id":"0","name":"All Files","parent":null}"#, onRequest: requests.record)
+			]
+
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/folder/file.txt"))
+			_ = try await provider.downloadFile(from: CloudPath("/folder/file.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
+			_ = try await provider.fetchItemMetadata(at: .root)
+
+			#expect(requests.requests.map(\.url?.path) == ["/2.0/folders/0/items", "/2.0/folders/3/items", "/2.0/files/5", "/2.0/files/5", "/2.0/files/5/content", "/2.0/folders/3", "/2.0/folders/0"])
+			// A `fields` list would leave out the parent unless it names it, and a missing parent is no mismatch.
+			#expect(requests.requests.dropFirst(2).allSatisfy { $0.url?.query() == nil })
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only a name or folder that Box reports and that differs shows that the item left. The lookup accepts a canonically equivalent name, so the read must accept it, too.
+		@Test(arguments: [
+			BoxMockResponse.fileEntry(id: "5", name: "\u{E4}", parentID: nil),
+			BoxMockResponse.fileEntry(id: "5", name: "a\u{308}"),
+			#"{"type":"file","id":"5","etag":"1","parent":{"type":"folder","id":"0"}}"#
+		])
+		func responseThatDoesNotContradictPathIsReturned(response: String) async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxMockResponse.fileEntry(id: "5", name: "\u{E4}")])),
+				URLProtocolMock.handler(body: response),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot)
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/\u{E4}"))
+
+			#expect(metadata.version == CloudItemVersion("5:1"))
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// Another device renamed the cached item or moved it to another folder, and another item is at the path.
+		@Test(arguments: BoxReadKind.allCases, [("renamed", "0"), ("item", "9")])
+		func readOfItemThatLeftReturnsNewItemAtPath(kind: BoxReadKind, reported: (name: String, parentID: String)) async throws {
+			let localURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxMockResponse.items([kind.entry(id: "5")])),
+				URLProtocolMock.handler(body: kind.entry(id: "5")),
+				URLProtocolMock.handler(body: kind.entry(id: "5", name: reported.name, parentID: reported.parentID), onRequest: requests.record),
+				URLProtocolMock.handler(body: BoxMockResponse.items([kind.entry(id: "6")]), onRequest: requests.record),
+				URLProtocolMock.handler(body: kind.entry(id: "6"), onRequest: requests.record)
+			] + (kind == .download ? [URLProtocolMock.handler(body: "new content", onRequest: requests.record)] : [])
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/item"))
+
+			let metadata = try await kind.read(CloudPath("/item"), on: provider, to: localURL)
+
+			let itemPath = kind == .folderMetadata ? "/2.0/folders" : "/2.0/files"
+			#expect(requests.requests.map(\.url?.path) == ["\(itemPath)/5", "/2.0/folders/0/items", "\(itemPath)/6"] + (kind == .download ? ["/2.0/files/6/content"] : []))
+			#expect(metadata.name == "item")
+			#expect(metadata.version == (kind == .folderMetadata ? nil : CloudItemVersion("6:1")))
+			if kind == .download {
+				#expect(try Data("new content".utf8) == Data(contentsOf: localURL))
+			}
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: [("renamed", "0"), ("item", "9")])
+		func downloadOfFileThatLeftWritesNothingIfPathIsFree(name: String, parentID: String) async {
+			let localURL = tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: BoxMockResponse.items([BoxReadKind.download.entry(id: "5")])),
+				URLProtocolMock.handler(body: BoxReadKind.download.entry(id: "5", name: name, parentID: parentID)),
+				URLProtocolMock.handler(body: BoxCloudProviderTests.emptyRoot),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.downloadFile(from: CloudPath("/item"), to: localURL, progress: nil, onTaskCreation: nil) }
+
+			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+			#expect(URLProtocolMock.requestHandler.count == 1)
 		}
 
 		// MARK: - Late Responses
@@ -1097,6 +1185,26 @@ extension UnitTests {
 				URLProtocolMock.handler(body: BoxCloudProviderTests.rootWithFile),
 				URLProtocolMock.handler(body: BoxMockResponse.fileEntry(id: "5", name: "file.txt"))
 			]
+		}
+	}
+}
+
+/// A read whose response is checked against the path.
+enum BoxReadKind: CaseIterable, Sendable {
+	case fileMetadata
+	case folderMetadata
+	case download
+
+	fileprivate func entry(id: String, name: String = "item", parentID: String = "0") -> String {
+		return self == .folderMetadata ? BoxMockResponse.folderEntry(id: id, name: name, parentID: parentID) : BoxMockResponse.fileEntry(id: id, name: name, parentID: parentID)
+	}
+
+	fileprivate func read(_ cloudPath: CloudPath, on provider: BoxCloudProvider, to localURL: URL) async throws -> CloudItemMetadata {
+		switch self {
+		case .fileMetadata, .folderMetadata:
+			return try await provider.fetchItemMetadata(at: cloudPath)
+		case .download:
+			return try await provider.downloadFile(from: cloudPath, to: localURL, progress: nil, onTaskCreation: nil)
 		}
 	}
 }

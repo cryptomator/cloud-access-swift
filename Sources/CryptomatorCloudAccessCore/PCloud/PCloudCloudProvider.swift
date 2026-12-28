@@ -25,6 +25,9 @@ public final class PCloudCloudProvider: CloudProvider {
 	/// The waits before the metadata and the link of a file are requested again because they name different versions. After a replacement, a link served the old version for up to 0.8 s.
 	private static let versionMismatchDelays: [Duration] = [.milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2)]
 
+	/// The waits before a read requests an item again that pCloud reports under another name or in another folder than its path has. After a move, pCloud answered from the state before it for up to about 1.1 s.
+	private static let outdatedAnswerDelays: [Duration] = [.milliseconds(500), .milliseconds(1500)]
+
 	private let client: PCloudClient
 	private let identifierCache: IdentifierCache<PCloudItem>
 	let directoryContentCache: DirectoryContentCache
@@ -65,9 +68,7 @@ public final class PCloudCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemMetadata(for: item)
+		return try await read(at: cloudPath, fetchItemMetadata(for:))
 	}
 
 	@concurrent
@@ -77,10 +78,7 @@ public final class PCloudCloudProvider: CloudProvider {
 		if let pageToken {
 			return try directoryContentCache.getPage(for: cloudPath, pageToken: pageToken)
 		}
-		let changeMark = try identifierCache.changeMark()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemList(for: item, changeMark: changeMark)
+		return try await read(at: cloudPath, fetchItemList(for:))
 	}
 
 	@concurrent
@@ -88,9 +86,9 @@ public final class PCloudCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		let metadata = try await downloadFile(for: item, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await read(at: cloudPath) { read in
+			try await downloadFile(for: read, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		}
 		phases.completeTransfer()
 		return metadata
 	}
@@ -148,11 +146,12 @@ public final class PCloudCloudProvider: CloudProvider {
 
 	// MARK: - Operations
 
-	private func fetchItemMetadata(for item: PCloudItem) async throws -> CloudItemMetadata {
+	private func fetchItemMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let item = read.item
 		if item.effectiveItemType == .file {
-			return try await fetchFileMetadata(for: item)
+			return try await fetchFileMetadata(for: read)
 		} else if item.effectiveItemType == .folder {
-			return try await fetchFolderMetadata(for: item)
+			return try await fetchFolderMetadata(for: read)
 		} else {
 			let error = CloudProviderError.itemTypeMismatch
 			CloudAccessDDLogDebug("PCloudCloudProvider: fetchItemMetadata(for: \(item.identifier)) failed with error: \(error)")
@@ -160,32 +159,38 @@ public final class PCloudCloudProvider: CloudProvider {
 		}
 	}
 
-	private func fetchFileMetadata(for item: PCloudItem) async throws -> CloudItemMetadata {
+	private func fetchFileMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let item = read.item
 		assert(item.effectiveItemType == .file)
 		return try await perform("fetchFileMetadata(for: \(item.identifier))", mapping: [APIErrorCode.fileDoesNotExist: .itemNotFound]) {
 			let metadata = try await client.stat(fileID: item.identifier)
 			CloudAccessDDLogDebug("PCloudCloudProvider: fetchFileMetadata(for: \(item.identifier)) received metadata: \(metadata)")
+			try Self.checkIsAtPath(metadata, of: read)
 			return try convertToCloudItemMetadata(metadata, at: item.cloudPath)
 		}
 	}
 
-	private func fetchFolderMetadata(for item: PCloudItem) async throws -> CloudItemMetadata {
+	private func fetchFolderMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let item = read.item
 		assert(item.effectiveItemType == .folder)
 		return try await perform("fetchFolderMetadata(for: \(item.identifier))", mapping: [APIErrorCode.folderDoesNotExist: .itemNotFound]) {
 			let metadata = try await withListing(of: item) { listing in listing.folder }
 			CloudAccessDDLogDebug("PCloudCloudProvider: fetchFolderMetadata(for: \(item.identifier)) received metadata: \(metadata)")
+			try Self.checkIsAtPath(metadata, of: read)
 			return try convertToCloudItemMetadata(metadata, at: item.cloudPath)
 		}
 	}
 
-	private func fetchItemList(for item: PCloudItem, changeMark: ChangeMark) async throws -> CloudItemList {
+	private func fetchItemList(for read: Preflight.Read) async throws -> CloudItemList {
+		let item = read.item
 		return try await perform("fetchItemList(for: \(item.identifier))", mapping: [APIErrorCode.folderDoesNotExist: .itemNotFound]) {
 			guard item.effectiveItemType == .folder else {
 				throw CloudProviderError.itemTypeMismatch
 			}
 			let itemList = try await withListing(of: item) { listing in
-				try await directoryContentCache.publishSnapshot(of: item.cloudPath) { writer in
-					try fillSnapshot(with: writer, from: listing, of: item, changeMark: changeMark)
+				try Self.checkIsAtPath(listing.folder, of: read)
+				return try await directoryContentCache.publishSnapshot(of: item.cloudPath) { writer in
+					try fillSnapshot(with: writer, from: listing, of: item, changeMark: read.changeMark)
 				}
 			}
 			CloudAccessDDLogDebug("PCloudCloudProvider: fetchItemList(for: \(item.identifier)) received first page of \(itemList.items.count) items")
@@ -193,14 +198,15 @@ public final class PCloudCloudProvider: CloudProvider {
 		}
 	}
 
-	private func downloadFile(for item: PCloudItem, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func downloadFile(for read: Preflight.Read, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		let item = read.item
 		CloudAccessDDLogDebug("PCloudCloudProvider: downloadFile(for: \(item.identifier), to: \(localURL)) called")
 		guard item.effectiveItemType == .file else {
 			let error = CloudProviderError.itemTypeMismatch
 			CloudAccessDDLogDebug("PCloudCloudProvider: downloadFile(for: \(item.identifier), to: \(localURL)) failed with error: \(error)")
 			throw error
 		}
-		let (remoteMetadata, fileLink) = try await fetchFileMetadataAndLink(for: item)
+		let (remoteMetadata, fileLink) = try await fetchFileMetadataAndLink(for: read)
 		let metadata = try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			try await downloadFileLink(fileLink, of: item, to: stagedFile, progress: progress, onTaskCreation: onTaskCreation)
 			return remoteMetadata
@@ -213,11 +219,14 @@ public final class PCloudCloudProvider: CloudProvider {
 	 Returns the metadata of the file and a link to its content.
 
 	 Shortly after a replacement, pCloud can report the new version and still link to the old one. If the file is replaced between the two requests, the link is the newer one instead. Both are therefore requested again after each of the `versionMismatchDelays` until their hashes match. If the hashes still differ after the last one, the metadata has neither a date nor a version, because the content can be older than the version that the cloud reports. If either hash is missing, the metadata and the link are returned unchecked.
+
+	 - Throws: `ItemLeftPathError` if any of the metadata requests reports the file under another name or in another folder.
 	 */
-	private func fetchFileMetadataAndLink(for item: PCloudItem) async throws -> (metadata: CloudItemMetadata, link: PCloudFileLink) {
+	private func fetchFileMetadataAndLink(for read: Preflight.Read) async throws -> (metadata: CloudItemMetadata, link: PCloudFileLink) {
+		let item = read.item
 		var delays = Self.versionMismatchDelays[...]
 		while true {
-			let metadata = try await fetchFileMetadata(for: item)
+			let metadata = try await fetchFileMetadata(for: read)
 			try Task.checkCancellation()
 			let fileLink = try await getFileLink(for: item)
 			try Task.checkCancellation()
@@ -371,8 +380,13 @@ public final class PCloudCloudProvider: CloudProvider {
 		return Preflight(cache: identifierCache, providerName: "PCloudCloudProvider", lookUp: getPCloudItem(for:withParentItem:))
 	}
 
-	private func resolvePath(forItemAt cloudPath: CloudPath) async throws -> PCloudItem {
-		return try await preflight.resolve(at: cloudPath)
+	/// Resolves the path and runs a read's request on its item. The request passes pCloud's answer to `checkIsAtPath(_:of:)` before it publishes anything, because a mismatch runs it again.
+	private func read<Result>(at cloudPath: CloudPath, _ request: (Preflight.Read) async throws -> Result) async throws -> Result {
+		return try await preflight.read(at: cloudPath, rereadDelays: Self.outdatedAnswerDelays, sleep: client.sleep, request)
+	}
+
+	private static func checkIsAtPath(_ metadata: PCloudMetadata, of read: Preflight.Read) throws {
+		try read.checkIsAtPath(name: metadata.name, parentIdentifier: metadata.parentFolderID)
 	}
 
 	/// Returns the child of the name in the folder, preferring a folder as `child(named:in:)` does, or `nil` if the folder holds none. If its listing has no such child, a file that the cache holds there still counts if pCloud confirms it. A missing folder throws `CloudProviderError.itemNotFound`.

@@ -920,6 +920,38 @@ extension IntegrationTests {
 			}
 		}
 
+		/// Another device renames one file and puts a new one in its place, and moves another file into a folder without renaming it. This device reads the old paths without listing the folder before, so it starts from the IDs that it remembers.
+		@Test(arguments: IntegrationBackend.selectedPlain.filter(\.kind.checksItemsReadByID))
+		func filesMovedByAnotherDevice(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let sandbox = try await context.makeSandbox()
+				let replacedFile = sandbox.appendingPathComponent("replaced.txt")
+				let movedFile = sandbox.appendingPathComponent("moved.txt")
+				let folder = sandbox.appendingPathComponent("Folder")
+				let newContent = "Content of the new file"
+				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				try await context.createPrerequisiteFolder(at: folder)
+				for file in [replacedFile, movedFile] {
+					try await context.uploadPrerequisite("old", to: file)
+					_ = try await context.provider.fetchItemMetadata(at: file)
+				}
+
+				let otherDevice = try await context.makeProviderOfOtherDevice()
+				try await otherDevice.moveFile(from: replacedFile, to: sandbox.appendingPathComponent("renamed.txt"))
+				try await otherDevice.moveFile(from: movedFile, to: folder.appendingPathComponent("moved.txt"))
+				for file in [replacedFile, movedFile] {
+					try await Conformance.waitUntilOtherDevicesSeeNothing(at: file, in: context)
+				}
+				_ = try await otherDevice.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: newContent), to: replacedFile, mode: .createOnly)
+				try await Conformance.waitUntilOtherDevicesSee(fileWithSize: newContent.utf8.count, at: replacedFile, in: context)
+
+				_ = try await context.provider.downloadFile(from: replacedFile, to: downloadURL)
+				try await expectCloudProviderError(.itemNotFound) { try await context.provider.fetchItemMetadata(at: movedFile) }
+
+				#expect(try String(contentsOf: downloadURL, encoding: .utf8) == newContent)
+			}
+		}
+
 		// MARK: - Helpers
 
 		private static let testContentForSandboxItems = "AAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBABABABABABBABABABBABABABABABAB"
@@ -1044,10 +1076,6 @@ extension IntegrationTests {
 
 		private static func expectMove(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath, in context: IntegrationTestContext) async throws {
 			let provider = context.provider
-			if context.backend.kind.isEventuallyConsistent {
-				// A pCloud listing can show the item at its source for up to about half a second. A lookup in that time caches the item there, and later lookups find it by its ID.
-				try await Task.sleep(for: .seconds(1))
-			}
 			let sourceIsGone = try await eventually(on: context.backend.kind) { try await !provider.checkForItemExistence(at: sourceCloudPath) }
 			let targetExists = try await eventually(on: context.backend.kind) { try await provider.checkForItemExistence(at: targetCloudPath) }
 			#expect(sourceIsGone, "The source still exists")

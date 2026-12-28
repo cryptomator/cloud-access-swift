@@ -39,6 +39,11 @@ enum IntegrationProvider: String, CaseIterable, Codable, Sendable {
 		return self != .localFileSystem
 	}
 
+	/// Whether the provider remembers the IDs of items and compares the name and folder of an item that it reads by its ID with the path. Google Drive's provider remembers IDs, too, but doesn't compare.
+	var checksItemsReadByID: Bool {
+		return [.box, .microsoftGraph, .sharePoint, .pCloud].contains(self)
+	}
+
 	var isEventuallyConsistent: Bool {
 		return self == .s3 || self == .pCloud
 	}

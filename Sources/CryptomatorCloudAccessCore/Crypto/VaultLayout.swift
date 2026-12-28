@@ -24,14 +24,14 @@ enum DirIdReadResult: Equatable {
 }
 
 extension CloudItemMetadata {
-	/// Whether the item reports the name of the path it was read at, compared by bytes. A provider that resolves paths through cached IDs can reach another item, which reports its own name. `String` equality would take a canonically equivalent spelling for the name.
+	/// Whether the item reports the name of the path it was read at. It compares bytes, because `String` equality would take a canonically equivalent spelling for the name. The Box, Microsoft Graph and pCloud providers accept an item whose name is canonically equivalent to the path's, and Microsoft Graph also one whose name differs in case. For a shared item that was added to My files, Microsoft Graph reports the name of its target.
 	func reportsName(of cloudPath: CloudPath) -> Bool {
 		return name.utf8.elementsEqual(cloudPath.lastPathComponent.utf8)
 	}
 }
 
 extension CloudProvider {
-	/// Confirms a regular file at the path from its metadata, which must report a file of the path's name. Throws `CloudProviderError.itemTypeMismatch` for any other item, e.g., a symlink, a folder whose dir file a stale cached ID can't reach, or another item that a stale cached ID reaches. A failed read throws its error unchanged.
+	/// Confirms a regular file at the path from its metadata, which must report a file of the path's name. Throws `CloudProviderError.itemTypeMismatch` for any other item, e.g., a symlink, a folder whose dir file a stale cached ID can't reach, or an item that reports another name (see `reportsName(of:)`). A failed read throws its error unchanged.
 	func confirmFile(at cloudPath: CloudPath) async throws -> DirIdReadResult {
 		let metadata = try await fetchItemMetadata(at: cloudPath)
 		guard metadata.itemType == .file, metadata.reportsName(of: cloudPath) else {

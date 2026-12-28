@@ -18,6 +18,9 @@ extension UnitTests {
 	final class IdentifierAddressedPreflightTests {
 		private let cache: IdentifierCache<BoxItem>
 		private let lookups = LookupRecorder()
+		private let requests = LookupRecorder()
+		private let sleeps = SleepRecorder()
+		private let rereadDelays: [Duration] = [.milliseconds(500), .milliseconds(1500)]
 		private let tmpDirURL: URL
 
 		init() throws {
@@ -307,6 +310,412 @@ extension UnitTests {
 			#expect(lookups.calls.isEmpty)
 		}
 
+		// MARK: - Checked Reads
+
+		@Test
+		func readOfItemAtItsPathRunsOneRequestWithoutLookup() async throws {
+			let preflight = makePreflight(finding: [:])
+
+			let read = try await preflight.read(at: CloudPath("/file"), rereadDelays: rereadDelays, sleep: sleeps.sleep(for:)) { read in
+				requests.record(read.item.identifier)
+				return read
+			}
+
+			#expect(read.item.identifier == "F")
+			#expect(read.parent == BoxItem.rootItem)
+			#expect(requests.calls == ["F"])
+			#expect(lookups.calls.isEmpty)
+			#expect(sleeps.durations.isEmpty)
+		}
+
+		@Test
+		func readOfRootRunsOneRequestWithoutParent() async throws {
+			let read = try await makePreflight().read(at: .root) { read in
+				requests.record(read.item.identifier)
+				return read
+			}
+
+			#expect(read.item == BoxItem.rootItem)
+			#expect(read.parent == nil)
+			#expect(requests.calls == ["0"])
+			#expect(lookups.calls.isEmpty)
+		}
+
+		/// The root has no name or folder that could differ, so a mismatch can only be a mistake of the request. It must neither look like a missing root nor remove the root's row.
+		@Test
+		func mismatchOfRootThrowsInconsistentCacheAndKeepsRoot() async {
+			await #expect(throws: BoxError.inconsistentCache) { try await read("/", with: makePreflight(), leftBy: ["0"]) }
+
+			#expect(lookups.calls.isEmpty)
+			#expect(cache.get(.root) == BoxItem.rootItem)
+			#expect(cache.get(CloudPath("/file")) != nil)
+		}
+
+		@Test(arguments: [CloudProviderError.itemNotFound, .noInternetConnection])
+		func errorOfFirstRequestIsRethrownAndKeepsRow(error: CloudProviderError) async {
+			await #expect(throws: error) {
+				try await makePreflight().read(at: CloudPath("/file"), rereadDelays: rereadDelays, sleep: sleeps.sleep(for:)) { read in
+					requests.record(read.item.identifier)
+					throw error
+				}
+			}
+
+			#expect(requests.calls == ["F"])
+			#expect(lookups.calls.isEmpty)
+			#expect(sleeps.durations.isEmpty)
+			#expect(cache.get(CloudPath("/file"))?.identifier == "F")
+		}
+
+		/// The outdated row stays until the lookup's result replaces it, because a lookup can start from it.
+		@Test
+		func mismatchReturnsItemFoundAtPath() async throws {
+			let cache = cache
+			let preflight = makePreflight { _, _ in
+				#expect(cache.get(CloudPath("/file"))?.identifier == "F")
+				return BoxItem(cloudPath: CloudPath("/file"), identifier: "N", itemType: .file)
+			}
+
+			#expect(try await read("/file", with: preflight, leftBy: ["F"]) == "N")
+			#expect(requests.calls == ["F", "N"])
+			#expect(lookups.calls == ["0/file"])
+			#expect(cache.get(CloudPath("/file"))?.identifier == "N")
+		}
+
+		@Test
+		func missingItemIsReportedOnlyAfterLookupFromRootAndUnchangedFolderKeepsOtherRows() async throws {
+			try seedNestedItems()
+			let preflight = makePreflight(finding: ["0/folder": ("D", .folder), "D/sub": ("S", .folder)])
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await read("/folder/sub/a", with: preflight, leftBy: ["A"]) }
+
+			#expect(requests.calls == ["A"])
+			#expect(lookups.calls == ["0/folder", "D/sub", "S/a"])
+			#expect(cache.get(CloudPath("/folder/sub/a")) == nil)
+			#expect(cache.get(CloudPath("/folder/sub/b"))?.identifier == "B")
+		}
+
+		/// The mismatch doesn't show which row is outdated, so each folder is looked up whatever the cache holds. That includes a file that was only renamed in an outdated folder and therefore still names the cached folder as its own.
+		@Test(arguments: [
+			(["0/folder": "E", "E/sub": "S2", "S2/a": "A2"], ["0/folder", "E/sub", "S2/a"]),
+			(["0/folder": "D", "D/sub": "S2", "S2/a": "A2"], ["0/folder", "D/sub", "S2/a"]),
+			(["0/folder": "E", "E/sub": "S", "S/a": "A2"], ["0/folder", "E/sub", "S/a"])
+		])
+		func itemBelowReplacedFolderIsFound(cloud: [String: String], expectedLookups: [String]) async throws {
+			try seedNestedItems()
+			let preflight = makePreflight(finding: cloud.mapValues { ($0, $0.hasPrefix("A") ? .file : .folder) })
+
+			#expect(try await read("/folder/sub/a", with: preflight, leftBy: ["A"]) == "A2")
+
+			#expect(requests.calls == ["A", "A2"])
+			#expect(lookups.calls == expectedLookups)
+			#expect(cache.get(CloudPath("/folder/sub/b")) == nil)
+		}
+
+		/// The folder was replaced and the file moved into the new one, so the lookup finds the same file, and only the request with the new folder matches.
+		@Test
+		func requestAfterLookupGetsFolderThatItemWasFoundIn() async throws {
+			try seedNestedItems()
+			let preflight = makePreflight(finding: ["0/folder": ("D", .folder), "D/sub": ("S2", .folder), "S2/a": ("A", .file)])
+
+			let parentItem = try await preflight.read(at: CloudPath("/folder/sub/a")) { read in
+				guard read.parent?.identifier == "S2" else {
+					throw ItemLeftPathError()
+				}
+				return read.parent
+			}
+
+			#expect(parentItem == BoxItem(cloudPath: CloudPath("/folder/sub"), identifier: "S2", itemType: .folder))
+		}
+
+		/// The item found contradicts its path, too, or is gone, which says nothing about the path. So the read fails without reporting a missing item, and the next one looks the path up again.
+		@Test(arguments: [true, false])
+		func contradictionAfterLookupThrowsInconsistentCacheAndUncachesPath(isGone: Bool) async throws {
+			var identifierAtPath = "N"
+			let preflight = makePreflight { _, _ in
+				BoxItem(cloudPath: CloudPath("/file"), identifier: identifierAtPath, itemType: .file)
+			}
+
+			await #expect(throws: BoxError.inconsistentCache) { try await read("/file", with: preflight, leftBy: isGone ? ["F"] : ["F", "N"], gone: isGone ? ["N"] : []) }
+			#expect(requests.calls == ["F", "N"])
+			#expect(cache.get(CloudPath("/file")) == nil)
+			identifierAtPath = "M"
+
+			#expect(try await read("/file", with: preflight) == "M")
+			#expect(lookups.calls == ["0/file", "0/file"])
+		}
+
+		/// The provider's own move caches the item again while the last request runs, so the request's contradicting answer is outdated.
+		@Test
+		func itemThatMoveCachedDuringLastRequestKeepsItsRow() async {
+			let cache = cache
+			let movedItem = BoxItem(cloudPath: CloudPath("/file"), identifier: "N", itemType: .file)
+			let preflight = makePreflight(finding: ["0/file": ("N", .file)])
+
+			await #expect(throws: BoxError.inconsistentCache) {
+				try await preflight.read(at: movedItem.cloudPath) { read in
+					if read.item == movedItem {
+						let sourceItem = BoxItem(cloudPath: CloudPath("/folder/x"), identifier: "N", itemType: .file)
+						try cache.commitMove(of: sourceItem, to: movedItem.cloudPath, as: movedItem, ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+					}
+					throw ItemLeftPathError()
+				}
+			}
+
+			#expect(cache.get(movedItem.cloudPath) == movedItem)
+		}
+
+		/// Only a contradiction shows that the row is outdated. After any other error, the caller learns what failed, and the item found stays cached.
+		@Test(arguments: [CloudProviderError.noInternetConnection, CancellationError()] as [any Error])
+		func otherErrorOfRequestAfterLookupIsRethrownAndKeepsRow(requestError: any Error) async throws {
+			let preflight = makePreflight(finding: ["0/file": ("N", .file)])
+
+			let error = try await #require(throws: (any Error).self) {
+				try await preflight.read(at: CloudPath("/file")) { read in
+					requests.record(read.item.identifier)
+					throw read.item.identifier == "N" ? requestError : ItemLeftPathError()
+				}
+			}
+
+			#expect(String(describing: error) == String(describing: requestError))
+			#expect(requests.calls == ["F", "N"])
+			#expect(cache.get(CloudPath("/file"))?.identifier == "N")
+		}
+
+		@Test(arguments: [1, 2])
+		func repeatedReadThatFindsItemAtItsPathSendsNoLookup(outdatedAnswers: Int) async throws {
+			let identifier = try await makePreflight().read(at: CloudPath("/file"), rereadDelays: rereadDelays, sleep: sleeps.sleep(for:)) { read in
+				requests.record(read.item.identifier)
+				guard requests.calls.count > outdatedAnswers else {
+					throw ItemLeftPathError()
+				}
+				return read.item.identifier
+			}
+
+			#expect(identifier == "F")
+			#expect(requests.calls.count == outdatedAnswers + 1)
+			#expect(sleeps.durations == Array(rereadDelays.prefix(outdatedAnswers)))
+			#expect(lookups.calls.isEmpty)
+		}
+
+		@Test
+		func lookupFollowsLastRepeatedRead() async throws {
+			let preflight = makePreflight(finding: ["0/file": ("N", .file)])
+
+			#expect(try await read("/file", with: preflight, rereadDelays: rereadDelays, leftBy: ["F"]) == "N")
+
+			#expect(requests.calls == ["F", "F", "F", "N"])
+			#expect(sleeps.durations == rereadDelays)
+			#expect(lookups.calls == ["0/file"])
+		}
+
+		/// The item is deleted while the read waits. It had left the path before, so another item can be there. The remaining wait still passes, because the lookup's answer could be outdated until then.
+		@Test(arguments: [true, false])
+		func itemGoneAtRepeatedReadLeadsToLookup(isPathTaken: Bool) async throws {
+			let (sleeps, rereadDelays) = (sleeps, rereadDelays)
+			let preflight = makePreflight { _, _ in
+				#expect(sleeps.durations == rereadDelays)
+				return isPathTaken ? BoxItem(cloudPath: CloudPath("/file"), identifier: "N", itemType: .file) : nil
+			}
+			let readFile = {
+				try await preflight.read(at: CloudPath("/file"), rereadDelays: self.rereadDelays, sleep: self.sleeps.sleep(for:)) { read in
+					self.requests.record(read.item.identifier)
+					switch self.requests.calls {
+					case ["F"]: throw ItemLeftPathError()
+					case ["F", "F"]: throw CloudProviderError.itemNotFound
+					default: return read.item.identifier
+					}
+				}
+			}
+
+			if isPathTaken {
+				#expect(try await readFile() == "N")
+			} else {
+				await #expect(throws: CloudProviderError.itemNotFound) { try await readFile() }
+			}
+
+			#expect(requests.calls == (isPathTaken ? ["F", "F", "N"] : ["F", "F"]))
+			#expect(lookups.calls == ["0/file"])
+		}
+
+		@Test
+		func otherErrorOfRepeatedReadIsRethrownWithoutLookup() async {
+			await #expect(throws: CloudProviderError.unauthorized) {
+				try await makePreflight().read(at: CloudPath("/file"), rereadDelays: rereadDelays, sleep: sleeps.sleep(for:)) { read in
+					requests.record(read.item.identifier)
+					throw requests.calls.count == 1 ? ItemLeftPathError() : CloudProviderError.unauthorized
+				}
+			}
+
+			#expect(requests.calls == ["F", "F"])
+			#expect(lookups.calls.isEmpty)
+			#expect(cache.get(CloudPath("/file"))?.identifier == "F")
+		}
+
+		/// The provider's own move puts the item back at the path during the read, and a lagging answer to the lookup still omits it. Only the read's mark protects the row, because the row was already there when the lookup was sent.
+		@Test
+		func ownMoveToPathDuringReadKeepsRowAlthoughLookupOmitsItem() async {
+			let cache = cache
+			let movedItem = BoxItem(cloudPath: CloudPath("/file"), identifier: "F", itemType: .file)
+
+			await #expect(throws: BoxError.inconsistentCache) {
+				try await makePreflight().read(at: movedItem.cloudPath) { _ in
+					let sourceItem = BoxItem(cloudPath: CloudPath("/folder/x"), identifier: "F", itemType: .file)
+					try cache.commitMove(of: sourceItem, to: movedItem.cloudPath, as: movedItem, ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+					throw ItemLeftPathError()
+				}
+			}
+
+			#expect(lookups.calls == ["0/file"])
+			#expect(cache.get(movedItem.cloudPath) == movedItem)
+		}
+
+		/// Another listing caches a folder at the path during the lookup, which then finds nothing or another item.
+		@Test(arguments: [true, false])
+		func rowCachedDuringLookupIsKept(findsItem: Bool) async {
+			let cache = cache
+			let listedItem = BoxItem(cloudPath: CloudPath("/file"), identifier: "Y", itemType: .folder)
+			let preflight = makePreflight { _, _ in
+				try cache.addOrUpdate(listedItem)
+				return findsItem ? BoxItem(cloudPath: CloudPath("/file"), identifier: "N", itemType: .file) : nil
+			}
+
+			await #expect(throws: BoxError.inconsistentCache) { try await read("/file", with: preflight, leftBy: ["F"]) }
+
+			#expect(requests.calls == ["F"])
+			#expect(cache.get(listedItem.cloudPath) == listedItem)
+		}
+
+		/// The folder was there one lookup before, so its absence doesn't show that the path is free.
+		@Test
+		func folderGoneBetweenTwoLookupsThrowsInconsistentCacheAndIsUncached() async throws {
+			try seedNestedItems()
+			let preflight = makePreflight { name, folderItem in
+				guard name == "folder" else {
+					throw CloudProviderError.itemNotFound
+				}
+				return BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: "D", itemType: .folder)
+			}
+
+			await #expect(throws: BoxError.inconsistentCache) { try await read("/folder/sub/a", with: preflight, leftBy: ["A"]) }
+
+			#expect(lookups.calls == ["0/folder", "D/sub"])
+			#expect(cache.get(CloudPath("/folder")) == nil)
+			#expect(cache.get(CloudPath("/file")) != nil)
+		}
+
+		/// The provider's own mutation caches the folder again while the lookup in it runs, so the answer that the folder is gone is outdated.
+		@Test
+		func folderThatMutationCachedDuringLookupInItKeepsItsRow() async throws {
+			try seedNestedItems()
+			let cache = cache
+			let foundFolder = BoxItem(cloudPath: CloudPath("/folder"), identifier: "D", itemType: .folder)
+			let preflight = makePreflight { name, _ in
+				guard name == "folder" else {
+					try cache.commitMutation(foundFolder, ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+					throw CloudProviderError.itemNotFound
+				}
+				return foundFolder
+			}
+
+			await #expect(throws: BoxError.inconsistentCache) { try await read("/folder/sub/a", with: preflight, leftBy: ["A"]) }
+
+			#expect(lookups.calls == ["0/folder", "D/sub"])
+			#expect(cache.get(foundFolder.cloudPath) == foundFolder)
+		}
+
+		@Test
+		func fileInPlaceOfFolderThrowsItemNotFoundWithoutLookupInIt() async throws {
+			try seedNestedItems()
+			let preflight = makePreflight(finding: ["0/folder": ("X", .file)])
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await read("/folder/sub/a", with: preflight, leftBy: ["A"]) }
+
+			#expect(lookups.calls == ["0/folder"])
+			#expect(cache.get(CloudPath("/folder")) == BoxItem(cloudPath: CloudPath("/folder"), identifier: "X", itemType: .file))
+		}
+
+		@Test
+		func failedLookupIsRethrownAndKeepsRow() async {
+			let preflight = makePreflight { _, _ in throw CloudProviderError.noInternetConnection }
+
+			await #expect(throws: CloudProviderError.noInternetConnection) { try await read("/file", with: preflight, leftBy: ["F"]) }
+
+			#expect(cache.get(CloudPath("/file"))?.identifier == "F")
+		}
+
+		/// The next read would start from the same outdated row, so a failed write isn't only logged.
+		@Test
+		func failedCacheWriteAfterMismatchIsThrown() async throws {
+			try seedNestedItems()
+			try await refuseChangeRecords()
+
+			await #expect(throws: DatabaseError.self) { try await read("/folder/sub/a", with: makePreflight(), leftBy: ["A"]) }
+
+			#expect(cache.get(CloudPath("/folder"))?.identifier == "D")
+		}
+
+		/// The mark precedes the resolution and stays the same after the lookup, so that a listing caches nothing that a mutation changed since the read began.
+		@Test
+		func everyRequestGetsMarkTakenBeforeResolution() async throws {
+			let cache = cache
+			let child = BoxItem(cloudPath: CloudPath("/cold/x"), identifier: "X", itemType: .file)
+			var identifierAtPath = "C1"
+			let preflight = makePreflight { name, _ in
+				if identifierAtPath == "C1" {
+					try cache.invalidatePath(child.cloudPath)
+				}
+				return BoxItem(cloudPath: CloudPath("/\(name)"), identifier: identifierAtPath, itemType: .folder)
+			}
+
+			let read = try await preflight.read(at: CloudPath("/cold")) { read in
+				requests.record(read.item.identifier)
+				#expect(try !cache.addOrUpdate(child, ifStillBelow: read.item, unchangedSince: read.changeMark).didSave, "\(read.item.identifier)")
+				guard read.item.identifier == "C2" else {
+					identifierAtPath = "C2"
+					throw ItemLeftPathError()
+				}
+				return read
+			}
+
+			#expect(requests.calls == ["C1", "C2"])
+			#expect(try cache.addOrUpdate(child, ifStillBelow: read.item, unchangedSince: cache.changeMark()).didSave)
+		}
+
+		/// Cancels the read at one step and checks that it sends nothing after that.
+		@Test(arguments: [
+			(path: "/cold", step: "0/cold", expectedLookups: ["0/cold"], expectedRequests: []),
+			(path: "/folder/sub/a", step: "sleep", expectedLookups: [], expectedRequests: ["A"]),
+			(path: "/folder/sub/a", step: "D/sub", expectedLookups: ["0/folder", "D/sub"], expectedRequests: ["A", "A"]),
+			(path: "/folder/sub/a", step: "S/a", expectedLookups: ["0/folder", "D/sub", "S/a"], expectedRequests: ["A", "A"])
+		])
+		func cancelledReadSendsNothingMore(path: String, step: String, expectedLookups: [String], expectedRequests: [String]) async throws {
+			try seedNestedItems()
+			let (cache, lookups, requests) = (cache, lookups, requests)
+			let task = Task {
+				let cancel = { (currentStep: String) in
+					if currentStep == step {
+						withUnsafeCurrentTask { $0?.cancel() }
+					}
+				}
+				let preflight = IdentifierAddressedPreflight<BoxItem>(cache: cache, providerName: "TestProvider") { name, folderItem in
+					let call = "\(folderItem.identifier)/\(name)"
+					lookups.record(call)
+					cancel(call)
+					let identifier = ["folder": "D", "sub": "S"][name] ?? "N"
+					return BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: identifier, itemType: identifier == "N" ? .file : .folder)
+				}
+				let sleep: (Duration) async throws -> Void = { _ in cancel("sleep") }
+				try await preflight.read(at: CloudPath(path), rereadDelays: [.seconds(1)], sleep: sleep) { read in
+					requests.record(read.item.identifier)
+					throw ItemLeftPathError()
+				}
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
+			#expect(lookups.calls == expectedLookups)
+			#expect(requests.calls == expectedRequests)
+		}
+
 		// MARK: - Moves
 
 		@Test
@@ -461,13 +870,243 @@ extension UnitTests {
 			#expect(cache.get(CloudPath("/folder/taken")) == nil)
 		}
 
+		/// The target's folder was deleted and created again (`E`), so the first call drops the outdated row, and the second one looks the folder up in its parent.
 		@Test
-		func folderMissingAtTargetLookupThrowsParentFolderDoesNotExist() async throws {
-			let preflight = makePreflight { _, _ in throw CloudProviderError.itemNotFound }
+		func folderMissingAtTargetLookupThrowsParentFolderDoesNotExistAndIsLookedUpByNextCall() async throws {
+			let folderItem = try #require(cache.get(CloudPath("/folder")))
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let operations: [(name: String, prepare: (IdentifierAddressedPreflight<BoxItem>) async throws -> BoxItem)] = [
+				("createFolder", { try await $0.prepareCreateFolder(at: CloudPath("/folder/new")).parent }),
+				("upload", { try await $0.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replace).parent }),
+				("move", { try await $0.prepareMove(from: CloudPath("/file"), to: CloudPath("/folder/new"), type: .file, operation: "moveFile").targetParent })
+			]
+			for (name, prepare) in operations {
+				try cache.addOrUpdate(folderItem)
+				let lookups = LookupRecorder()
+				let preflight = makePreflight(recordingIn: lookups, lookUp: lookUp(in: ["0": ["folder": "E"], "E": [:]]))
+
+				await #expect(throws: CloudProviderError.parentFolderDoesNotExist, "\(name)") { try await prepare(preflight) }
+				#expect(lookups.calls == ["D/new"], "\(name)")
+				#expect(cache.get(folderItem.cloudPath) == nil, "\(name)")
+				#expect(cache.get(CloudPath("/file")) != nil, "\(name)")
+
+				let parentItem = try await prepare(preflight)
+				#expect(lookups.calls == ["D/new", "0/folder", "E/new"], "\(name)")
+				#expect(parentItem.identifier == "E", "\(name)")
+			}
+		}
+
+		/// Every folder on the target's path was replaced. Each call finds the deepest cached folder missing and drops only its row, until one starts at the root.
+		@Test
+		func missingFoldersOnTargetPathAreDroppedOneLevelPerCall() async throws {
+			for (path, identifier) in [("/folder/sibling", "S"), ("/folder/a", "A"), ("/folder/a/sibling", "T"), ("/folder/a/b", "B")] {
+				try cache.addOrUpdate(BoxItem(cloudPath: CloudPath(path), identifier: identifier, itemType: .folder))
+			}
+			let preflight = makePreflight(lookUp: lookUp(in: ["0": ["folder": "D2"], "D2": ["a": "A2"], "A2": ["b": "B2"], "B2": [:]]))
+			let steps: [(lookup: String, droppedPath: String)] = [("B/new", "/folder/a/b"), ("A/b", "/folder/a"), ("D/a", "/folder")]
+			let cachedPaths = ["/file", "/folder", "/folder/sibling", "/folder/a", "/folder/a/sibling", "/folder/a/b"]
+			var keptPaths = cachedPaths
+
+			for (lookup, droppedPath) in steps {
+				keptPaths.removeAll { $0 == droppedPath || $0.hasPrefix(droppedPath + "/") }
+
+				await #expect(throws: CloudProviderError.parentFolderDoesNotExist, "\(lookup)") { try await preflight.prepareCreateFolder(at: CloudPath("/folder/a/b/new")) }
+
+				#expect(lookups.calls.last == lookup)
+				#expect(cachedPaths.filter { cache.get(CloudPath($0)) != nil } == keptPaths, "\(lookup)")
+			}
+			let parentItem = try await preflight.prepareCreateFolder(at: CloudPath("/folder/a/b/new")).parent
+
+			#expect(parentItem.identifier == "B2")
+			#expect(lookups.calls == ["B/new", "A/b", "D/a", "0/folder", "D2/a", "A2/b", "B2/new"])
+		}
+
+		/// Neither a free name of a folder on the path nor an error other than `itemNotFound` shows that the searched folder is gone.
+		@Test
+		func freeNameOnTargetPathAndOtherErrorKeepSearchedFolder() async {
+			let cases: [(targetPath: String, lookUpError: CloudProviderError?)] = [("/folder/a/new", nil), ("/folder/a/new", .unauthorized), ("/folder/new", .unauthorized)]
+			for (targetPath, lookUpError) in cases {
+				let name = "\(targetPath), \(lookUpError.map { "\($0)" } ?? "free name")"
+				let preflight = makePreflight { _, _ in
+					if let lookUpError {
+						throw lookUpError
+					}
+					return nil
+				}
+
+				await #expect(throws: lookUpError ?? .parentFolderDoesNotExist, "\(name)") { try await preflight.prepareCreateFolder(at: CloudPath(targetPath)) }
+				#expect(cache.get(CloudPath("/folder"))?.identifier == "D", "\(name)")
+			}
+			#expect(lookups.calls == ["D/a", "D/a", "D/new"])
+		}
+
+		/// If the lookup of a read or a source dropped the missing folder and still threw `itemNotFound`, a caller that takes this for a missing item could then delete the folder that was created again at the path.
+		@Test
+		func readAndSourceBelowMissingFolderKeepItsRow() async {
+			let preflight = makePreflight { _, _ in throw CloudProviderError.itemNotFound }
+			let operations: [(name: String, run: () async throws -> Void)] = [
+				("read", { _ = try await preflight.resolve(at: CloudPath("/folder/x")) }),
+				("read with parent", { _ = try await preflight.resolveWithParent(at: CloudPath("/folder/x")) }),
+				("delete", { _ = try await preflight.resolveSource(at: CloudPath("/folder/x"), type: .file, operation: "deleteFile") }),
+				("move", { _ = try await preflight.prepareMove(from: CloudPath("/folder/x"), to: CloudPath("/new"), type: .file, operation: "moveFile") })
+			]
+			for (name, run) in operations {
+				await #expect(throws: CloudProviderError.itemNotFound, "\(name)") { try await run() }
+				#expect(cache.get(CloudPath("/folder"))?.identifier == "D", "\(name)")
+			}
+			#expect(lookups.calls == Array(repeating: "D/x", count: operations.count))
+		}
+
+		/// A mutation of this provider caches the folder at its path again while the target's lookup is running, so the lookup's answer is outdated. The first path needs a lookup in the folder to resolve the target's parent, the second one only for the target itself.
+		@Test(arguments: ["/folder/a/new", "/folder/new"])
+		func missingFolderThatMutationCachedMeanwhileKeepsItsRow(targetPath: String) async throws {
+			let cache = cache
+			let folderItem = try #require(cache.get(CloudPath("/folder")))
+			let preflight = makePreflight { _, _ in
+				try cache.commitMutation(folderItem, ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+				throw CloudProviderError.itemNotFound
+			}
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareCreateFolder(at: CloudPath(targetPath)) }
+
+			#expect(lookups.calls.count == 1)
+			#expect(cache.get(folderItem.cloudPath) == folderItem)
+		}
+
+		@Test
+		func failedCacheWriteOfMissingFolderIsLoggedAndLookupErrorIsThrown() async throws {
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			let preflight = makePreflight { _, _ in throw CloudProviderError.itemNotFound }
+			try await refuseChangeRecords()
 
 			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareCreateFolder(at: CloudPath("/folder/new")) }
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await preflight.prepareUpload(from: localURL, to: CloudPath("/folder/new"), mode: .replace) }
+
+			#expect(logCapture.messages.count(where: { $0.hasPrefix("TestProvider: lookUpForTarget") && $0.contains("failed to clear the cache with error:") }) == 1)
+		}
+
+		// MARK: - Folders After a Failed Write
+
+		/// Only the rows of folders that were replaced or are gone go. The write isn't repeated, and its error is the one thrown.
+		@Test(arguments: [CloudProviderError.itemNotFound, .parentFolderDoesNotExist], [
+			FolderCorrectionCase(folders: ["0/folder": "D", "D/sub": "S"], lookups: ["0/folder", "D/sub"], cachedPaths: ["/folder", "/folder/sub", "/folder/sub/a", "/folder/sub/b", "/folder/other"]),
+			FolderCorrectionCase(folders: ["0/folder": "D", "D/sub": "S2"], lookups: ["0/folder", "D/sub"], cachedPaths: ["/folder", "/folder/sub", "/folder/other"]),
+			FolderCorrectionCase(folders: ["0/folder": "D"], lookups: ["0/folder", "D/sub"], cachedPaths: ["/folder", "/folder/other"]),
+			FolderCorrectionCase(folders: ["0/folder": "D2", "D2/sub": "S2"], lookups: ["0/folder", "D2/sub"], cachedPaths: ["/folder", "/folder/sub"])
+		])
+		func missingItemDuringWriteCorrectsOnlyChangedFolders(writeError: CloudProviderError, testCase: FolderCorrectionCase) async throws {
+			try seedNestedItems()
+			try cache.addOrUpdate(BoxItem(cloudPath: CloudPath("/folder/other"), identifier: "O", itemType: .folder))
+			let preflight = makePreflight(finding: testCase.folders.mapValues { ($0, .folder) })
+
+			await #expect(throws: writeError) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/sub/new")) {
+					requests.record("write")
+					throw writeError
+				}
+			}
+
+			#expect(requests.calls == ["write"])
+			#expect(lookups.calls == testCase.lookups)
+			let paths = ["/folder", "/folder/sub", "/folder/sub/a", "/folder/sub/b", "/folder/other"]
+			#expect(paths.filter { cache.get(CloudPath($0)) != nil } == testCase.cachedPaths)
+			#expect(cache.get(CloudPath("/folder/sub"))?.identifier == testCase.folders.first { $0.key.hasSuffix("/sub") }?.value)
+		}
+
+		/// A concurrent move whose target folder is on the same path isn't disturbed, because no row changes and no change is recorded.
+		@Test
+		func failedWriteLetsOlderReadStillCacheBelowUnchangedFolder() async throws {
+			let folderItem = try #require(cache.get(CloudPath("/folder")))
+			let mark = try cache.changeMark()
+			let preflight = makePreflight(finding: ["0/folder": ("D", .folder)])
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/new")) { throw CloudProviderError.itemNotFound }
+			}
+
+			#expect(cache.isConnected(folderItem))
+			#expect(try cache.addOrUpdate(folderItem, ifStillBelow: BoxItem.rootItem, unchangedSince: mark).didSave)
+		}
+
+		@Test
+		func writeWithoutMissingItemOrFolderToCheckLooksUpNothing() async throws {
+			let preflight = makePreflight()
+			// Its parent is standardized to the valid path `/sub`.
+			let decodedPath = try JSONDecoder().decode(CloudPath.self, from: Data(#"{"path":"/folder/../sub/new"}"#.utf8))
+			try #require(decodedPath.path == "/folder/../sub/new")
+
+			#expect(try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/new")) { 1 } == 1)
+			for path in [.root, CloudPath("folder/sub/new"), decodedPath] {
+				await #expect(throws: CloudProviderError.itemNotFound, "\(path.path)") {
+					try await preflight.correctingFoldersIfMissing(onPathOf: path) { throw CloudProviderError.itemNotFound }
+				}
+			}
+			await #expect(throws: CloudProviderError.itemAlreadyExists) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/new")) { throw CloudProviderError.itemAlreadyExists }
+			}
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/new")) { throw CloudProviderError.itemNotFound }
+			}
+
+			#expect(lookups.calls.isEmpty)
+			#expect(cache.get(CloudPath("/folder"))?.identifier == "D")
+		}
+
+		/// The description of an MSAL error can hold the account's email address, so only the error's domain and code are logged.
+		@Test
+		func failedLookupAfterFailedWriteIsLoggedAndWriteErrorIsThrown() async {
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			let preflight = makePreflight { _, _ in throw NSError(domain: "TestDomain", code: 7, userInfo: ["account": "user@example.com"]) }
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/new")) { throw CloudProviderError.itemNotFound }
+			}
+
+			#expect(cache.get(CloudPath("/folder"))?.identifier == "D")
+			#expect(logCapture.messages.count(where: { $0.hasPrefix("TestProvider: correctingFoldersIfMissing") && $0.hasSuffix("TestDomain 7") }) == 1)
+			#expect(!logCapture.messages.contains { $0.contains("user@example.com") })
+		}
+
+		/// The task is cancelled during the first lookup, which is the only one for the first path, and which finds the folder or not.
+		@Test(arguments: ["/folder/new", "/folder/sub/new"], [true, false])
+		func cancellationDuringLookupAfterFailedWriteIsThrown(path: String, findsFolder: Bool) async throws {
+			try seedNestedItems()
+			let (cache, lookups) = (cache, lookups)
+			let task = Task {
+				let preflight = IdentifierAddressedPreflight<BoxItem>(cache: cache, providerName: "TestProvider") { name, folderItem in
+					lookups.record("\(folderItem.identifier)/\(name)")
+					withUnsafeCurrentTask { $0?.cancel() }
+					return findsFolder ? BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: "D", itemType: .folder) : nil
+				}
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath(path)) { throw CloudProviderError.itemNotFound }
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: task) }
+			#expect(lookups.calls == ["0/folder"])
+		}
+
+		/// The provider's own mutation caches a folder on the path again while the write runs. The lookups' answers already contain that change, so it doesn't refuse them.
+		@Test
+		func folderThatMutationCachedDuringFailedWriteDoesNotStopCorrection() async throws {
+			try seedNestedItems()
+			let cache = cache
+			let folderItem = try #require(cache.get(CloudPath("/folder")))
+			let preflight = makePreflight(finding: ["0/folder": ("D", .folder), "D/sub": ("S2", .folder)])
+
+			await #expect(throws: CloudProviderError.itemNotFound) {
+				try await preflight.correctingFoldersIfMissing(onPathOf: CloudPath("/folder/sub/new")) {
+					try cache.commitMutation(folderItem, ifStillBelow: BoxItem.rootItem, unchangedSince: cache.changeMark())
+					throw CloudProviderError.itemNotFound
+				}
+			}
+
+			#expect(lookups.calls == ["0/folder", "D/sub"])
+			#expect(cache.get(CloudPath("/folder/sub"))?.identifier == "S2")
 		}
 
 		// MARK: - Uploads
@@ -684,11 +1323,52 @@ extension UnitTests {
 
 		/// Creates a preflight whose lookups are recorded as `<folder identifier>/<name>`. Without `lookUp`, every name is free.
 		private func makePreflight(lookUp: @escaping (String, BoxItem) async throws -> BoxItem? = { _, _ in nil }) -> IdentifierAddressedPreflight<BoxItem> {
-			let lookups = lookups
+			return makePreflight(recordingIn: lookups, lookUp: lookUp)
+		}
+
+		private func makePreflight(recordingIn lookups: LookupRecorder, lookUp: @escaping (String, BoxItem) async throws -> BoxItem?) -> IdentifierAddressedPreflight<BoxItem> {
 			return IdentifierAddressedPreflight(cache: cache, providerName: "TestProvider") { name, folderItem in
 				lookups.record("\(folderItem.identifier)/\(name)")
 				return try await lookUp(name, folderItem)
 			}
+		}
+
+		/// Looks names up in the folders of a cloud, which are given by their identifiers with the identifiers of their subfolders by name. A folder that isn't among them is gone.
+		private func lookUp(in folders: [String: [String: String]]) -> (String, BoxItem) async throws -> BoxItem? {
+			return { name, folderItem in
+				guard let subfolders = folders[folderItem.identifier] else {
+					throw CloudProviderError.itemNotFound
+				}
+				return subfolders[name].map { BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: $0, itemType: .folder) }
+			}
+		}
+
+		/// Creates a preflight that finds the items of the given identifiers and types under `<folder identifier>/<name>` and no others.
+		private func makePreflight(finding items: [String: (identifier: String, itemType: CloudItemType)]) -> IdentifierAddressedPreflight<BoxItem> {
+			return makePreflight { name, folderItem in
+				items["\(folderItem.identifier)/\(name)"].map { BoxItem(cloudPath: folderItem.cloudPath.appendingPathComponent(name), identifier: $0.identifier, itemType: $0.itemType) }
+			}
+		}
+
+		/// Reads the item at the path and returns its identifier. Each request is recorded as the identifier of its item, and it reports the items of `leftItems` elsewhere and those of `goneItems` as missing.
+		private func read(_ path: String, with preflight: IdentifierAddressedPreflight<BoxItem>, rereadDelays: [Duration] = [], leftBy leftItems: Set<String> = [], gone goneItems: Set<String> = []) async throws -> String {
+			return try await preflight.read(at: CloudPath(path), rereadDelays: rereadDelays, sleep: sleeps.sleep(for:)) { read in
+				requests.record(read.item.identifier)
+				if leftItems.contains(read.item.identifier) {
+					throw ItemLeftPathError()
+				}
+				if goneItems.contains(read.item.identifier) {
+					throw CloudProviderError.itemNotFound
+				}
+				return read.item.identifier
+			}
+		}
+
+		/// Caches the folder `/folder/sub` (`S`) with the files `a` (`A`) and `b` (`B`).
+		private func seedNestedItems() throws {
+			try cache.addOrUpdate(BoxItem(cloudPath: CloudPath("/folder/sub"), identifier: "S", itemType: .folder))
+			try cache.addOrUpdate(BoxItem(cloudPath: CloudPath("/folder/sub/a"), identifier: "A", itemType: .file))
+			try cache.addOrUpdate(BoxItem(cloudPath: CloudPath("/folder/sub/b"), identifier: "B", itemType: .file))
 		}
 
 		/// Makes every write that records a change fail, as a full disk would.
@@ -698,6 +1378,14 @@ extension UnitTests {
 			}
 		}
 	}
+}
+
+struct FolderCorrectionCase {
+	/// The identifiers of the folders in the cloud, by the calls that look them up.
+	let folders: [String: String]
+	let lookups: [String]
+	/// The paths that are still cached after the lookups.
+	let cachedPaths: [String]
 }
 
 private final class LookupRecorder: Sendable {

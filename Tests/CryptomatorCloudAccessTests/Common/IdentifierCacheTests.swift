@@ -45,6 +45,8 @@ struct IdentifierCacheProbe {
 	let containsRootItem: () -> Bool
 	let changeMark: () throws -> ChangeMark
 	let writeRead: (_ item: ProbeItem, _ parent: ProbeItem, _ mark: ChangeMark) throws -> Bool
+	let commitLookup: (_ path: String, _ foundItem: ProbeItem?, _ cachedItem: ProbeItem?, _ parent: ProbeItem, _ mark: ChangeMark) throws -> Bool
+	let uncache: (_ item: ProbeItem, _ mark: ChangeMark) throws -> Void
 	let commitMutation: (_ item: ProbeItem, _ parent: ProbeItem, _ mark: ChangeMark) throws -> Void
 	let commitMutationOfItemThatLeft: (_ item: ProbeItem, _ parent: ProbeItem) throws -> Void
 	let commitMove: (_ source: ProbeItem, _ targetPath: String, _ target: ProbeItem?, _ parent: ProbeItem, _ mark: ChangeMark) throws -> Void
@@ -62,6 +64,8 @@ struct IdentifierCacheProbe {
 		self.containsRootItem = { cache.get(CloudPath("/")) == Item.rootItem }
 		self.changeMark = { try cache.changeMark() }
 		self.writeRead = { try cache.addOrUpdate(build($0), ifStillBelow: build($1), unchangedSince: $2).didSave }
+		self.commitLookup = { try cache.commitLookup(of: CloudPath($0), found: $1.map(build), replacing: $2.map(build), ifStillBelow: build($3), unchangedSince: $4) }
+		self.uncache = { try cache.uncache(build($0), unchangedSince: $1) }
 		self.commitMutation = { try cache.commitMutation(build($0), ifStillBelow: build($1), unchangedSince: $2) }
 		self.commitMutationOfItemThatLeft = { try cache.commitMutation(ofItemThatLeft: build($0), ifStillBelow: build($1)) }
 		self.commitMove = { try cache.commitMove(of: build($0), to: CloudPath($1), as: $2.map(build), ifStillBelow: build($3), unchangedSince: $4) }
@@ -77,6 +81,30 @@ struct IdentifierCacheProbe {
 
 	func holds(_ item: ProbeItem) -> Bool {
 		return contains(item.path, item.identifier, item.itemType)
+	}
+}
+
+/// The ways in which a read removes or replaces the outdated row of an item.
+enum RowCorrection: CaseIterable, CustomTestStringConvertible {
+	case lookupFoundOtherItem
+	case lookupFoundNothing
+	case uncache
+
+	var testDescription: String {
+		return "\(self)"
+	}
+
+	/// Corrects the row of the item and returns whether the row is gone.
+	func apply(to item: ProbeItem, below parent: ProbeItem, unchangedSince mark: ChangeMark, in cache: IdentifierCacheProbe) throws -> Bool {
+		switch self {
+		case .lookupFoundOtherItem:
+			#expect(try cache.commitLookup(item.path, .folder(item.path, 50), item, parent, mark) == !cache.holds(item))
+		case .lookupFoundNothing:
+			#expect(try cache.commitLookup(item.path, nil, item, parent, mark) == !cache.holds(item))
+		case .uncache:
+			try cache.uncache(item, mark)
+		}
+		return !cache.holds(item)
 	}
 }
 
@@ -940,6 +968,247 @@ extension UnitTests {
 			}
 			#expect(lookupCount == 2)
 			#expect(cache.get(CloudPath("/foo/bar")) == nil)
+		}
+
+		// MARK: - Corrections by Reads
+
+		/// The folder isn't displaced either, so an older listing may write it again.
+		@Test(arguments: CacheKind.allCases)
+		func lookupOfSameFolderKeepsRowsBelow(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			let child = ProbeItem.file("/p/a/x", 5)
+			try cache.seed(parent, folder, child)
+			let mark = try cache.changeMark()
+
+			#expect(try cache.commitLookup("/p/a", folder, folder, parent, mark))
+
+			#expect(cache.holds(folder))
+			#expect(cache.holds(child))
+			#expect(try cache.writeRead(folder, parent, mark))
+		}
+
+		@Test(arguments: CacheKind.allCases, [nil, ProbeItem.folder("/p/a", 2), .file("/p/a", 2)])
+		func lookupOfOtherItemOrNothingRemovesRowsBelow(kind: CacheKind, foundItem: ProbeItem?) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			let sibling = ProbeItem.file("/p/b", 6)
+			try cache.seed(parent, folder, .file("/p/a/x", 5), sibling)
+
+			#expect(try cache.commitLookup("/p/a", foundItem, folder, parent, cache.changeMark()))
+
+			#expect(foundItem.map(cache.holds) ?? cache.containsNothing("/p/a"))
+			#expect(cache.containsNothing("/p/a/x"))
+			#expect(cache.holds(sibling))
+		}
+
+		/// The mutation caches the same folder again, so only its record tells that the row is newer than the read.
+		@Test(arguments: CacheKind.allCases, RowCorrection.allCases)
+		func correctionIsRefusedAfterItsPathChanged(kind: CacheKind, correction: RowCorrection) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			try cache.seed(parent, folder)
+			let mark = try cache.changeMark()
+			try cache.commitMutation(folder, parent, mark)
+
+			#expect(try !correction.apply(to: folder, below: parent, unchangedSince: mark, in: cache))
+			#expect(try correction.apply(to: folder, below: parent, unchangedSince: cache.changeMark(), in: cache))
+		}
+
+		/// The found item moved away since, so the lookup's answer is outdated although no mutation touched the path.
+		@Test(arguments: CacheKind.allCases)
+		func lookupIsRefusedAfterFoundItemChanged(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let cachedItem = ProbeItem.file("/p/a", 1)
+			let movedItem = ProbeItem.file("/p/c", 2)
+			try cache.seed(parent, cachedItem)
+			let mark = try cache.changeMark()
+			try cache.commitMove(.file("/p/b", 2), movedItem.path, movedItem, parent, mark)
+
+			#expect(try !cache.commitLookup("/p/a", .file("/p/a", 2), cachedItem, parent, mark))
+
+			#expect(cache.holds(cachedItem))
+			#expect(cache.holds(movedItem))
+		}
+
+		@Test(arguments: CacheKind.allCases, [nil, ProbeItem.folder("/p/a", 2)])
+		func lookupBelowReplacedParentIsRefused(kind: CacheKind, foundItem: ProbeItem?) throws {
+			let cache = try kind.makeProbe()
+			let folder = ProbeItem.folder("/p/a", 1)
+			try cache.seed(.folder("/p", 101), folder)
+
+			#expect(try !cache.commitLookup("/p/a", foundItem, folder, IdentifierCacheTests.parent, cache.changeMark()))
+
+			#expect(cache.holds(folder))
+		}
+
+		/// An outdated answer must not remove a folder that a listing cached meanwhile, nor the file just uploaded into it.
+		@Test(arguments: CacheKind.allCases, [nil, ProbeItem.folder("/p/a", 1)])
+		func lookupIsRefusedAfterOtherItemWasCached(kind: CacheKind, cachedItem: ProbeItem?) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let listedFolder = ProbeItem.folder("/p/a", 2)
+			let uploadedFile = ProbeItem.file("/p/a/x", 5)
+			try cache.seed(parent)
+			let mark = try cache.changeMark()
+			#expect(try cache.writeRead(listedFolder, parent, mark))
+			try cache.commitMutation(uploadedFile, listedFolder, mark)
+
+			#expect(try !cache.commitLookup("/p/a", nil, cachedItem, parent, mark))
+			#expect(try !cache.commitLookup("/p/a", .folder("/p/a", 3), cachedItem, parent, mark))
+			#expect(cache.holds(listedFolder))
+			#expect(cache.holds(uploadedFile))
+
+			#expect(try cache.commitLookup("/p/a", listedFolder, cachedItem, parent, mark))
+			#expect(cache.holds(uploadedFile))
+		}
+
+		/// Another read found meanwhile that the item has left the path, so a slower lookup must not write it back.
+		@Test(arguments: CacheKind.allCases)
+		func lookupIsRefusedAfterRowWasRemoved(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			try cache.seed(parent, folder)
+			let mark = try cache.changeMark()
+			try cache.uncache(folder, mark)
+
+			#expect(try !cache.commitLookup("/p/a", folder, folder, parent, mark))
+			#expect(cache.containsNothing("/p/a"))
+			#expect(try cache.commitLookup("/p/a", nil, folder, parent, mark))
+			#expect(try !cache.commitLookup("/p/a", folder, nil, parent, mark))
+			#expect(cache.containsNothing("/p/a"))
+			#expect(try cache.commitLookup("/p/a", folder, nil, parent, cache.changeMark()))
+			#expect(cache.holds(folder))
+		}
+
+		/// A newer listing has replaced the outdated folder's row, or the row is gone, before the lookup is committed. The lookup still shows that the folder left, so an older listing can't write it back.
+		@Test(arguments: CacheKind.allCases, [nil, ProbeItem.folder("/p/a", 2)])
+		func olderReadCantRestoreFolderThatOtherReadReplaced(kind: CacheKind, foundItem: ProbeItem?) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			try cache.seed(parent)
+			let mark = try cache.changeMark()
+			if let foundItem {
+				try cache.seed(folder)
+				#expect(try cache.writeRead(foundItem, parent, mark))
+			}
+
+			#expect(try cache.commitLookup("/p/a", foundItem, folder, parent, mark))
+
+			#expect(try !cache.writeRead(folder, parent, mark))
+			#expect(foundItem.map(cache.holds) ?? cache.containsNothing("/p/a"))
+		}
+
+		@Test(arguments: CacheKind.allCases, RowCorrection.allCases)
+		func olderReadCantRestoreDisplacedFolder(kind: CacheKind, correction: RowCorrection) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			let otherFolder = ProbeItem.folder("/p/a", 2)
+			try cache.seed(parent, folder)
+			let mark = try cache.changeMark()
+
+			#expect(try correction.apply(to: folder, below: parent, unchangedSince: mark, in: cache))
+
+			#expect(try !cache.writeRead(folder, parent, mark))
+			#expect(!cache.holds(folder))
+			#expect(try cache.writeRead(otherFolder, parent, mark))
+			#expect(cache.holds(otherFolder))
+			#expect(try cache.writeRead(folder, parent, cache.changeMark()))
+		}
+
+		/// On pCloud, a lagging listing can displace the very folder that a running move brings back to the path.
+		@Test(arguments: CacheKind.allCases, RowCorrection.allCases)
+		func runningMutationIsCachedAfterFolderWasDisplaced(kind: CacheKind, correction: RowCorrection) throws {
+			let folder = ProbeItem.folder("/p/a", 1)
+			let uploadedFile = ProbeItem.file("/p/a", 3)
+			let parent = IdentifierCacheTests.parent
+			let mutations: [(target: ProbeItem, commit: (IdentifierCacheProbe, ChangeMark) throws -> Void)] = [
+				(folder, { try $0.commitMove(.folder("/p/b", 1), folder.path, folder, parent, $1) }),
+				(uploadedFile, { try $0.commitMutation(uploadedFile, parent, $1) })
+			]
+			for (target, commit) in mutations {
+				let cache = try kind.makeProbe()
+				try cache.seed(parent, folder)
+				let mark = try cache.changeMark()
+				#expect(try correction.apply(to: folder, below: parent, unchangedSince: mark, in: cache))
+
+				try commit(cache, mark)
+
+				#expect(cache.holds(target), "\(target)")
+			}
+		}
+
+		/// Without a record, an older read can still cache the file. The next read's check notices an outdated one.
+		@Test(arguments: CacheKind.allCases, RowCorrection.allCases)
+		func correctionRecordsNothingForFile(kind: CacheKind, correction: RowCorrection) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let file = ProbeItem.file("/p/a", 1)
+			try cache.seed(parent, file)
+			let mark = try cache.changeMark()
+
+			#expect(try correction.apply(to: file, below: parent, unchangedSince: mark, in: cache))
+
+			#expect(try cache.writeRead(file, parent, mark))
+			#expect(cache.holds(file))
+		}
+
+		/// A shortcut to a folder can hold cached items, so it counts as a folder.
+		@Test
+		func olderReadCantRestoreDisplacedShortcutToFolder() throws {
+			let cache = try IdentifierCache<GoogleDriveItem>()
+			let shortcut = GoogleDriveItem(cloudPath: CloudPath("/link"), identifier: "S", itemType: .symlink, shortcut: GoogleDriveShortcut(targetIdentifier: "T", targetItemType: .folder))
+			try cache.addOrUpdate(shortcut)
+			let mark = try cache.changeMark()
+
+			try cache.uncache(shortcut, unchangedSince: mark)
+
+			#expect(cache.get(shortcut.cloudPath) == nil)
+			#expect(try !cache.addOrUpdate(shortcut, ifStillBelow: GoogleDriveItem.rootItem, unchangedSince: mark).didSave)
+		}
+
+		@Test(arguments: CacheKind.allCases)
+		func uncacheRemovesOnlyRowsAtAndBelowPathOfItem(kind: CacheKind) throws {
+			let cache = try kind.makeProbe()
+			let parent = IdentifierCacheTests.parent
+			let folder = ProbeItem.folder("/p/a", 1)
+			let child = ProbeItem.file("/p/a/x", 5)
+			let folderAtOtherPath = ProbeItem.folder("/p/b", 1)
+			let childAtOtherPath = ProbeItem.file("/p/b/x", 5)
+			try cache.seed(parent, folder, child, folderAtOtherPath, childAtOtherPath)
+
+			try cache.uncache(.folder("/p/a", 2), cache.changeMark())
+			#expect(cache.holds(folder))
+			#expect(cache.holds(child))
+
+			try cache.uncache(folder, cache.changeMark())
+			#expect(cache.containsNothing("/p/a"))
+			#expect(cache.containsNothing("/p/a/x"))
+			#expect(cache.holds(parent))
+			#expect(cache.holds(folderAtOtherPath))
+			#expect(cache.holds(childAtOtherPath))
+		}
+
+		@Test
+		func uncacheKeepsRootRow() throws {
+			try expectUncacheKeepsRootRow(of: BoxItem.self)
+			try expectUncacheKeepsRootRow(of: PCloudItem.self)
+			try expectUncacheKeepsRootRow(of: GoogleDriveItem.self)
+			try expectUncacheKeepsRootRow(of: MicrosoftGraphItem.self)
+		}
+
+		private func expectUncacheKeepsRootRow<Item: IdentifierCacheItem>(of itemType: Item.Type) throws {
+			let cache = try IdentifierCache<Item>()
+
+			try cache.uncache(Item.rootItem, unchangedSince: cache.changeMark())
+			#expect(cache.get(.root) == Item.rootItem, "\(itemType)")
 		}
 	}
 

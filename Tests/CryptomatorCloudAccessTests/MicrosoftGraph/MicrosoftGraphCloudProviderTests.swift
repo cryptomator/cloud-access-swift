@@ -22,6 +22,11 @@ extension UnitTests {
 		private static let folderItem = #"{"id":"D","name":"folder","folder":{}}"#
 		private static let remoteFolderItem = #"{"id":"shortcut","name":"shared","remoteItem":{"id":"remote","folder":{},"parentReference":{"driveId":"remoteDrive"}}}"#
 		private static let remoteFileItem = #"{"id":"fileShortcut","name":"shared.txt","remoteItem":{"id":"remoteFile","file":{},"parentReference":{"driveId":"remoteDrive"}}}"#
+		private static let inRoot = ReadLocation(path: "/file.txt", folders: [], lookups: ["root:/file.txt:"])
+		private static let inFolder = ReadLocation(path: "/folder/file.txt", folders: [folderItem], lookups: ["root:/folder:", "D:/file.txt:"])
+		private static let remoteFile = ReadLocation(path: "/shared.txt", folders: [], lookups: ["root:/shared.txt:"])
+		private static let inRemoteFolder = ReadLocation(path: "/shared/file.txt", folders: [remoteFolderItem], lookups: ["root:/shared:", "remote:/file.txt:"])
+		private static let inSubfolderOfRemoteFolder = ReadLocation(path: "/shared/folder/file.txt", folders: [remoteFolderItem, folderItem], lookups: ["root:/shared:", "remote:/folder:", "D:/file.txt:"])
 		private static let versionedRemoteFileItem = #"{"id":"fileShortcut","name":"shared.txt","size":7,"cTag":"C","remoteItem":{"id":"remoteFile","file":{},"parentReference":{"driveId":"remoteDrive"}}}"#
 		private static let downloadURL = "https://content.example.com/dl/SECRET%2FPATH?tempauth=SECRET%3D"
 		private static let fileItemWithDownloadURL = #"{"id":"F","name":"file.txt","size":7,"file":{},"fileSystemInfo":{"lastModifiedDateTime":"2026-11-16T10:00:00Z"},"@microsoft.graph.downloadUrl":"\#(MicrosoftGraphCloudProviderTests.downloadURL)"}"#
@@ -317,6 +322,143 @@ extension UnitTests {
 				return
 			}
 			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Items That Left Their Path
+
+		/// A name or folder that only seems to differ from the path sends no lookup.
+		@Test(arguments: [false, true])
+		func readOfItemAtItsPathSendsNoLookup(isDownload: Bool) async throws {
+			let cases = [
+				ReadCase(name: "same folder", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"D"}}"#),
+				ReadCase(name: "folder ID in another case", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"d"}}"#),
+				ReadCase(name: "no folder ID", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"driveId":"X"}}"#),
+				ReadCase(name: "item in the root", location: MicrosoftGraphCloudProviderTests.inRoot, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"R"}}"#),
+				ReadCase(name: "remote item", location: MicrosoftGraphCloudProviderTests.remoteFile, item: MicrosoftGraphCloudProviderTests.remoteFileItem, identifier: "remoteFile", answer: #"{"id":"remoteFile","name":"target.txt","file":{},"parentReference":{"id":"T"}}"#),
+				ReadCase(name: "item in a remote folder", location: MicrosoftGraphCloudProviderTests.inRemoteFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"T"}}"#),
+				ReadCase(name: "item in a subfolder of a remote folder", location: MicrosoftGraphCloudProviderTests.inSubfolderOfRemoteFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"D"}}"#)
+			]
+			for testCase in cases {
+				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				let responses = testCase.location.folders + [testCase.item, testCase.answer] + (isDownload ? ["content"] : [])
+				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [URLProtocolMock.handler(statusCode: 404)]
+
+				let metadata = try await read(testCase.location.path, from: provider, isDownload: isDownload, to: makeDownloadURL())
+
+				#expect(metadata.cloudPath == CloudPath(testCase.location.path), "\(testCase.name)")
+				#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == testCase.location.lookups + [testCase.identifier] + (isDownload ? ["\(testCase.identifier)/content"] : []), "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+			}
+		}
+
+		/// The cached identifier leads to an item that another client renamed or moved, so the read returns the item that a new lookup finds at the path.
+		@Test(arguments: [false, true])
+		func readOfItemThatLeftItsPathReturnsItemFoundThere(isDownload: Bool) async throws {
+			let cases = [
+				ReadCase(name: "renamed", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"renamed.txt","file":{},"parentReference":{"id":"D"}}"#),
+				ReadCase(name: "moved", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"E"}}"#),
+				ReadCase(name: "renamed without a folder ID", location: MicrosoftGraphCloudProviderTests.inFolder, answer: #"{"id":"F","name":"renamed.txt","file":{}}"#),
+				ReadCase(name: "renamed in the root", location: MicrosoftGraphCloudProviderTests.inRoot, answer: #"{"id":"F","name":"renamed.txt","file":{},"parentReference":{"id":"R"}}"#),
+				ReadCase(name: "renamed in a remote folder", location: MicrosoftGraphCloudProviderTests.inRemoteFolder, answer: #"{"id":"F","name":"renamed.txt","file":{},"parentReference":{"id":"remote"}}"#),
+				ReadCase(name: "moved out of a subfolder of a remote folder", location: MicrosoftGraphCloudProviderTests.inSubfolderOfRemoteFolder, answer: #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"remote"}}"#)
+			]
+			let newItem = #"{"id":"N","name":"file.txt","size":3,"file":{}}"#
+			for testCase in cases {
+				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				let localURL = makeDownloadURL()
+				let responses = testCase.location.folders + [testCase.item, testCase.answer] + testCase.location.folders + [newItem, newItem] + (isDownload ? ["new"] : [])
+				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [URLProtocolMock.handler(statusCode: 404)]
+
+				let metadata = try await read(testCase.location.path, from: provider, isDownload: isDownload, to: localURL)
+
+				#expect(metadata.size == 3, "\(testCase.name)")
+				#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == testCase.location.lookups + ["F"] + testCase.location.lookups + ["N"] + (isDownload ? ["N/content"] : []), "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+				if isDownload {
+					#expect(try Data("new".utf8) == Data(contentsOf: localURL), "\(testCase.name)")
+				}
+			}
+		}
+
+		@Test(arguments: [false, true])
+		func readOfItemThatLeftItsPathThrowsItemNotFoundIfNothingIsThere(isDownload: Bool) async {
+			let requests = RequestRecorder()
+			let localURL = makeDownloadURL()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"id":"F","name":"renamed.txt","file":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 404, onRequest: requests.record),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await read("/file.txt", from: provider, isDownload: isDownload, to: localURL) }
+
+			#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == ["root:/file.txt:", "F", "root:/file.txt:"])
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+		}
+
+		/// Another client replaced the folder of the cached item by a shared one, or the other way round. The download goes to the drive of the new item and is marked by the new folder, because a vault folder delete must not follow a directory ID that it reached through a remote item.
+		@Test(arguments: [true, false])
+		func downloadAfterFolderChangedItsKindUsesNewFolder(becomesRemote: Bool) async throws {
+			let ownFolder = #"{"id":"D","name":"folder","folder":{},"parentReference":{"driveId":"ownDrive"}}"#
+			let remoteFolder = #"{"id":"shortcut","name":"folder","remoteItem":{"id":"remote","folder":{},"parentReference":{"driveId":"remoteDrive"}}}"#
+			let ownFile = #"{"id":"F","name":"file.txt","file":{},"parentReference":{"id":"D","driveId":"ownDrive"}}"#
+			let remoteFile = #"{"id":"N","name":"file.txt","file":{},"parentReference":{"id":"remote","driveId":"remoteDrive"}}"#
+			let movedFile = #"{"id":"X","name":"renamed.txt","file":{}}"#
+			let requests = RequestRecorder()
+			let responses = becomesRemote ? [ownFolder, ownFile, movedFile, remoteFolder, remoteFile, remoteFile, "new"] : [remoteFolder, remoteFile, movedFile, ownFolder, ownFile, ownFile, "new"]
+			URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) }
+
+			let metadata = try await read("/folder/file.txt", from: provider, isDownload: true, to: makeDownloadURL())
+
+			#expect(metadata.isAlias == becomesRemote)
+			let newItemPath = becomesRemote ? "/v1.0/drives/remoteDrive/items/N" : "/v1.0/drives/ownDrive/items/F"
+			#expect(requests.requests.suffix(2).map(\.url?.path) == [newItemPath, "\(newItemPath)/content"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Graph finds an item by its name in another case or normalization and reports the stored name. In the last pair, uppercasing turns a combining iota into a letter, whose place among the other marks must not depend on how the name is written.
+		@Test(arguments: [
+			("file.txt", "File.TXT"),
+			("\u{e4}.txt", "a\u{308}.txt"),
+			("a\u{308}.txt", "\u{c4}.txt"),
+			("STRASSE", "stra\u{df}e"),
+			("STRA\u{1e9e}E", "stra\u{df}e"),
+			("\u{130}.txt", "i\u{307}.txt"),
+			("\u{3a3}", "\u{3c2}"),
+			("\u{1fb3}\u{308}", "\u{391}\u{308}\u{399}")
+		])
+		func nameInOtherCaseOrNormalizationIsAtPath(pathName: String, reportedName: String) async throws {
+			let item = URLProtocolMock.handler(body: #"{"id":"F","name":"\#(reportedName)","file":{}}"#)
+			URLProtocolMock.requestHandler = [item, item, URLProtocolMock.handler(statusCode: 404)]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/\(pathName)"))
+
+			#expect(metadata.name == reportedName)
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [("a.txt", "\u{e4}.txt"), ("x2", "x\u{b2}"), ("file.txt", "file.txt "), ("\u{3b1}\u{308}\u{345}", "\u{391}\u{399}\u{308}")])
+		func nameThatDiffersInMoreThanCaseAndNormalizationLeftPath(pathName: String, reportedName: String) async {
+			let item = URLProtocolMock.handler(body: #"{"id":"F","name":"\#(reportedName)","file":{}}"#)
+			URLProtocolMock.requestHandler = [item, item, URLProtocolMock.handler(statusCode: 404)]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/\(pathName)")) }
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func rootIsAtItsPathWhateverNameGraphReports() async throws {
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: #"{"id":"R","name":"root","folder":{},"parentReference":{"id":"X"}}"#), URLProtocolMock.handler(statusCode: 404)]
+
+			let metadata = try await provider.fetchItemMetadata(at: .root)
+
+			#expect(metadata.itemType == .folder)
+			#expect(URLProtocolMock.requestHandler.count == 1)
 		}
 
 		// MARK: - Transfers
@@ -1548,6 +1690,129 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		// MARK: - Missing Target Folder
+
+		/// Graph answers a write into a missing folder with 404, so the write looks up every folder on the path before it fails. A chunk's 404 concerns the upload session, so it leads to no lookup.
+		@Test
+		func missingItemDuringWriteLooksUpFoldersOnTargetPath() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let missing = URLProtocolMock.handler(statusCode: 404, body: MicrosoftGraphCloudProviderTests.itemNotFound)
+			let file = URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.fileItem)
+			let folder = URLProtocolMock.handler(body: MicrosoftGraphCloudProviderTests.folderItem)
+			let session = URLProtocolMock.handler(body: #"{"uploadUrl":"https://upload.example.com/up/TOKEN"}"#)
+			let itemNotFound = CloudProviderError.itemNotFound
+			let cases = [
+				MissingFolderCase(name: "small upload", responses: [missing, missing], expectedError: itemNotFound, looksUpFolders: true) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .createOnly, progress: nil, onTaskCreation: nil) },
+				MissingFolderCase(name: "session creation", responses: [file, missing], expectedError: itemNotFound, looksUpFolders: true) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .replace, progress: nil, onTaskCreation: nil) },
+				MissingFolderCase(name: "folder creation", responses: [missing, missing], expectedError: itemNotFound, looksUpFolders: true) { try await $0.createFolder(at: CloudPath("/a/b/c")) },
+				MissingFolderCase(name: "file move", responses: [file, missing, missing], expectedError: itemNotFound, looksUpFolders: true) { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/a/b/c")) },
+				MissingFolderCase(name: "folder move", responses: [folder, missing, missing], expectedError: itemNotFound, looksUpFolders: true) { try await $0.moveFolder(from: CloudPath("/folder"), to: CloudPath("/a/b/c")) },
+				MissingFolderCase(name: "chunk", responses: [file, session, missing, URLProtocolMock.handler(statusCode: 204)], expectedError: MicrosoftGraphError.unexpectedHTTPStatusCode(code: 404), looksUpFolders: false) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .replace, progress: nil, onTaskCreation: nil) }
+			]
+			for testCase in cases {
+				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				let folderLookups = [URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#, onRequest: requests.record), URLProtocolMock.handler(body: #"{"id":"B","name":"b","folder":{}}"#, onRequest: requests.record)]
+				let folderMetadata = URLProtocolMock.handler(body: #"{"id":"B","name":"b","folder":{}}"#, onRequest: requests.record)
+				URLProtocolMock.requestHandler = folderLookups + [folderMetadata] + testCase.responses + (testCase.looksUpFolders ? folderLookups : []) + [folderMetadata]
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/a/b"))
+
+				let error = try await #require(throws: (any Error).self, "\(testCase.name)") { try await testCase.operation(provider) }
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/a/b"))
+
+				#expect(String(describing: testCase.expectedError) == String(describing: error), "\(testCase.name)")
+				let lookupPaths = ["/v1.0/me/drive/items/root:/a:", "/v1.0/me/drive/items/A:/b:"]
+				let metadataPath = "/v1.0/me/drive/items/B"
+				#expect(requests.requests.map(\.url?.path) == lookupPaths + [metadataPath] + (testCase.looksUpFolders ? lookupPaths : []) + [metadataPath], "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		/// Another client replaced both folders on the path. The upload's 404 doesn't show which folder is missing, so the upload looks both up before it fails.
+		@Test
+		func uploadIntoReplacedFoldersSucceedsAtSecondCall() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let requests = RequestRecorder()
+			let missing = URLProtocolMock.handler(statusCode: 404, body: MicrosoftGraphCloudProviderTests.itemNotFound)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#),
+				URLProtocolMock.handler(body: #"{"id":"B","name":"b","folder":{}}"#),
+				missing,
+				missing,
+				URLProtocolMock.handler(body: #"{"id":"A2","name":"a","folder":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"id":"B2","name":"b","folder":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 404, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 201, body: #"{"id":"C","name":"c","size":7,"file":{}}"#, onRequest: requests.record)
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 2)
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .createOnly, progress: nil, onTaskCreation: nil)
+
+			#expect(requests.requests.map(\.url?.path) == ["/v1.0/me/drive/items/root:/a:", "/v1.0/me/drive/items/A2:/b:", "/v1.0/me/drive/items/B2:/c:", "/v1.0/me/drive/items/B2:/c:/content"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The lookup of an uncached folder on the path fails in a cached folder that another client replaced, before the write sends its request.
+		@Test
+		func missingFolderAtLookupOfTargetParentIsLookedUpBeforeCallFails() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL)
+			let missing = URLProtocolMock.handler(statusCode: 404, body: MicrosoftGraphCloudProviderTests.itemNotFound)
+			let file = #"{"id":"C","name":"c","size":7,"file":{}}"#
+			let folder = #"{"id":"C","name":"c","folder":{}}"#
+			let sourceFile = #"{"id":"C","name":"x","file":{}}"#
+			let sourceFolder = #"{"id":"C","name":"x","folder":{}}"#
+			let cases = [
+				MissingParentCase(name: "upload", responses: [(404, ""), (201, file)], addressedItems: ["B2:/c:", "B2:/c:/content"]) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/a/b/c"), mode: .createOnly, progress: nil, onTaskCreation: nil) },
+				MissingParentCase(name: "folder creation", responses: [(404, ""), (201, folder)], addressedItems: ["B2:/c:", "B2/children"]) { try await $0.createFolder(at: CloudPath("/a/b/c")) },
+				MissingParentCase(name: "file move", responses: [(200, sourceFile), (404, ""), (200, file)], addressedItems: ["root:/x:", "B2:/c:", "C"]) { try await $0.moveFile(from: CloudPath("/x"), to: CloudPath("/a/b/c")) },
+				MissingParentCase(name: "folder move", responses: [(200, sourceFolder), (404, ""), (200, folder)], addressedItems: ["root:/x:", "B2:/c:", "C"]) { try await $0.moveFolder(from: CloudPath("/x"), to: CloudPath("/a/b/c")) }
+			]
+			for testCase in cases {
+				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				URLProtocolMock.requestHandler = [
+					URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#),
+					URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#),
+					missing,
+					URLProtocolMock.handler(body: #"{"id":"A2","name":"a","folder":{}}"#, onRequest: requests.record),
+					URLProtocolMock.handler(body: #"{"id":"B2","name":"b","folder":{}}"#, onRequest: requests.record)
+				] + testCase.responses.map { URLProtocolMock.handler(statusCode: $0.statusCode, body: $0.body, onRequest: requests.record) }
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/a"))
+
+				await #expect(throws: CloudProviderError.parentFolderDoesNotExist, "\(testCase.name)") { try await testCase.operation(provider) }
+				#expect(URLProtocolMock.requestHandler.count == testCase.responses.count, "\(testCase.name)")
+				try await testCase.operation(provider)
+
+				#expect(requests.requests.map(\.url?.path) == (["root:/a:", "A2:/b:"] + testCase.addressedItems).map { "/v1.0/me/drive/items/\($0)" }, "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		/// Another client replaced the folder, so the source isn't found in the cached one. The next call finds it in the new one.
+		@Test
+		func renameWithinReplacedFolderSucceedsAtSecondCall() async throws {
+			let requests = RequestRecorder()
+			let missing = URLProtocolMock.handler(statusCode: 404, body: MicrosoftGraphCloudProviderTests.itemNotFound)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#),
+				URLProtocolMock.handler(body: #"{"id":"A","name":"a","folder":{}}"#),
+				missing,
+				URLProtocolMock.handler(body: #"{"id":"A2","name":"a","folder":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"id":"B","name":"b","file":{}}"#, onRequest: requests.record),
+				URLProtocolMock.handler(statusCode: 404, onRequest: requests.record),
+				URLProtocolMock.handler(body: #"{"id":"B","name":"c","file":{}}"#, onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/a"))
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.moveFile(from: CloudPath("/a/b"), to: CloudPath("/a/c")) }
+			try await provider.moveFile(from: CloudPath("/a/b"), to: CloudPath("/a/c"))
+
+			#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == ["root:/a:", "A2:/b:", "A2:/c:", "B"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Cancellation
 
 		/// A mutation's request is its commit point, so it runs with its retries also if the task is cancelled during the first attempt.
@@ -1778,6 +2043,23 @@ extension UnitTests {
 
 		// MARK: - Helpers
 
+		private func makeDownloadURL() -> URL {
+			return tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		}
+
+		private func read(_ path: String, from provider: MicrosoftGraphCloudProvider, isDownload: Bool, to localURL: URL) async throws -> CloudItemMetadata {
+			if isDownload {
+				return try await provider.downloadFile(from: CloudPath(path), to: localURL, progress: nil, onTaskCreation: nil)
+			} else {
+				return try await provider.fetchItemMetadata(at: CloudPath(path))
+			}
+		}
+
+		/// The part of each request's path that follows `/items/`, whatever drive it names.
+		private static func addressedItems(of requests: RequestRecorder) -> [String?] {
+			return requests.requests.map { $0.url?.path.components(separatedBy: "/items/").last }
+		}
+
 		private func lateMutationCase(_ kind: LateMutationKind) throws -> LateMutationCase {
 			let entry: (String) -> String = { name in
 				kind == .createFolder ? #"{"id":"L","name":"\#(name)","folder":{}}"# : #"{"id":"L","name":"\#(name)","file":{}}"#
@@ -1867,6 +2149,27 @@ enum UploadInterruption: CaseIterable, Sendable {
 	}
 }
 
+/// The place of an item that a test reads.
+private struct ReadLocation {
+	let path: String
+	/// The responses to the lookups of the folders on the path.
+	let folders: [String]
+	/// The items that the lookups of the folders and of the item address.
+	let lookups: [String]
+}
+
+/// A read of an item whose folders and row aren't cached yet.
+private struct ReadCase {
+	let name: String
+	let location: ReadLocation
+	/// The response to the lookup of the item.
+	var item = #"{"id":"F","name":"file.txt","file":{}}"#
+	/// The identifier that the lookup of the item returns.
+	var identifier = "F"
+	/// The response to the request for the item's metadata.
+	let answer: String
+}
+
 private struct RefusalCase {
 	let name: String
 	let content: String
@@ -1880,6 +2183,24 @@ private struct UploadErrorCase {
 	let mode: CloudUploadMode
 	let responses: [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)]
 	let expectedError: Error
+}
+
+private struct MissingParentCase {
+	let name: String
+	/// The responses to the second call's requests, whose target folders are cached.
+	let responses: [(statusCode: Int, body: String)]
+	/// The items that these requests address.
+	let addressedItems: [String]
+	let operation: @Sendable (MicrosoftGraphCloudProvider) async throws -> Void
+}
+
+private struct MissingFolderCase {
+	let name: String
+	/// The responses to the write's requests, with the folders on the target's path cached.
+	let responses: [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)]
+	let expectedError: Error
+	let looksUpFolders: Bool
+	let operation: @Sendable (MicrosoftGraphCloudProvider) async throws -> Void
 }
 
 private struct MicrosoftGraphLookupCase {

@@ -11,11 +11,11 @@ import GRDB
 
 /// An item of a provider that addresses its items by identifiers, which `IdentifierCache` keeps under its cloud path.
 protocol IdentifierCacheItem: FetchableRecord, PersistableRecord, Equatable {
-	associatedtype Identifier: DatabaseValueConvertible
+	associatedtype Identifier: DatabaseValueConvertible & Equatable
 
 	/// The item of the root folder, which a new cache holds.
 	static var rootItem: Self { get }
-	/// The provider's error for a cache whose rows don't hold together. It is thrown when the cache holds no item of a path's ancestors, not even the root. It is also thrown when both attempts to resolve a path fail. An attempt fails when the write of a looked-up item is refused, because a folder on the path changed or lost its connection to the root, or because a mutation changed the item's path or the item itself. For a delete's or move's source, an attempt also fails when the item and its parent aren't cached and connected once it is resolved. A move also throws it when its target folder left its path while the source was resolved, or has the source folder's path but is another item.
+	/// The provider's error for a cache whose rows contradict each other or the service, so that an operation can't tell which item is at a path. A repeated operation starts from the rows that are cached by then.
 	static var inconsistentCacheError: Error { get }
 	var cloudPath: CloudPath { get }
 	var identifier: Identifier { get }
@@ -96,7 +96,9 @@ struct ChangeMark: Sendable {
 /**
  Keeps the items of the paths that a provider resolved in a database file of its own, so that a large folder's items don't stay in memory. The file is deleted when the cache is released.
 
- A response can be processed long after its request was sent. A delete or move trusts the cached row without a request, so a row that a late response wrote could direct it at the wrong item. Each committed mutation therefore records what it changed. A delete or move records its paths and its item, also when its request fails, because the server may have applied it. An upload or folder creation records its path, and also its item if the response reports the item elsewhere. An upload that was refused because the file isn't the expected version records its path. A failed mutation in a folder that may be in the trash records the paths of the folder and of all folders that contain it, except the root. A read's write is refused, and a mutation's commit leaves its path uncached, if the path or the item has a newer record than the `ChangeMark` that the operation took. The records outlive the rows, because invalidation deletes rows. They cover only the mutations of this cache's provider object.
+ A response can be processed long after its request was sent. A delete or move trusts the cached row without a request, so a row that a late response wrote could direct it at the wrong item. Each committed mutation therefore records what it changed. A delete or move records its paths and its item, also when its request fails, because the server may have applied it. An upload or folder creation records its path, and also its item if the response reports the item elsewhere. An upload that was refused because the file isn't the expected version records its path. A failed mutation in a folder that may be in the trash or gone records the paths of the folder and of all folders that contain it, except the root. A read's write is refused, and a mutation's commit leaves its path uncached, if the path or the item has a newer record than the `ChangeMark` that the operation took. The records outlive the rows, because invalidation deletes rows. They cover only the mutations of this cache's provider object.
+
+ `commitLookup(of:found:replacing:ifStillBelow:unchangedSince:)` and `uncache(_:unchangedSince:)` correct rows that turned out to be outdated. They aren't mutations and record only a displaced folder (see `commitLookup`).
  */
 final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 	/// What a guarded write of a read's response did.
@@ -166,7 +168,7 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 		}
 	}
 
-	/// Caches an item that a read found, unless the parent is no longer the item cached at its path and connected to the root (see `connectedItems(along:in:)`), or a mutation changed the item's path or the item since the mark. A refusal leaves the row at the path as it is.
+	/// Caches an item that a read found, unless the parent is no longer the item cached at its path and connected to the root (see `connectedItems(along:in:)`), a mutation changed the item's path or the item since the mark, or the item is a folder that was displaced since (see `commitLookup(of:found:replacing:ifStillBelow:unchangedSince:)`). A refusal leaves the row at the path as it is.
 	@discardableResult
 	func addOrUpdate(_ item: Item, ifStillBelow parentItem: Item, unchangedSince mark: ChangeMark) throws -> WriteOutcome {
 		return try addOrUpdate([item], ifStillBelow: parentItem, unchangedSince: mark)[0]
@@ -186,11 +188,63 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 			}
 			let hasNewerChange = try changeMark(in: db).generation > mark.generation
 			return try items.map { item in
-				guard try !hasNewerChange || !hasChanged(item, since: mark, in: db) else {
+				guard try !hasNewerChange || !hasChangedOrBeenDisplaced(item, since: mark, in: db) else {
 					return .refused
 				}
 				return try .saved(replacing: save(item, in: db))
 			}
+		}
+	}
+
+	/**
+	 Commits what a fresh lookup of a path found, because its cached row may be outdated. A found item is cached. If the lookup found nothing, the row at the path is removed with the rows below it.
+
+	 It refuses and changes nothing
+	 - if the parent is no longer connected (see `addOrUpdate(_:ifStillBelow:unchangedSince:)`),
+	 - if a mutation changed the path or the found item since the mark, or the found item is a folder that was displaced since, or
+	 - if the path's row is neither the one that was cached when the lookup was sent nor the found item. Otherwise an outdated "nothing" could remove a folder that another listing cached meanwhile, together with a file just uploaded into it.
+
+	 If the row that was cached when the lookup was sent is a folder's and the lookup didn't find that folder, it records that the folder was displaced, also if another listing has replaced the row meanwhile. An older listing or lookup can then not write the folder back. `commitMutation` and `commitMove` ignore that record, because a running move of the same folder back to the path must still be cached.
+
+	 It never records the path or a file, because a running upload to the path would then stay uncached. On pCloud, the uploaded file would thereby lose the row that protects it while listings still omit it.
+
+	 - Parameter foundItem: The item that the lookup found at the path, or `nil` if it found nothing.
+	 - Parameter cachedItem: The item that was cached at the path when the lookup was sent, or `nil` if there was none.
+	 - Parameter parentItem: The folder that the lookup searched.
+	 - Returns: Whether it committed the lookup.
+	 */
+	func commitLookup(of cloudPath: CloudPath, found foundItem: Item?, replacing cachedItem: Item?, ifStillBelow parentItem: Item, unchangedSince mark: ChangeMark) throws -> Bool {
+		return try dbQueue.write { db in
+			let currentItem = try self.cachedItem(at: cloudPath, in: db)
+			guard Self.isSameRow(currentItem, foundItem) || Self.isSameRow(currentItem, cachedItem),
+			      try isConnected(parentItem, in: db),
+			      try !hasRecord(of: Self.recordKey(of: cloudPath), foundItem.map { Self.recordKey(of: $0) }, foundItem.map { Self.displacementKey(of: $0) }, since: mark, in: db) else {
+				return false
+			}
+			if let foundItem {
+				_ = try save(foundItem, in: db)
+			} else {
+				try deleteSubtree(of: cloudPath, in: db)
+			}
+			if let cachedItem, !Self.isSameRow(cachedItem, foundItem) {
+				try recordDisplacement(of: cachedItem, in: db)
+			}
+			return true
+		}
+	}
+
+	/// Removes the row at the item's path and the rows below it after a request showed that the item has left the path or is gone. It does nothing if another item is cached there or if a mutation changed the path since the mark. It also does nothing for the root, because every path resolves from its row. The item's rows at other paths stay. If the item is a folder, it records that the folder was displaced (see `commitLookup(of:found:replacing:ifStillBelow:unchangedSince:)`).
+	func uncache(_ item: Item, unchangedSince mark: ChangeMark) throws {
+		guard item.cloudPath != .root else {
+			return
+		}
+		try dbQueue.write { db in
+			guard let currentItem = try cachedItem(at: item.cloudPath, in: db), currentItem.isSameItem(as: item),
+			      try !hasRecord(of: Self.recordKey(of: item.cloudPath), since: mark, in: db) else {
+				return
+			}
+			try deleteSubtree(of: item.cloudPath, in: db)
+			try recordDisplacement(of: currentItem, in: db)
 		}
 	}
 
@@ -303,6 +357,14 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 		return items.count == cloudPath.pathComponents.count ? items.last : nil
 	}
 
+	/// Whether both are the same item or both are missing.
+	private static func isSameRow(_ item: Item?, _ otherItem: Item?) -> Bool {
+		guard let item, let otherItem else {
+			return item == nil && otherItem == nil
+		}
+		return item.isSameItem(as: otherItem)
+	}
+
 	/// Saves the item and returns the item that was cached at its path before, if any. Unless the same item was cached there, it removes the items below the path, because they weren't cached below this item, e.g., inside a shortcut's target.
 	func save(_ item: Item, in db: Database) throws -> Item? {
 		let replacedItem = try cachedItem(at: item.cloudPath, in: db)
@@ -335,7 +397,7 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 		}
 	}
 
-	/// Commits a failed mutation after which a folder on the path may be in the trash: removes the rows of the folder at the path, of all folders that contain it except the root, and of everything below them. It records a change of each of these folders' paths, because a listing that began before can still return a trashed folder, and its parent can be cached again by then.
+	/// Commits a failed mutation after which a folder on the path may be in the trash or gone: removes the rows of the folder at the path, of all folders that contain it except the root, and of everything below them. It records a change of each of these folders' paths, because a listing that began before can still return such a folder, and its parent can be cached again by then.
 	func invalidateFolders(along folderPath: CloudPath) throws {
 		try dbQueue.write { db in
 			var path = CloudPath.root
@@ -370,12 +432,29 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 
 	/// Whether a mutation changed the item's path or the item since the mark. It checks no ancestor, because every caller also requires the parent to be connected. Replacing or removing a row drops its subtree, so the parent stays connected only while each ancestor's row is the same item.
 	private func hasChanged(_ item: Item, since mark: ChangeMark, in db: Database) throws -> Bool {
-		let arguments: StatementArguments = [Self.recordKey(of: item.cloudPath), Self.recordKey(of: item), mark.generation]
-		return try Bool.fetchOne(db.cachedStatement(sql: "SELECT EXISTS(SELECT 1 FROM ChangeRecords WHERE key IN (?, ?) AND generation > ?)"), arguments: arguments) ?? false
+		return try hasRecord(of: Self.recordKey(of: item.cloudPath), Self.recordKey(of: item), since: mark, in: db)
+	}
+
+	/// Whether `hasChanged(_:since:in:)` holds for the item or its row was displaced as a folder's since the mark. One statement answers both, because a listing asks for each of its items.
+	private func hasChangedOrBeenDisplaced(_ item: Item, since mark: ChangeMark, in db: Database) throws -> Bool {
+		return try hasRecord(of: Self.recordKey(of: item.cloudPath), Self.recordKey(of: item), Self.displacementKey(of: item), since: mark, in: db)
+	}
+
+	/// Whether any of the keys has a record newer than the mark. A missing key is bound as `NULL`, which matches no record, so that the text of the cached statement stays constant.
+	private func hasRecord(of key: String, _ secondKey: String? = nil, _ thirdKey: String? = nil, since mark: ChangeMark, in db: Database) throws -> Bool {
+		let arguments: StatementArguments = [key, secondKey, thirdKey, mark.generation]
+		return try Bool.fetchOne(db.cachedStatement(sql: "SELECT EXISTS(SELECT 1 FROM ChangeRecords WHERE key IN (?, ?, ?) AND generation > ?)"), arguments: arguments) ?? false
 	}
 
 	private func recordChange(at cloudPath: CloudPath, in db: Database) throws {
 		try recordChange(key: Self.recordKey(of: cloudPath), in: db)
+	}
+
+	/// Records that the item has left the path of its row, if the item is a folder.
+	private func recordDisplacement(of item: Item, in db: Database) throws {
+		if item.effectiveItemType == .folder {
+			try recordChange(key: Self.displacementKey(of: item), in: db)
+		}
 	}
 
 	private func recordChange(key: String, in db: Database) throws {
@@ -388,6 +467,10 @@ final class IdentifierCache<Item: IdentifierCacheItem>: Sendable {
 
 	private static func recordKey(of item: Item) -> String {
 		return "item:\(item.changeIdentity)"
+	}
+
+	private static func displacementKey(of item: Item) -> String {
+		return "displaced:\(item.changeIdentity)"
 	}
 
 	// MARK: - Path Resolution

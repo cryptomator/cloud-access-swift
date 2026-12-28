@@ -19,7 +19,7 @@ Supported clouds: Box, Dropbox, Google Drive, OneDrive and SharePoint (Microsoft
 Add the package with [Swift Package Manager](https://swift.org/package-manager/ "Swift Package Manager"):
 
 ```swift
-.package(url: "https://github.com/cryptomator/cloud-access-swift.git", .upToNextMinor(from: "5.3.0"))
+.package(url: "https://github.com/cryptomator/cloud-access-swift.git", .upToNextMinor(from: "6.0.0"))
 ```
 
 It has three products, and an app imports the module of each one that it uses:

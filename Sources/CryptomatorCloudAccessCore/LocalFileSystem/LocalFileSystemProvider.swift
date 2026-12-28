@@ -64,12 +64,16 @@ private extension FileManager {
  Since the local file system is not actually a cloud, the naming might be confusing. However, iCloud Drive can be accessed via the local file system and this provider contains code to handle offloaded items.
 
  Cloud paths are absolute and resolve against the root URL, so `CloudPath("/")` names the root URL itself and `CloudPath("/Documents/file.txt")` names `Documents/file.txt` below it. Every operation coordinates its access to the item at its cloud path with `NSFileCoordinator`. A move coordinates only its source.
+
+ If another program moves or renames the item while the operation waits for its access, the operation doesn't follow it, but acts on what is at the cloud path by then. A listing starts over if its folder is moved or replaced while the listing reads it. If either happens three times in a row, the operation changes nothing and throws `POSIXError.EBUSY`. A later call can succeed.
  */
 public final class LocalFileSystemProvider: CloudProvider {
 	/// A coordinated read that waits for one of its items makes later writers of the others wait too, so the groups stay small. Larger ones are hardly faster.
 	static let maxItemsPerCoordination = 50
 	/// How long a coordinated read of several items waits before the items are read one by one. A program that writes one of them and then asks to write another one through a second file coordinator would otherwise wait for the read forever, and the read for the program.
 	private static let maxWaitForSeveralItems = Duration.seconds(5)
+	/// How often an operation asks for access to its item in total, and how often a listing starts in total, if another program moves the item or replaces the folder each time.
+	static let maxAttemptsForMovedItem = 3
 
 	private let rootURL: URL
 	private let queue = OperationQueue()
@@ -118,8 +122,11 @@ public final class LocalFileSystemProvider: CloudProvider {
 		try Task.checkCancellation()
 		try cloudPath.checkResolvable()
 		let url = try fileURL(for: cloudPath)
-		return try await withSecurityScopedAccess(to: url, "fetchItemMetadata(at: \(cloudPath.path))") {
-			try await getItemMetadata(forItemAt: url, parentCloudPath: cloudPath == .root ? nil : cloudPath.deletingLastPathComponent())
+		let operation = "fetchItemMetadata(at: \(cloudPath.path))"
+		return try await withSecurityScopedAccess(to: url, operation) {
+			try await coordinated(.reading(.immediatelyAvailableMetadataOnly), at: url, operation, convert: convertStandardError) { coordinatedURL in
+				try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: cloudPath == .root ? nil : cloudPath.deletingLastPathComponent())
+			}
 		}
 	}
 
@@ -131,8 +138,10 @@ public final class LocalFileSystemProvider: CloudProvider {
 		if let pageToken {
 			return try cache.getPage(for: cloudPath, pageToken: pageToken)
 		}
-		return try await cache.publishSnapshot(of: cloudPath) { writer in
-			try await fillCache(writer, url: url)
+		return try await startingOverIfMoved {
+			try await cache.publishSnapshot(of: cloudPath) { writer in
+				try await fillCache(writer, url: url)
+			}
 		}
 	}
 
@@ -140,17 +149,18 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let cloudPath = writer.folderEnumerationPath
 		let operation = "fillCache(\(cloudPath.path))"
 		try await withSecurityScopedAccess(to: url, operation) {
-			let readingIntent = NSFileAccessIntent.readingIntent(with: url)
-			let childNames = try await coordinated(readingIntent, operation, convert: convertStandardError) { coordinatedURL in
+			let (childNames, folderIdentifier) = try await coordinated(.reading([]), at: url, operation, convert: convertStandardError) { coordinatedURL in
 				try self.validateIsFolder(at: coordinatedURL)
-				return try self.readNames(ofFolderAt: coordinatedURL)
+				// Read before the names, because a program that doesn't use file coordination can replace the folder while they are read.
+				let folderIdentifier = FileIdentifier(ofItemAt: coordinatedURL)
+				return try (self.readNames(ofFolderAt: coordinatedURL), folderIdentifier)
 			}
-			try await fillCacheAfterCheck(writer, url: url, childNames: childNames)
+			try await fillCacheAfterCheck(writer, url: url, childNames: childNames, folderIdentifier: folderIdentifier)
 		}
 	}
 
 	private func validateIsFolder(at url: URL) throws {
-		let attributes = try url.promisedItemResourceValues(forKeys: [.isDirectoryKey])
+		let attributes = try url.withoutCachedResourceValues.promisedItemResourceValues(forKeys: [.isDirectoryKey])
 		guard attributes.isDirectory ?? false else {
 			throw CloudProviderError.itemTypeMismatch
 		}
@@ -190,19 +200,44 @@ public final class LocalFileSystemProvider: CloudProvider {
 		return names
 	}
 
-	private func fillCacheAfterCheck(_ writer: DirectoryContentWriter, url: URL, childNames: TemporaryNameFile) async throws {
+	/// - Parameter folderIdentifier: The identifier of the folder that the names were read from, or `nil` if it is unknown.
+	private func fillCacheAfterCheck(_ writer: DirectoryContentWriter, url: URL, childNames: TemporaryNameFile, folderIdentifier: FileIdentifier?) async throws {
 		let cloudPath = writer.folderEnumerationPath
 		do {
 			while let childURLs = try nextChildURLs(from: childNames, in: url) {
-				for childItemMetadata in try await getItemMetadata(forExistingItemsAt: childURLs, parentCloudPath: cloudPath) {
+				for childItemMetadata in try await getItemMetadata(forChildrenAt: childURLs, ofFolderWith: folderIdentifier, parentCloudPath: cloudPath) {
 					try Task.checkCancellation()
 					try writer.append(childItemMetadata)
 				}
 			}
+			try Task.checkCancellation()
+			try await checkFolder(at: url, isNotReplacedSince: folderIdentifier)
 			CloudAccessDDLogDebug("LocalFileSystemProvider: fillCache(\(cloudPath.path)) finished")
 		} catch {
 			CloudAccessDDLogDebug("LocalFileSystemProvider: fillCache(\(cloudPath.path)) failed with error: \(error)")
 			throw error
+		}
+	}
+
+	/**
+	 Checks that no other folder has taken the listed folder's place, because the listing would then leave out the items that only the new folder holds. The iOS app would take them for deleted and drop their downloaded copies.
+
+	 A folder that is gone passes, because the listing found every child or missed it while the folder was still there. A folder whose identity is unknown passes too, because nothing shows that it was replaced.
+
+	 - Throws: `CloudProviderError.itemTypeMismatch` if the item at the URL is no folder, or `ItemMovedError` if it is another folder.
+	 */
+	private func checkFolder(at url: URL, isNotReplacedSince folderIdentifier: FileIdentifier?) async throws {
+		let currentIdentifier: FileIdentifier?
+		do {
+			currentIdentifier = try await coordinated(.reading(.immediatelyAvailableMetadataOnly), at: url, "checkFolder(at: \(url))", convert: convertStandardError) { coordinatedURL in
+				try self.validateIsFolder(at: coordinatedURL)
+				return FileIdentifier(ofItemAt: coordinatedURL)
+			}
+		} catch CloudProviderError.itemNotFound {
+			return
+		}
+		if let folderIdentifier, let currentIdentifier, folderIdentifier != currentIdentifier {
+			throw ItemMovedError()
 		}
 	}
 
@@ -246,9 +281,8 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let operation = "downloadFile(from: \(cloudPath.path) to: \(localURL))"
 		return try await withSecurityScopedAccess(to: url, operation) {
 			let phases = Progress.phases(of: progress, 999)
-			let readingIntent = NSFileAccessIntent.readingIntent(with: url, options: .withoutChanges)
 			let metadata = try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
-				try await coordinated(readingIntent, operation, convert: convertStandardError) { coordinatedURL in
+				try await coordinated(.reading(.withoutChanges), at: url, operation, convert: convertStandardError) { coordinatedURL in
 					guard try self.validateItemType(at: coordinatedURL, with: .file) else {
 						throw CloudProviderError.itemTypeMismatch
 					}
@@ -279,18 +313,18 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let operation = "uploadFile(from: \(localURL) to: \(cloudPath.path), mode: \(mode))"
 		return try await withSecurityScopedAccess(to: url, operation) {
 			let phases = Progress.phases(of: progress, 999)
-			let writingIntent = NSFileAccessIntent.writingIntent(with: url, options: mode == .createOnly ? [] : .forReplacing)
 			// The coordinated write runs on an operation queue, where the task's cancellation can't be read.
 			let isCancelled = OSAllocatedUnfairLock(initialState: false)
-			try await withTaskCancellationHandler {
-				try await coordinated(writingIntent, operation, convert: convertCreationError) { coordinatedURL in
+			let metadata = try await withTaskCancellationHandler {
+				try await coordinated(.writing(mode == .createOnly ? [] : .forReplacing), at: url, operation, convert: convertCreationError) { coordinatedURL in
 					try self.validateAndCopyFile(from: localFile, to: coordinatedURL, mode: mode, isCancelled: { isCancelled.withLock { $0 } })
 					CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) finished, getting metadata…")
+					// Another access could find that another program has moved the uploaded file meanwhile.
+					return try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: cloudPath.deletingLastPathComponent())
 				}
 			} onCancel: {
 				isCancelled.withLock { $0 = true }
 			}
-			let metadata = try await getItemMetadata(forItemAt: url, parentCloudPath: cloudPath.deletingLastPathComponent())
 			phases.completeTransfer()
 			return metadata.replacingVersion(with: nil)
 		}
@@ -303,8 +337,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let url = try fileURL(for: cloudPath)
 		let operation = "createFolder(at: \(cloudPath.path))"
 		try await withSecurityScopedAccess(to: url, operation) {
-			let writingIntent = NSFileAccessIntent.writingIntent(with: url, options: [])
-			try await coordinated(writingIntent, operation, convert: convertCreationError) { coordinatedURL in
+			try await coordinated(.writing([]), at: url, operation, convert: convertCreationError) { coordinatedURL in
 				try FileManager.default.createDirectory(at: coordinatedURL, withIntermediateDirectories: false, attributes: nil)
 				CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) finished")
 			}
@@ -328,8 +361,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let url = try fileURL(for: cloudPath)
 		let operation = "deleteItem(at: \(cloudPath.path))"
 		try await withSecurityScopedAccess(to: url, operation) {
-			let writingIntent = NSFileAccessIntent.writingIntent(with: url, options: .forDeleting)
-			try await coordinated(writingIntent, operation, convert: { error in
+			try await coordinated(.writing(.forDeleting), at: url, operation, convert: { error in
 				switch error {
 				case _ where isNotDirectoryError(error), CocoaError.fileNoSuchFile:
 					return CloudProviderError.itemNotFound
@@ -363,8 +395,7 @@ public final class LocalFileSystemProvider: CloudProvider {
 		let targetURL = try fileURL(for: targetCloudPath)
 		let operation = "moveItem(from: \(sourceCloudPath.path), to: \(targetCloudPath.path))"
 		try await withSecurityScopedAccess(to: sourceURL, operation) {
-			let writingIntent = NSFileAccessIntent.writingIntent(with: sourceURL, options: .forMoving)
-			try await coordinated(writingIntent, operation, convert: { error in
+			try await coordinated(.writing(.forMoving), at: sourceURL, operation, convert: { error in
 				switch error {
 				case _ where isNotDirectoryError(error), CocoaError.fileNoSuchFile:
 					var isDirectory: ObjCBool = false
@@ -387,8 +418,32 @@ public final class LocalFileSystemProvider: CloudProvider {
 
 	// MARK: - Internal
 
-	private func coordinated<T>(_ intent: NSFileAccessIntent, _ operation: String, convert: @escaping @Sendable (Error) -> Error, body: @escaping @Sendable (URL) throws -> T) async throws -> T {
-		return try await coordinated([intent], operation, convert: convert) { try body($0[0]) }
+	/**
+	 Coordinates one access to the item at the URL and runs `body` only if the access is for that location. Otherwise it ends the access and asks again for one at the URL, because `body` must not act on an item that was moved away, and the granted access doesn't protect the old URL.
+
+	 The URL of a coordinated access follows an item that another program moves or renames before the access is granted, if that program reports the move to its file coordinator. Apple documents this in general, but not that it includes the move of a parent folder or that the old URL is unprotected. For a write with `.forReplacing`, Apple even documents the opposite. All three were observed on iOS 27.3 and macOS.
+	 */
+	private func coordinated<T>(_ access: CoordinatedAccess, at url: URL, _ operation: String, convert: @escaping @Sendable (Error) -> Error, body: @escaping @Sendable (URL) throws -> T) async throws -> T {
+		return try await startingOverIfMoved {
+			try await coordinated([access.intent(with: url)], operation, convert: convert) { coordinatedURLs in
+				guard self.isSameLocation(url, coordinatedURLs[0]) else {
+					throw ItemMovedError()
+				}
+				return try body(coordinatedURLs[0])
+			}
+		}
+	}
+
+	/// - Throws: `POSIXError.EBUSY` if every attempt throws `ItemMovedError`. It is no `CloudProviderError.itemNotFound`, which a caller would take for a deleted item.
+	private func startingOverIfMoved<T>(_ attempt: () async throws -> T) async throws -> T {
+		for _ in 0 ..< LocalFileSystemProvider.maxAttemptsForMovedItem {
+			do {
+				return try await attempt()
+			} catch is ItemMovedError {
+				try Task.checkCancellation()
+			}
+		}
+		throw POSIXError(.EBUSY)
 	}
 
 	/**
@@ -514,69 +569,109 @@ public final class LocalFileSystemProvider: CloudProvider {
 		return originalName.isSinglePathComponent ? originalName : name
 	}
 
-	/// Doesn't check for cancellation, so that an upload can still fetch the metadata to return after its change.
-	/// - Parameter parentCloudPath: The cloud path of the item's parent, or `nil` for the root, which has none.
-	private func getItemMetadata(forItemAt url: URL, parentCloudPath: CloudPath?) async throws -> CloudItemMetadata {
-		let operation = "getItemMetadata(forItemAt: \(url), parentCloudPath: \(parentCloudPath?.path ?? "nil"))"
-		CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) called")
-		let readingIntent = NSFileAccessIntent.readingIntent(with: url, options: .immediatelyAvailableMetadataOnly)
-		return try await coordinated(readingIntent, operation, convert: convertStandardError) { coordinatedURL in
-			try self.readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath)
+	/**
+	 Returns the metadata of a listed folder's children.
+
+	 A child that another program renamed within the folder is returned under its new name. The item that took the old name is returned too, and so is one that took the place of a child that was moved to another folder. The access that followed the child doesn't protect its old URL, so that URL gets another access.
+
+	 - Parameter folderIdentifier: The identifier of the folder, or `nil` if it is unknown. A child counts as renamed only if it is still in that folder.
+	 - Returns: The items, no two with the same name. A child that can't be found is left out only if the folder was still there when it was looked up.
+	 - Throws: `ItemMovedError` if the folder may have been gone when a child couldn't be found, or if an item was moved away from the same URL in each access.
+	 */
+	private func getItemMetadata(forChildrenAt urls: [URL], ofFolderWith folderIdentifier: FileIdentifier?, parentCloudPath: CloudPath) async throws -> [CloudItemMetadata] {
+		var items = [CloudItemMetadata]()
+		var foundURLs = Set<URL>()
+		var remainingURLs = urls
+		for _ in 0 ..< LocalFileSystemProvider.maxAttemptsForMovedItem {
+			let lookups = try await lookUpChildren(at: remainingURLs, ofFolderWith: folderIdentifier, parentCloudPath: parentCloudPath)
+			for lookup in lookups {
+				switch lookup.result {
+				case let .found(item):
+					// A child that was renamed says nothing about its old name, which another item can have.
+					if item.name == lookup.url.lastPathComponent {
+						foundURLs.insert(lookup.url)
+					}
+					// A child that was renamed to the name of another one is found through both URLs. The later lookup counts, because another item can have taken the name since.
+					if let index = items.firstIndex(where: { $0.name.utf8.elementsEqual(item.name.utf8) }) {
+						items[index] = item
+					} else {
+						items.append(item)
+					}
+				case .missing(isFolderThere: false) where !lookup.isMoved && !foundURLs.contains(lookup.url):
+					throw ItemMovedError()
+				case .missing:
+					break
+				}
+			}
+			remainingURLs = lookups.filter(\.isMoved).map(\.url)
+			guard !remainingURLs.isEmpty else {
+				return items
+			}
+			try Task.checkCancellation()
 		}
+		throw ItemMovedError()
 	}
 
-	/// Reads the metadata of several items in one coordinated access, because the coordination of an access takes far longer than reading an item's metadata. Reads them one by one if that access isn't granted within `maxWaitForSeveralItems`. Leaves out an item that can't be found or was moved to another folder.
-	private func getItemMetadata(forExistingItemsAt urls: [URL], parentCloudPath: CloudPath) async throws -> [CloudItemMetadata] {
-		let operation = "getItemMetadata(forExistingItemsAt: \(urls.count) URLs, parentCloudPath: \(parentCloudPath.path))"
+	/// Looks up several children in one coordinated access, because the coordination of an access takes far longer than reading an item's metadata. Looks them up one by one if that access isn't granted within `maxWaitForSeveralItems`.
+	private func lookUpChildren(at urls: [URL], ofFolderWith folderIdentifier: FileIdentifier?, parentCloudPath: CloudPath) async throws -> [ChildLookup] {
+		let operation = "lookUpChildren(at: \(urls.count) URLs, parentCloudPath: \(parentCloudPath.path))"
 		CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) called")
 		let readingIntents = urls.map { NSFileAccessIntent.readingIntent(with: $0, options: .immediatelyAvailableMetadataOnly) }
 		do {
 			return try await coordinated(readingIntents, operation, maxWait: urls.count > 1 ? LocalFileSystemProvider.maxWaitForSeveralItems : nil, convert: convertStandardError) { coordinatedURLs in
-				try zip(urls, coordinatedURLs).compactMap { url, coordinatedURL in
-					do {
-						// A moved item is still looked up at its old URL, because another item can have taken its place.
-						let itemURL = self.isMovedToAnotherFolder(itemAt: url, coordinatedURL: coordinatedURL) ? url : coordinatedURL
-						return try self.readItemMetadata(forItemAt: url, coordinatedURL: itemURL, parentCloudPath: parentCloudPath)
-					} catch where self.convertStandardError(error) as? CloudProviderError == .itemNotFound {
-						CloudAccessDDLogDebug("LocalFileSystemProvider: skipping item \(url), because it can't be found: \(error)")
-						return nil
+				try zip(urls, coordinatedURLs).map { url, coordinatedURL in
+					let isMoved = !self.isSameLocation(url, coordinatedURL)
+					guard !isMoved || self.isItem(at: coordinatedURL, inFolderWith: folderIdentifier) else {
+						return ChildLookup(url: url, isMoved: true, result: .missing(isFolderThere: false))
 					}
+					if let item = try self.findItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath) {
+						return ChildLookup(url: url, isMoved: isMoved, result: .found(item))
+					}
+					let isFolderThere = self.isItem(at: coordinatedURL, inFolderWith: folderIdentifier)
+					// The folder can have been away during the first look and be back since, so only a second look shows that the child is deleted.
+					if isFolderThere, let item = try self.findItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath) {
+						return ChildLookup(url: url, isMoved: isMoved, result: .found(item))
+					}
+					CloudAccessDDLogDebug("LocalFileSystemProvider: \(operation) can't find item \(url), folder is there: \(isFolderThere)")
+					return ChildLookup(url: url, isMoved: isMoved, result: .missing(isFolderThere: isFolderThere))
 				}
 			}
 		} catch CocoaError.userCancelled where urls.count > 1 {
-			var items = [CloudItemMetadata]()
+			var lookups = [ChildLookup]()
 			for url in urls {
 				try Task.checkCancellation()
-				items += try await getItemMetadata(forExistingItemsAt: [url], parentCloudPath: parentCloudPath)
+				lookups += try await lookUpChildren(at: [url], ofFolderWith: folderIdentifier, parentCloudPath: parentCloudPath)
 			}
-			return items
+			return lookups
 		}
 	}
 
-	/**
-	 Tells whether the coordinated URL followed the item into another folder. It follows every move that another writer reports to its file coordinator before the access is granted, a rename included.
+	/// Compares the folders of different URLs by their identity, because the coordinated URL can spell the same folder differently, e.g., through a symbolic link. If an identity is unknown then, the item counts as moved, so that no operation acts on an item in another folder.
+	private func isSameLocation(_ url: URL, _ coordinatedURL: URL) -> Bool {
+		guard coordinatedURL != url else {
+			return true
+		}
+		return coordinatedURL.lastPathComponent == url.lastPathComponent && isItem(at: coordinatedURL, inFolderWith: FileIdentifier(ofItemAt: url.deletingLastPathComponent()))
+	}
 
-	 Compares the folders by their identity, because the coordinated URL can spell the same folder differently, e.g., through a symbolic link. If nothing is at the folder's path anymore, the folder itself was moved, and its items count as not moved. Otherwise the listing would leave out every item of this access.
-	 */
-	private func isMovedToAnotherFolder(itemAt url: URL, coordinatedURL: URL) -> Bool {
-		guard coordinatedURL != url, let folderIdentifier = parentFolderIdentifier(ofItemAt: url) else {
+	private func isItem(at url: URL, inFolderWith folderIdentifier: FileIdentifier?) -> Bool {
+		guard let folderIdentifier else {
 			return false
 		}
-		return !folderIdentifier.isEqual(parentFolderIdentifier(ofItemAt: coordinatedURL))
+		return folderIdentifier == FileIdentifier(ofItemAt: url.deletingLastPathComponent())
 	}
 
-	private func parentFolderIdentifier(ofItemAt url: URL) -> (any NSObjectProtocol)? {
-		// A symbolic link has an identifier of its own.
-		let folderURL = url.deletingLastPathComponent().resolvingSymlinksInPath()
-		return try? folderURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+	private func findItemMetadata(forItemAt url: URL, coordinatedURL: URL, parentCloudPath: CloudPath?) throws -> CloudItemMetadata? {
+		do {
+			return try readItemMetadata(forItemAt: url, coordinatedURL: coordinatedURL, parentCloudPath: parentCloudPath)
+		} catch where convertStandardError(error) as? CloudProviderError == .itemNotFound {
+			return nil
+		}
 	}
 
 	private func readItemMetadata(forItemAt url: URL, coordinatedURL: URL, parentCloudPath: CloudPath?) throws -> CloudItemMetadata {
-		// A URL keeps the values that were read through it, so the metadata after an upload would be those from before it.
-		var uncachedURL = coordinatedURL
-		uncachedURL.removeAllCachedResourceValues()
-		let attributes = try uncachedURL.promisedItemResourceValues(forKeys: [.nameKey, .fileSizeKey, .contentModificationDateKey, .fileResourceTypeKey])
-		CloudAccessDDLogDebug("LocalFileSystemProvider: getItemMetadata(forItemAt: \(url), parentCloudPath: \(parentCloudPath?.path ?? "nil")) read attributes: \(attributes.allValues.reduce(into: [:]) { $0[$1.key.rawValue] = $1.value })")
+		let attributes = try coordinatedURL.withoutCachedResourceValues.promisedItemResourceValues(forKeys: [.nameKey, .fileSizeKey, .contentModificationDateKey, .fileResourceTypeKey])
+		CloudAccessDDLogDebug("LocalFileSystemProvider: readItemMetadata(forItemAt: \(url), parentCloudPath: \(parentCloudPath?.path ?? "nil")) read attributes: \(attributes.allValues.reduce(into: [:]) { $0[$1.key.rawValue] = $1.value })")
 		let name = attributes.name ?? url.lastPathComponent
 		let size = attributes.fileSize
 		let lastModifiedDate = attributes.contentModificationDate
@@ -657,9 +752,66 @@ public final class LocalFileSystemProvider: CloudProvider {
 	}
 }
 
+private enum CoordinatedAccess {
+	case reading(NSFileCoordinator.ReadingOptions)
+	case writing(NSFileCoordinator.WritingOptions)
+
+	func intent(with url: URL) -> NSFileAccessIntent {
+		switch self {
+		case let .reading(options):
+			return .readingIntent(with: url, options: options)
+		case let .writing(options):
+			return .writingIntent(with: url, options: options)
+		}
+	}
+}
+
+/// Says that another program moved the item of an operation, or that a listed folder was replaced or may have been gone meanwhile. The operation has to start over.
+private struct ItemMovedError: Error {}
+
+/// What a listing found through the URL of a child.
+private struct ChildLookup {
+	enum Result {
+		case found(CloudItemMetadata)
+		/// The child can't be found or was moved to another folder. It counts as deleted only if the listed folder was there during the lookup, because a folder that is gone has no children to find. For a child that was moved to another folder, `isFolderThere` is always `false`.
+		case missing(isFolderThere: Bool)
+	}
+
+	let url: URL
+	/// Whether the child was moved or renamed, so that another item can be at the URL.
+	let isMoved: Bool
+	let result: Result
+}
+
+/// The identity of the item at a URL. A symbolic link has the identity of its target.
+private struct FileIdentifier: Equatable, @unchecked Sendable {
+	/// Immutable, although its type doesn't say so.
+	private let identifier: any NSObjectProtocol
+
+	/// Returns `nil` if the item can't be found or read, or if its volume has no such identifiers.
+	init?(ofItemAt url: URL) {
+		// A symbolic link has an identifier of its own.
+		guard let identifier = try? url.resolvingSymlinksInPath().withoutCachedResourceValues.promisedItemResourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier else {
+			return nil
+		}
+		self.identifier = identifier
+	}
+
+	static func == (lhs: FileIdentifier, rhs: FileIdentifier) -> Bool {
+		return lhs.identifier.isEqual(rhs.identifier)
+	}
+}
+
 private extension URL {
 	var isHidden: Bool {
 		return (try? resourceValues(forKeys: [.isHiddenKey]))?.isHidden == true
+	}
+
+	/// A URL keeps the values that were read through it, although the item can have changed or another one can have taken its place since.
+	var withoutCachedResourceValues: URL {
+		var url = self
+		url.removeAllCachedResourceValues()
+		return url
 	}
 }
 

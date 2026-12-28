@@ -138,11 +138,255 @@ extension UnitTests {
 			#expect(items.first?.size == "new file".utf8.count)
 		}
 
+		@Test
+		func fetchItemListReturnsRenamedItemAndTheOneThatTookItsPlace() async throws {
+			let items = try await fetchItemList(whileMoving: ["dir/a": "dir/renamed"], thenCreating: "dir/a", reaching: "renamed")
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir/a"), CloudPath("/dir/b"), CloudPath("/dir/renamed")])
+			#expect(items.map(\.size) == ["new file".utf8.count, 0, 0])
+		}
+
+		@Test
+		func fetchItemListReturnsItemOnceThatTookNameOfAnotherListedOne() async throws {
+			let items = try await fetchItemList(whileMoving: ["dir/a": "dir/renamed", "dir/b": "dir/a"], reaching: "renamed")
+			#expect(items.map(\.cloudPath) == [CloudPath("/dir/a"), CloudPath("/dir/renamed")])
+		}
+
+		/// The other program renames the file, writes a new one under the old name and deletes the renamed one. That leaves nothing at the URL to which the listing's access followed the file.
+		@Test
+		func fetchItemListReturnsItemThatTookPlaceOfRenamedAndDeletedOne() async throws {
+			let folderURL = try makeFolder(withFileNamed: "a")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let renamedURL = folderURL.appending(component: "renamed", directoryHint: .notDirectory)
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: renamedURL) {
+				try Data("new file".utf8).write(to: fileURL)
+				try FileManager.default.removeItem(at: renamedURL)
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let items = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items
+			#expect(items.map(\.name) == ["a"])
+			#expect(items.map(\.size) == ["new file".utf8.count])
+			#expect(mover.moveCount == 1)
+		}
+
+		/// The listing follows the rename. Before it can look for the item that took the old name, the folder is gone, so that it can't tell whether there is one.
+		@Test
+		func fetchItemListOfFolderMovedAfterItsItemWasReplacedThrowsNotFound() async throws {
+			let folderURL = try makeFolder(withFileNamed: "a")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let movedURL = tmpDirURL.appending(component: "moved", directoryHint: .isDirectory)
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: folderURL.appending(component: "renamed", directoryHint: .notDirectory)) {
+				try Data("new file".utf8).write(to: fileURL)
+				// This access waits for the listing's first one, and the listing's second one waits for this. The move isn't reported, so that the listing can't follow it.
+				NSFileCoordinator().coordinate(with: [.writingIntent(with: folderURL, options: .forMoving)], queue: OperationQueue()) { error in
+					#expect(error == nil)
+					#expect(throws: Never.self) { try FileManager.default.moveItem(at: folderURL, to: movedURL) }
+				}
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
+			#expect(mover.moveCount == 1)
+			#expect(try snapshot(of: movedURL).keys.sorted() == ["/a", "/renamed"])
+		}
+
+		/// The listing gives up on the item and starts over. Leaving out the item would tell the iOS app that it is deleted.
+		@Test
+		func fetchItemListStartsOverIfItemIsReplacedOnEachAccess() async throws {
+			let fileURL = try makeFolder(withFileNamed: "a").appending(component: "a", directoryHint: .notDirectory)
+			let movers = addPresentersThatReplaceFile(at: fileURL)
+			defer { movers.forEach { NSFileCoordinator.removeFilePresenter($0) } }
+			let items = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items
+			// Only a new enumeration finds the file that the last presenter adds.
+			#expect(items.map(\.name).sorted() == ["a", "added"])
+			#expect(items.first { $0.name == "a" }?.size == "new file".utf8.count)
+			#expect(movers.map(\.moveCount) == movers.map { _ in 1 })
+		}
+
+		/// The access that followed the renamed item doesn't protect its old URL, where the other program is still writing.
+		@Test
+		func fetchItemListWaitsForWriterOfItemThatTookPlaceOfRenamedOne() async throws {
+			let folderURL = try makeFolder(withFileNamed: "a")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: folderURL.appending(component: "renamed", directoryHint: .notDirectory)) {
+				NSFileCoordinator().coordinate(with: [.writingIntent(with: fileURL)], queue: OperationQueue()) { error in
+					#expect(error == nil)
+					#expect(throws: Never.self) {
+						try Data().write(to: fileURL)
+						Thread.sleep(forTimeInterval: 0.2)
+						try Data("new file".utf8).write(to: fileURL)
+					}
+				}
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let items = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items
+			#expect(items.map(\.name).sorted() == ["a", "renamed"])
+			#expect(items.first { $0.name == "a" }?.size == "new file".utf8.count)
+			#expect(mover.moveCount == 1)
+		}
+
+		/// The deleted folder can't show anymore that the item was moved out of it.
+		@Test
+		func fetchItemListOfFolderDeletedAfterItsItemWasMovedOutThrowsNotFound() async throws {
+			let folderURL = try makeFolder(withFileNamed: "a")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: tmpDirURL.appending(component: "moved", directoryHint: .notDirectory)) {
+				try FileManager.default.removeItem(at: folderURL)
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
+			#expect(mover.moveCount == 1)
+		}
+
 		/// The iOS app takes a missing item for a deleted one and drops its downloaded copy.
 		@Test
 		func fetchItemListKeepsItemsOfFolderMovedMeanwhile() async throws {
 			let items = try await fetchItemList(whileMoving: ["dir": "other/dir"], reaching: "a")
 			#expect(items.map(\.cloudPath) == [CloudPath("/dir/a"), CloudPath("/dir/b")])
+		}
+
+		/// The first group of items is read before the folder changes. The items of the second one can't be found afterwards, except in a fuller copy, where only the folder's identity shows the change.
+		@Test(arguments: FolderChange.allCases)
+		func fetchItemListOfFolderThatChangesBetweenTwoGroups(change: FolderChange) async throws {
+			let folderURL = try makeFolderWithTwoGroups()
+			let movedURL = tmpDirURL.appending(component: "moved", directoryHint: .isDirectory)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				if count == 1 {
+					#expect(throws: Never.self) { try change.apply(to: folderURL, movedURL: movedURL) }
+				}
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let names = await Result { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items.map(\.name) }
+			switch change {
+			case .moved, .deleted:
+				#expect(throws: CloudProviderError.itemNotFound) { try names.get() }
+			case .replaced:
+				#expect(try names.get() == ["new"])
+			case .replacedByFullerCopy:
+				#expect(try names.get().count == LocalFileSystemProvider.maxItemsPerCoordination + 2)
+				#expect(try names.get().contains("new"))
+			case .replacedByFile:
+				#expect(throws: CloudProviderError.itemTypeMismatch) { try names.get() }
+			}
+			#expect(cache.saveCount >= LocalFileSystemProvider.maxItemsPerCoordination)
+		}
+
+		/// Another program moves the folder away when the listing asks for the item of the second group, and back once the listing has looked for it. The folder is the same at the end, so only the lookup of the item can notice that it was gone.
+		@Test
+		func fetchItemListOfFolderMovedAwayAndBackReturnsAllItems() async throws {
+			let folderURL = try makeFolderWithTwoGroups()
+			let movedURL = tmpDirURL.appending(component: "moved", directoryHint: .isDirectory)
+			let enumerator = try #require(FileManager.default.enumerator(at: folderURL, includingPropertiesForKeys: [], options: .skipsSubdirectoryDescendants))
+			let itemURLs = enumerator.compactMap { $0 as? URL }
+			let lastItemURL = try folderURL.appending(component: #require(itemURLs.last).lastPathComponent, directoryHint: .notDirectory)
+			let mover = FilePresenterThatMoves(lastItemURL, from: folderURL, to: movedURL, reportsMove: false) {
+				// The listing asked first, so this access waits until the listing has looked for the item.
+				NSFileCoordinator().coordinate(with: [.writingIntent(with: folderURL, options: .forMoving)], queue: OperationQueue()) { error in
+					#expect(error == nil)
+					#expect(throws: Never.self) { try FileManager.default.moveItem(at: movedURL, to: folderURL) }
+				}
+			}
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				if count == 1 {
+					NSFileCoordinator.addFilePresenter(mover)
+				}
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let items = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items
+			#expect(items.map(\.name).sorted() == itemURLs.map(\.lastPathComponent).sorted())
+			#expect(mover.moveCount == 1)
+		}
+
+		/// The last step of a listing waits for a program that holds the folder, and that wait can't be cancelled. The listing must therefore notice a cancellation before it.
+		@Test
+		func cancelledFetchItemListDoesNotWaitForWriterOfFolder() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let isListingFinished = DispatchSemaphore(value: 0)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { _ in
+				let isWriting = DispatchSemaphore(value: 0)
+				NSFileCoordinator().coordinate(with: [.writingIntent(with: folderURL, options: .forReplacing)], queue: OperationQueue()) { error in
+					#expect(error == nil)
+					isWriting.signal()
+					#expect(isListingFinished.wait(timeout: testWaitDeadline()) == .success, "The listing waits for the writer")
+				}
+				#expect(isWriting.wait(timeout: testWaitDeadline()) == .success)
+				withUnsafeCurrentTask { $0?.cancel() }
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let listing = Task { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
+			defer { isListingFinished.signal() }
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: listing) }
+			#expect(cache.saveCount == 1)
+		}
+
+		/// The other program starts once the listing has read the only item, and nothing is at the folder's path while it works.
+		@Test
+		func fetchItemListWaitsForWriterThatReplacesFolder() async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let movedURL = tmpDirURL.appending(component: "moved", directoryHint: .isDirectory)
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				guard count == 1 else {
+					return
+				}
+				let isFolderGone = DispatchSemaphore(value: 0)
+				NSFileCoordinator().coordinate(with: [.writingIntent(with: folderURL, options: .forReplacing)], queue: OperationQueue()) { error in
+					#expect(error == nil)
+					#expect(throws: Never.self) {
+						try FolderChange.moved.apply(to: folderURL, movedURL: movedURL)
+						isFolderGone.signal()
+						Thread.sleep(forTimeInterval: 0.2)
+						try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
+						try Data().write(to: folderURL.appending(component: "new", directoryHint: .notDirectory))
+					}
+				}
+				#expect(isFolderGone.wait(timeout: testWaitDeadline()) == .success)
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let items = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items
+			#expect(items.map(\.name) == ["new"])
+		}
+
+		/// The folder is replaced after the first group of each attempt was read.
+		@Test
+		func fetchItemListOfFolderThatIsReplacedOnEachAttemptThrowsBusy() async throws {
+			let folderURL = try makeFolderWithTwoGroups()
+			// Each copy holds this file too, so every attempt saves the same number of items.
+			_ = try makeLocalFile(in: folderURL, named: "new", content: "")
+			let savesPerAttempt = LocalFileSystemProvider.maxItemsPerCoordination + 2
+			let tmpDirURL = tmpDirURL
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max)) { count in
+				if (count - 1).isMultiple(of: savesPerAttempt) {
+					#expect(throws: Never.self) { try FolderChange.replacedByFullerCopy.apply(to: folderURL, movedURL: tmpDirURL.appending(component: "moved \(count)", directoryHint: .isDirectory)) }
+				}
+			}
+			let provider = LocalFileSystemProvider(rootURL: tmpDirURL, cache: cache, securityScopedAccess: SecurityScopedAccessRecorder().securityScopedAccess)
+			let error = await #expect(throws: POSIXError.self) { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil) }
+			#expect(error?.code == .EBUSY)
+			#expect(cache.saveCount == savesPerAttempt * LocalFileSystemProvider.maxAttemptsForMovedItem)
+			try assertDirectoryContentCacheIsEmpty(cache.cache)
+		}
+
+		@Test(arguments: [false, true])
+		func fetchItemListOfFolderMovedBeforeItWasRead(isReplaced: Bool) async throws {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			let mover = FilePresenterThatMoves(folderURL, from: folderURL, to: tmpDirURL.appending(component: "moved", directoryHint: .isDirectory)) {
+				if isReplaced {
+					try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
+					try Data().write(to: folderURL.appending(component: "new", directoryHint: .notDirectory))
+				}
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let names = await Result { try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil).items.map(\.name) }
+			if isReplaced {
+				#expect(try names.get() == ["new"])
+			} else {
+				#expect(throws: CloudProviderError.itemNotFound) { try names.get() }
+			}
+			#expect(mover.moveCount == 1)
 		}
 
 		@Test
@@ -1208,6 +1452,156 @@ extension UnitTests {
 			#expect(provider.getItemName(forItemAt: tmpDirURL.appending(component: name, directoryHint: .notDirectory)) == name)
 		}
 
+		// MARK: - Items That Another Program Moves Meanwhile
+
+		@Test(arguments: OperationOnMovedItem.allCases, ["other/a", "dir/renamed"])
+		func operationDoesNotFollowMovedItem(operation: OperationOnMovedItem, newPath: String) async throws {
+			let error: CloudProviderError? = operation.needsItem ? .itemNotFound : nil
+			let items = operation.needsItem ? [:] : ["/dir/a": operation.newContent]
+			try await expect(operation, whileMoving: "dir/a", to: newPath, error: error, items: items.merging(["/\(newPath)": "old"]) { $1 })
+		}
+
+		@Test(arguments: OperationOnMovedItem.allCases, ["other/a", "dir/renamed"])
+		func operationActsOnItemThatTookPlaceOfMovedOne(operation: OperationOnMovedItem, newPath: String) async throws {
+			let items: [String: String?] = switch operation {
+			case .fetchItemMetadata, .downloadFile, .createFile, .createFolder:
+				["/dir/a": "new file"]
+			case .replaceFile:
+				["/dir/a": operation.newContent]
+			case .deleteFile:
+				[:]
+			case .moveFile:
+				["/target": "new file"]
+			}
+			let error: CloudProviderError? = [.createFile, .createFolder].contains(operation) ? .itemAlreadyExists : nil
+			try await expect(operation, whileMoving: "dir/a", to: newPath, thenCreating: "dir/a", error: error, items: items.merging(["/\(newPath)": "old"]) { $1 })
+		}
+
+		@Test(arguments: OperationOnMovedItem.allCases)
+		func operationDoesNotFollowMovedParentFolder(operation: OperationOnMovedItem) async throws {
+			let error = operation.needsItem ? CloudProviderError.itemNotFound : .parentFolderDoesNotExist
+			try await expect(operation, whileMoving: "dir", to: "other/dir", error: error, items: ["/other/dir": nil, "/other/dir/a": "old"], keepsFolder: false)
+		}
+
+		/// `CloudProviderError.itemNotFound` would say that the item is deleted.
+		@Test
+		func deleteFileThatIsReplacedOnEachAttemptThrowsBusy() async throws {
+			let fileURL = try makeFolder(withFileNamed: "a").appending(component: "a", directoryHint: .notDirectory)
+			let movers = addPresentersThatReplaceFile(at: fileURL)
+			defer { movers.forEach { NSFileCoordinator.removeFilePresenter($0) } }
+			let error = await #expect(throws: POSIXError.self) { try await provider.deleteFile(at: CloudPath("/dir/a")) }
+			#expect(error?.code == .EBUSY)
+			#expect(movers.map(\.moveCount) == movers.map { _ in 1 })
+			#expect(try snapshot(of: tmpDirURL).keys.sorted() == ["/0", "/1", "/2", "/dir", "/dir/a", "/dir/added"])
+		}
+
+		/// Without the identities, nothing shows that the coordinated URL is in another folder.
+		@Test(arguments: [OperationOnMovedItem.replaceFile, .deleteFile, .moveFile])
+		func operationDoesNotFollowMovedItemIfFoldersCanNotBeIdentified(operation: OperationOnMovedItem) async throws {
+			let items = operation.needsItem ? [:] : ["/dir/a": operation.newContent]
+			try await expect(operation, whileMoving: "dir/a", to: "other/a", error: operation.needsItem ? .itemNotFound : nil, items: items.merging(["/other/a": "old"]) { $1 }, hidingFolderIdentities: true)
+		}
+
+		/// The task is cancelled once the deletion has begun, so only the check before the next access can notice it.
+		@Test
+		func cancelledDeleteFileKeepsItemThatTookPlaceOfMovedOne() async throws {
+			let folderURL = try makeFolder(withFileNamed: "a")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: tmpDirURL.appending(component: "moved", directoryHint: .notDirectory)) {
+				try Data("new file".utf8).write(to: fileURL)
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let recorder = SecurityScopedAccessRecorder()
+			let provider = try LocalFileSystemProvider(rootURL: tmpDirURL, securityScopedAccess: recorder.securityScopedAccess)
+			recorder.cancelsTaskOnStart = true
+			let deletion = Task { try await provider.deleteFile(at: CloudPath("/dir/a")) }
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: deletion) }
+			#expect(mover.moveCount == 1)
+			#expect(try snapshot(of: folderURL) == ["/a": Data("new file".utf8)])
+		}
+
+		/// The other program moves the file as soon as somebody asks to read it, which is after the upload has stored it.
+		@Test(arguments: [CloudUploadMode.createOnly, .replace])
+		func finishedUploadDoesNotFailIfFileIsMovedAway(mode: CloudUploadMode) async throws {
+			let folderURL = try makeFolder(withFileNamed: "other")
+			let fileURL = folderURL.appending(component: "a", directoryHint: .notDirectory)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "hello world")
+			let mover = FilePresenterThatMoves(fileURL, from: fileURL, to: tmpDirURL.appending(component: "moved", directoryHint: .notDirectory), onlyForReaders: true)
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/dir/a"), mode: mode)
+			#expect(metadata.cloudPath == CloudPath("/dir/a"))
+			#expect(metadata.size == "hello world".utf8.count)
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/dir/a")) }
+			#expect(mover.moveCount == 1)
+		}
+
+		/**
+		 Runs the operation on `/dir/a`, a file with the content `old`. Another program moves an item as soon as the operation asks for access.
+
+		 - Parameter newFilePath: Where the program creates a file with the content `new file` after the move.
+		 - Parameter items: The content of each file afterwards by its path, and `nil` for a folder. The folders `/dir` and `/other` are left out.
+		 - Parameter hidingFolderIdentities: Whether the identities of `/dir` and `/other` can't be read during the operation.
+		 */
+		private func expect(_ operation: OperationOnMovedItem, whileMoving oldPath: String, to newPath: String, thenCreating newFilePath: String? = nil, error expectedError: CloudProviderError?, items expectedItems: [String: String?], keepsFolder: Bool = true, hidingFolderIdentities: Bool = false) async throws {
+			let rootURL = tmpDirURL.appending(component: "root", directoryHint: .isDirectory)
+			let folderURLs = ["dir", "other"].map { rootURL.appending(component: $0, directoryHint: .isDirectory) }
+			for folderURL in folderURLs {
+				try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+			}
+			let fileURL = try makeLocalFile(in: folderURLs[0], named: "a", content: "old")
+			let mover = FilePresenterThatMoves(fileURL, from: rootURL.appending(path: oldPath), to: rootURL.appending(path: newPath)) {
+				if let newFilePath {
+					try Data("new file".utf8).write(to: rootURL.appending(path: newFilePath))
+				}
+			}
+			NSFileCoordinator.addFilePresenter(mover)
+			defer { NSFileCoordinator.removeFilePresenter(mover) }
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local", content: operation.newContent ?? "")
+
+			for folderURL in folderURLs where hidingFolderIdentities {
+				try deny("readattr", at: folderURL)
+				#expect(throws: CocoaError.self) { try folderURL.promisedItemResourceValues(forKeys: [.fileResourceIdentifierKey]) }
+			}
+			let result = await Result { try await operation.run(with: LocalFileSystemProvider(rootURL: rootURL), localURL: localURL) }
+			for folderURL in folderURLs where hidingFolderIdentities {
+				try removeAccessControlList(at: folderURL)
+			}
+
+			if let expectedError {
+				#expect(throws: expectedError, "\(operation)") { try result.get() }
+			} else {
+				#expect(try result.get() == operation.readSize(of: "new file"), "\(operation)")
+			}
+			#expect(mover.moveCount == 1, "\(operation)")
+			var items = expectedItems.mapValues { $0.map { Data($0.utf8) } }
+			items.updateValue(nil, forKey: "/other")
+			if keepsFolder {
+				items.updateValue(nil, forKey: "/dir")
+			}
+			#expect(try snapshot(of: rootURL) == items, "\(operation)")
+		}
+
+		/// Registers a presenter that moves the file to `/0` and creates a new one with the content `new file` in its place. It then registers the next presenter, which moves the new file to `/1`, and so on. There is one presenter for each time that an operation may ask for the file. The last one also creates the file `added` next to it.
+		private func addPresentersThatReplaceFile(at fileURL: URL) -> [FilePresenterThatMoves] {
+			let count = LocalFileSystemProvider.maxAttemptsForMovedItem
+			let movers = (0 ..< count).map { index in
+				FilePresenterThatMoves(fileURL, from: fileURL, to: tmpDirURL.appending(component: "\(index)", directoryHint: .notDirectory)) {
+					try Data("new file".utf8).write(to: fileURL)
+					if index == count - 1 {
+						try Data().write(to: fileURL.deletingLastPathComponent().appending(component: "added", directoryHint: .notDirectory))
+					}
+				}
+			}
+			// A presenter stays with the file that it moved, so the next file gets the next one.
+			for (mover, next) in zip(movers, movers.dropFirst()) {
+				mover.next = next
+			}
+			NSFileCoordinator.addFilePresenter(movers[0])
+			return movers
+		}
+
 		/// Creates the regular file `/file`.
 		private func makeFile() throws {
 			_ = try makeLocalFile(in: tmpDirURL, named: "file", content: "hello world")
@@ -1221,6 +1615,15 @@ extension UnitTests {
 			return folderURL
 		}
 
+		/// Creates the folder `/dir` with one file more than a listing reads in one access.
+		private func makeFolderWithTwoGroups() throws -> URL {
+			let folderURL = try makeFolder(withFileNamed: "file")
+			for index in 0 ..< LocalFileSystemProvider.maxItemsPerCoordination {
+				_ = try makeLocalFile(in: folderURL, named: "file \(index)", content: "")
+			}
+			return folderURL
+		}
+
 		/**
 		 Lists the folder `/dir`, which holds the files `a` and `b`, and returns the listed items, sorted by name. Once the listing has enumerated the folder and waits for the items' metadata, another writer moves items. The writer has access to them by then, so the listing's coordinated URLs follow the moves.
 
@@ -1230,7 +1633,7 @@ extension UnitTests {
 		 - Parameter newFilePath: Where the writer creates a file with the content `new file` after the moves.
 		 - Parameter followedName: The name of an item that is listed only if its coordinated URL followed its move.
 		 */
-		private func fetchItemList(whileMoving moves: [String: String], thenCreating newFilePath: String? = nil, reaching followedName: String) async throws -> [CloudItemMetadata] {
+		private func fetchItemList(whileMoving moves: KeyValuePairs<String, String>, thenCreating newFilePath: String? = nil, reaching followedName: String) async throws -> [CloudItemMetadata] {
 			for attempt in 0 ..< 10 {
 				let rootURL = tmpDirURL.appending(component: "\(attempt)", directoryHint: .isDirectory)
 				let folderURL = rootURL.appending(component: "dir", directoryHint: .isDirectory)
@@ -1255,9 +1658,13 @@ extension UnitTests {
 					isListingWaiting.signal()
 					try await Task.sleep(for: testWaitTimeout * 10)
 				})
-				let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil)
-				if itemList.items.contains(where: { $0.name == followedName }) {
-					return itemList.items.sorted { $0.name < $1.name }
+				do {
+					let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/dir"), withPageToken: nil)
+					if itemList.items.contains(where: { $0.name == followedName }) {
+						return itemList.items.sorted { $0.name < $1.name }
+					}
+				} catch CloudProviderError.itemNotFound where moves.contains(where: { $0.key == "dir" }) {
+					// The writer moved the folder before the listing asked for its items.
 				}
 			}
 			Issue.record("No listing returned \(followedName): it left the item out or never waited for the writer")
@@ -1265,11 +1672,11 @@ extension UnitTests {
 		}
 
 		/// Moves the items in one coordinated access without waiting for it. Runs `beforeMoving` once the access is granted.
-		private static func moveItems(_ moves: [String: String], in rootURL: URL, thenCreating newFilePath: String?, beforeMoving: @escaping @Sendable () -> Void) {
+		private static func moveItems(_ moves: KeyValuePairs<String, String>, in rootURL: URL, thenCreating newFilePath: String?, beforeMoving: @escaping @Sendable () -> Void) {
 			// After the call that asks for the access, only its accessor uses the coordinator.
 			nonisolated(unsafe) let coordinator = NSFileCoordinator()
-			let targetURLs = moves.values.map { rootURL.appending(path: $0) }
-			let intents = moves.keys.map { NSFileAccessIntent.writingIntent(with: rootURL.appending(path: $0), options: .forMoving) }
+			let targetURLs = moves.map { rootURL.appending(path: $0.value) }
+			let intents = moves.map { NSFileAccessIntent.writingIntent(with: rootURL.appending(path: $0.key), options: .forMoving) }
 			coordinator.coordinate(with: intents, queue: OperationQueue()) { error in
 				beforeMoving()
 				do {
@@ -1360,6 +1767,12 @@ extension UnitTests {
 			try #require(acl_set_file(url.path, ACL_TYPE_EXTENDED, accessControlList) == 0, "errno \(errno)")
 		}
 
+		private func removeAccessControlList(at url: URL) throws {
+			let accessControlList = try #require(acl_init(0))
+			defer { acl_free(UnsafeMutableRawPointer(accessControlList)) }
+			try #require(acl_set_file(url.path, ACL_TYPE_EXTENDED, accessControlList) == 0, "errno \(errno)")
+		}
+
 		/// Creates the file `/locked/file` and the folder `/locked/dir`, and takes every permission from `/locked` until the test ends.
 		private func makeLockedFolder() throws {
 			let lockedURL = tmpDirURL.appending(component: "locked", directoryHint: .isDirectory)
@@ -1405,6 +1818,162 @@ private final class FilePresenterThatSaves: NSObject, NSFilePresenter, Sendable 
 			Issue.record(error)
 		}
 		writer(nil)
+	}
+}
+
+/// Another program that uses file coordination. The first time that somebody else asks for access to the item at its URL, it moves an item and only then lets the access go on.
+private final class FilePresenterThatMoves: NSObject, NSFilePresenter, Sendable {
+	let presentedItemOperationQueue = OperationQueue()
+	private let presentedURL: URL
+	private let sourceURL: URL
+	private let targetURL: URL
+	private let onlyForReaders: Bool
+	/// If `false`, the move doesn't use file coordination, so the URL of the access that asked doesn't follow it.
+	private let reportsMove: Bool
+	private let afterMove: @Sendable () throws -> Void
+	private let state = OSAllocatedUnfairLock<(moveCount: Int, next: FilePresenterThatMoves?)>(initialState: (0, nil))
+
+	var presentedItemURL: URL? {
+		return presentedURL
+	}
+
+	var moveCount: Int {
+		return state.withLock { $0.moveCount }
+	}
+
+	/// The presenter to register after a move that is reported.
+	var next: FilePresenterThatMoves? {
+		get { state.withLock { $0.next } }
+		set { state.withLock { $0.next = newValue } }
+	}
+
+	init(_ presentedURL: URL, from sourceURL: URL, to targetURL: URL, onlyForReaders: Bool = false, reportsMove: Bool = true, afterMove: @escaping @Sendable () throws -> Void = { /* Nothing takes the item's place. */ }) {
+		self.presentedURL = presentedURL
+		self.sourceURL = sourceURL
+		self.targetURL = targetURL
+		self.onlyForReaders = onlyForReaders
+		self.reportsMove = reportsMove
+		self.afterMove = afterMove
+	}
+
+	func relinquishPresentedItem(toReader reader: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+		moveOnce()
+		reader(nil)
+	}
+
+	func relinquishPresentedItem(toWriter writer: @escaping @Sendable ((@Sendable () -> Void)?) -> Void) {
+		if !onlyForReaders {
+			moveOnce()
+		}
+		writer(nil)
+	}
+
+	private func moveOnce() {
+		guard moveCount == 0 else {
+			return
+		}
+		func move(from url: URL, reportingTo coordinator: NSFileCoordinator? = nil) {
+			do {
+				try FileManager.default.moveItem(at: url, to: targetURL)
+				coordinator?.item(at: url, didMoveTo: targetURL)
+				try afterMove()
+				state.withLock { $0.moveCount += 1 }
+			} catch {
+				Issue.record(error)
+			}
+		}
+		guard reportsMove else {
+			return move(from: sourceURL)
+		}
+		var coordinationError: NSError?
+		let coordinator = NSFileCoordinator(filePresenter: self)
+		coordinator.coordinate(writingItemAt: sourceURL, options: .forMoving, error: &coordinationError) { url in
+			move(from: url, reportingTo: coordinator)
+		}
+		if let coordinationError {
+			Issue.record(coordinationError)
+		}
+		if let next {
+			NSFileCoordinator.addFilePresenter(next)
+		}
+	}
+}
+
+/// What happens to a folder while it is listed.
+enum FolderChange: CaseIterable {
+	case moved
+	case deleted
+	case replaced
+	case replacedByFullerCopy
+	case replacedByFile
+
+	/// A folder that replaces the old one holds the file `new`, and a copy of the old one also holds everything that the old one held.
+	fileprivate func apply(to folderURL: URL, movedURL: URL) throws {
+		guard self != .deleted else {
+			return try FileManager.default.removeItem(at: folderURL)
+		}
+		try FileManager.default.moveItem(at: folderURL, to: movedURL)
+		switch self {
+		case .moved, .deleted:
+			return
+		case .replaced:
+			try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
+		case .replacedByFullerCopy:
+			try FileManager.default.copyItem(at: movedURL, to: folderURL)
+		case .replacedByFile:
+			return try Data().write(to: URL(filePath: folderURL.path, directoryHint: .notDirectory))
+		}
+		try Data().write(to: folderURL.appending(component: "new", directoryHint: .notDirectory))
+	}
+}
+
+/// An operation on `/dir/a`.
+enum OperationOnMovedItem: CaseIterable {
+	case fetchItemMetadata
+	case downloadFile
+	case createFile
+	case replaceFile
+	case createFolder
+	case deleteFile
+	case moveFile
+
+	/// Whether the operation fails if nothing is at the path.
+	var needsItem: Bool {
+		return ![.createFile, .replaceFile, .createFolder].contains(self)
+	}
+
+	/// The content of the file that the operation creates, or `nil` for a folder.
+	var newContent: String? {
+		return self == .createFolder ? nil : "hello world"
+	}
+
+	/// The size that the operation reports if it reads the file with this content.
+	func readSize(of content: String) -> Int? {
+		return [.fetchItemMetadata, .downloadFile].contains(self) ? content.utf8.count : nil
+	}
+
+	/// Returns the size of the file that the operation read, or `nil` if it reads none.
+	fileprivate func run(with provider: LocalFileSystemProvider, localURL: URL) async throws -> Int? {
+		let cloudPath = CloudPath("/dir/a")
+		switch self {
+		case .fetchItemMetadata:
+			return try await provider.fetchItemMetadata(at: cloudPath).size
+		case .downloadFile:
+			let downloadURL = localURL.appendingPathExtension("download")
+			_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
+			return try Data(contentsOf: downloadURL).count
+		case .createFile:
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
+		case .replaceFile:
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace)
+		case .createFolder:
+			try await provider.createFolder(at: cloudPath)
+		case .deleteFile:
+			try await provider.deleteFile(at: cloudPath)
+		case .moveFile:
+			try await provider.moveFile(from: cloudPath, to: CloudPath("/target"))
+		}
+		return nil
 	}
 }
 

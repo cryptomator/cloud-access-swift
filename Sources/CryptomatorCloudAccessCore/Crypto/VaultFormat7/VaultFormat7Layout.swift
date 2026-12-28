@@ -129,7 +129,7 @@ extension C9RVaultLayout {
 		let holdsUnreadableDirFile = try await holdsDirFile(referencePath, in: decorator)
 		try Task.checkCancellation()
 		if holdsUnreadableDirFile {
-			// A provider that addresses items by cached IDs reports a `dir.c9r` that another client replaced as missing. Deleting the `.c9r` would orphan its directory. A later delete can read the new ID once the provider has cached it, which some providers' listings do.
+			// A provider that addresses items by cached IDs can report a `dir.c9r` that another client replaced as missing. Deleting the `.c9r` would orphan its directory. A later delete can read the new ID once the provider has cached it, which some providers' listings do.
 			throw CloudProviderError.itemNotFound
 		}
 		let holdsContentsFile = try await holdsContentsFile(referencePath, in: decorator)

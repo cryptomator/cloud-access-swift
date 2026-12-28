@@ -8,7 +8,7 @@
 
 import Foundation
 
-/// A read's request throws this if the service reports the item under another name or in another folder than its path has. It never leaves `IdentifierAddressedPreflight.read(at:rereadDelays:sleep:_:)`.
+/// A read's request throws this if the service reports the item in the trash, under another name or in another folder than that of its path. It never leaves `IdentifierAddressedPreflight.read(at:rereadDelays:sleep:_:)`.
 struct ItemLeftPathError: Error {}
 
 /**
@@ -104,7 +104,7 @@ struct IdentifierAddressedPreflight<Item: IdentifierCacheItem> {
 	 The whole read uses one mark. With a newer one, a lagging answer could remove or replace the row that a mutation of this provider object wrote during the read. The rows stay until a lookup's result replaces them, because the `lookUp` of a service whose listing can leave out an existing file starts from the cached one.
 
 	 - Parameter rereadDelays: The waits before each repetition, for a service that can report an item's old name or folder for a while after a move. All of them pass before the lookup, also if the item is gone earlier, because the lookup could get an outdated answer, too.
-	 - Parameter request: Requests the item and throws `ItemLeftPathError` if the answer names it differently or in another folder. It can run several times, and must not publish anything before it compared the answer.
+	 - Parameter request: Requests the item and throws `ItemLeftPathError` if the answer reports it in the trash, under another name or in another folder. It can run several times, and must not publish anything before it compared the answer.
 	 - Throws: `Item.inconsistentCacheError` if the item found by the lookup isn't at the path either or is gone, or if something on the path changed since the read began. The next read starts from the rows that are cached by then. Any other error of `request`, of `lookUp` or of a write to the cache is rethrown at once.
 	 */
 	func read<Result>(at cloudPath: CloudPath, rereadDelays: [Duration] = [], sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }, _ request: (Read) async throws -> Result) async throws -> Result {

@@ -341,10 +341,10 @@ extension UnitTests {
 			for testCase in cases {
 				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
 				let requests = RequestRecorder()
-				let responses = testCase.location.folders + [testCase.item, testCase.answer] + (isDownload ? ["content"] : [])
+				let responses = testCase.location.folders + [testCase.item ?? MicrosoftGraphCloudProviderTests.fileItem, testCase.answer] + (isDownload ? ["content"] : [])
 				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [URLProtocolMock.handler(statusCode: 404)]
 
-				let metadata = try await read(testCase.location.path, from: provider, isDownload: isDownload, to: makeDownloadURL())
+				let metadata = try await provider.read(testCase.location.path, isDownload: isDownload, to: makeDownloadURL())
 
 				#expect(metadata.cloudPath == CloudPath(testCase.location.path), "\(testCase.name)")
 				#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == testCase.location.lookups + [testCase.identifier] + (isDownload ? ["\(testCase.identifier)/content"] : []), "\(testCase.name)")
@@ -368,10 +368,10 @@ extension UnitTests {
 				let provider = try MicrosoftGraphCloudProvider(client: .mocked())
 				let requests = RequestRecorder()
 				let localURL = makeDownloadURL()
-				let responses = testCase.location.folders + [testCase.item, testCase.answer] + testCase.location.folders + [newItem, newItem] + (isDownload ? ["new"] : [])
+				let responses = testCase.location.folders + [testCase.item ?? MicrosoftGraphCloudProviderTests.fileItem, testCase.answer] + testCase.location.folders + [newItem, newItem] + (isDownload ? ["new"] : [])
 				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [URLProtocolMock.handler(statusCode: 404)]
 
-				let metadata = try await read(testCase.location.path, from: provider, isDownload: isDownload, to: localURL)
+				let metadata = try await provider.read(testCase.location.path, isDownload: isDownload, to: localURL)
 
 				#expect(metadata.size == 3, "\(testCase.name)")
 				#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == testCase.location.lookups + ["F"] + testCase.location.lookups + ["N"] + (isDownload ? ["N/content"] : []), "\(testCase.name)")
@@ -393,7 +393,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: "content")
 			]
 
-			await #expect(throws: CloudProviderError.itemNotFound) { try await read("/file.txt", from: provider, isDownload: isDownload, to: localURL) }
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.read("/file.txt", isDownload: isDownload, to: localURL) }
 
 			#expect(MicrosoftGraphCloudProviderTests.addressedItems(of: requests) == ["root:/file.txt:", "F", "root:/file.txt:"])
 			#expect(URLProtocolMock.requestHandler.count == 1)
@@ -412,7 +412,7 @@ extension UnitTests {
 			let responses = becomesRemote ? [ownFolder, ownFile, movedFile, remoteFolder, remoteFile, remoteFile, "new"] : [remoteFolder, remoteFile, movedFile, ownFolder, ownFile, ownFile, "new"]
 			URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) }
 
-			let metadata = try await read("/folder/file.txt", from: provider, isDownload: true, to: makeDownloadURL())
+			let metadata = try await provider.read("/folder/file.txt", isDownload: true, to: makeDownloadURL())
 
 			#expect(metadata.isAlias == becomesRemote)
 			let newItemPath = becomesRemote ? "/v1.0/drives/remoteDrive/items/N" : "/v1.0/drives/ownDrive/items/F"
@@ -2047,14 +2047,6 @@ extension UnitTests {
 			return tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 		}
 
-		private func read(_ path: String, from provider: MicrosoftGraphCloudProvider, isDownload: Bool, to localURL: URL) async throws -> CloudItemMetadata {
-			if isDownload {
-				return try await provider.downloadFile(from: CloudPath(path), to: localURL, progress: nil, onTaskCreation: nil)
-			} else {
-				return try await provider.fetchItemMetadata(at: CloudPath(path))
-			}
-		}
-
 		/// The part of each request's path that follows `/items/`, whatever drive it names.
 		private static func addressedItems(of requests: RequestRecorder) -> [String?] {
 			return requests.requests.map { $0.url?.path.components(separatedBy: "/items/").last }
@@ -2147,27 +2139,6 @@ enum UploadInterruption: CaseIterable, Sendable {
 			return false
 		}
 	}
-}
-
-/// The place of an item that a test reads.
-private struct ReadLocation {
-	let path: String
-	/// The responses to the lookups of the folders on the path.
-	let folders: [String]
-	/// The items that the lookups of the folders and of the item address.
-	let lookups: [String]
-}
-
-/// A read of an item whose folders and row aren't cached yet.
-private struct ReadCase {
-	let name: String
-	let location: ReadLocation
-	/// The response to the lookup of the item.
-	var item = #"{"id":"F","name":"file.txt","file":{}}"#
-	/// The identifier that the lookup of the item returns.
-	var identifier = "F"
-	/// The response to the request for the item's metadata.
-	let answer: String
 }
 
 private struct RefusalCase {

@@ -11,7 +11,7 @@ import Foundation
 public final class GoogleDriveCloudProvider: CloudProvider {
 	private typealias Preflight = IdentifierAddressedPreflight<GoogleDriveItem>
 
-	private static let metadataFields = "name,modifiedTime,size,headRevisionId,mimeType"
+	private static let metadataFields = "name,modifiedTime,size,headRevisionId,mimeType,parents,trashed"
 	private static let listingFields = "nextPageToken,files(id,name,modifiedTime,size,headRevisionId,mimeType,shortcutDetails)"
 	private static let shortcutTargetFields = "modifiedTime,size,headRevisionId,mimeType"
 	private static let lookupFields = "nextPageToken,files(id,name,mimeType,shortcutDetails)"
@@ -55,9 +55,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemMetadata(for: item)
+		return try await preflight.read(at: cloudPath) { try await fetchItemMetadata(for: $0) }
 	}
 
 	@concurrent
@@ -74,9 +72,7 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let (item, parentItem) = try await preflight.resolveWithParent(at: cloudPath)
-		try Task.checkCancellation()
-		let metadata = try await downloadFile(for: item, in: parentItem, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await preflight.read(at: cloudPath) { try await downloadFile(for: $0, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation) }
 		phases.completeTransfer()
 		return metadata
 	}
@@ -141,9 +137,11 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 
 	// MARK: - Operations
 
-	private func fetchItemMetadata(for item: GoogleDriveItem, isAlias: Bool = false) async throws -> CloudItemMetadata {
+	private func fetchItemMetadata(for read: Preflight.Read, isAlias: Bool = false) async throws -> CloudItemMetadata {
+		let item = read.item
 		return try await perform("fetchItemMetadata(for: \(item.identifier))") {
 			let file = try await client.file(id: item.resolvedIdentifier, fields: GoogleDriveCloudProvider.metadataFields)
+			try Self.checkIsAtPath(file, of: read)
 			return try convertToCloudItemMetadata(file, at: item.cloudPath, isAlias: isAlias)
 		}
 	}
@@ -186,17 +184,17 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 		}
 	}
 
-	/// Whether the item, or the cached row of the folder that holds it, is a shortcut, in which case the request reaches the shortcut's target or an item inside it.
-	private func isReachedThroughShortcut(_ item: GoogleDriveItem, in parentItem: GoogleDriveItem) -> Bool {
-		return item.shortcut != nil || parentItem.shortcut != nil
+	/// Whether the item, or the folder that holds it, is a shortcut, in which case the request reaches the shortcut's target or an item inside it.
+	private func isReachedThroughShortcut(_ read: Preflight.Read) -> Bool {
+		return read.item.shortcut != nil || read.parent?.shortcut != nil
 	}
 
-	/// - Parameter parentItem: The cached row of the folder that holds the item, read together with the item's.
-	private func downloadFile(for item: GoogleDriveItem, in parentItem: GoogleDriveItem, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func downloadFile(for read: Preflight.Read, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		let item = read.item
 		guard item.effectiveItemType == .file else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		let remoteMetadata = try await fetchItemMetadata(for: item, isAlias: isReachedThroughShortcut(item, in: parentItem))
+		let remoteMetadata = try await fetchItemMetadata(for: read, isAlias: isReachedThroughShortcut(read))
 		try Task.checkCancellation()
 		return try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			try await perform("downloadFile(for: \(item.identifier), to: \(localURL))") {
@@ -427,6 +425,28 @@ public final class GoogleDriveCloudProvider: CloudProvider {
 	}
 
 	// MARK: - Helpers
+
+	/**
+	 Checks that Google Drive still reports the item of a read at the read's path: not in the trash, and with the path's name and folder.
+
+	 The trash is checked, because a request by identifier still returns an item in it, while a lookup leaves it out.
+
+	 The root isn't checked, because its path has no name to compare, and neither is a shortcut, because its read returns the target. An item directly in the root is compared without its folder, because the root's cached identifier is an alias that Google Drive doesn't report. An item in a shortcut's target reports the target as its folder, so the folder is compared by its `resolvedIdentifier`. A missing folder is no contradiction, because Google Drive leaves out a folder that the user can't access.
+
+	 - Throws: `ItemLeftPathError` if the item is in the trash, or if the name or the folder differs.
+	 */
+	private static func checkIsAtPath(_ file: GoogleDriveFile, of read: Preflight.Read) throws {
+		guard let parentItem = read.parent, read.item.shortcut == nil else {
+			return
+		}
+		if file.trashed == true {
+			throw ItemLeftPathError()
+		}
+		try read.checkIsAtPath(name: file.name, parentIdentifier: nil)
+		if parentItem.cloudPath != .root, let parents = file.parents, !parents.contains(parentItem.resolvedIdentifier) {
+			throw ItemLeftPathError()
+		}
+	}
 
 	/**
 	 Checks whether a shortcut's target request failed in a way that leaves the shortcut out of the listing: a 404, or a 403 that `convertStandardError` passes through raw and that isn't retried.

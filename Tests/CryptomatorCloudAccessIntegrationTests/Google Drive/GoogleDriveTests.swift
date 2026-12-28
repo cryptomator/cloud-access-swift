@@ -43,7 +43,7 @@ extension IntegrationTests.ProviderSpecific {
 					try await context.uploadPrerequisite("old", to: cloudPath)
 				}
 				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "new content")
-				let trashedFolder = try await TrashableFolder(at: folder)
+				let trashedFolder = try await TrashableItem(at: folder)
 				let trashing = try await CompetingChange(in: context) { _ in try await trashedFolder.moveToTrash() }
 
 				try await expectCloudProviderError(.parentFolderDoesNotExist) {
@@ -67,7 +67,7 @@ extension IntegrationTests.ProviderSpecific {
 				let folder = try await context.makeSandbox()
 				let provider = try await context.makeProviderOfOtherDevice()
 				_ = try await provider.fetchItemMetadata(at: folder)
-				let trashedFolder = try await TrashableFolder(at: folder)
+				let trashedFolder = try await TrashableItem(at: folder)
 				try await trashedFolder.moveToTrash()
 				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
 
@@ -88,7 +88,7 @@ extension IntegrationTests.ProviderSpecific {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "content")
 				_ = try await provider.uploadFile(from: localURL, to: folder.appendingPathComponent("file.txt"), mode: .createOnly)
 				let directory = try #require(recorder.paths(of: .uploadFile).last).deletingLastPathComponent()
-				let trashedDirectory = try await TrashableFolder(at: directory)
+				let trashedDirectory = try await TrashableItem(at: directory)
 				try await trashedDirectory.moveToTrash()
 				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
 
@@ -111,7 +111,7 @@ extension IntegrationTests.ProviderSpecific {
 				let provider = try await context.makeProviderOfOtherDevice()
 				try await context.uploadPrerequisite("content", to: source)
 				try await provider.createFolder(at: folder)
-				let trashedFolder = try await TrashableFolder(at: folder)
+				let trashedFolder = try await TrashableItem(at: folder)
 				try await trashedFolder.moveToTrash()
 				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
 
@@ -138,7 +138,7 @@ extension IntegrationTests.ProviderSpecific {
 				_ = try await provider.uploadFile(from: localURL, to: folder.appendingPathComponent("other.txt"), mode: .createOnly)
 				let directory = try #require(recorder.paths(of: .uploadFile).last).deletingLastPathComponent()
 				_ = try await provider.uploadFile(from: localURL, to: source, mode: .createOnly)
-				let trashedDirectory = try await TrashableFolder(at: directory)
+				let trashedDirectory = try await TrashableItem(at: directory)
 				let namesBefore = try await trashedDirectory.names()
 				try await trashedDirectory.moveToTrash()
 				try await Task.sleep(for: GoogleDriveTests.timeInTrash)
@@ -154,13 +154,33 @@ extension IntegrationTests.ProviderSpecific {
 			}
 		}
 
+		/// Google Drive still returns a file in the trash by its ID, which this provider remembers. No other test uses the provider, so none can drop that ID.
+		@Test
+		func downloadNoticesFileReplacedThroughTrash() async throws {
+			try await withIntegrationFixture(GoogleDriveTests.backend) { context in
+				let file = try await context.makeSandbox().appendingPathComponent("file.txt")
+				let provider = try await context.makeProviderOfOtherDevice()
+				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				try await context.uploadPrerequisite("old", to: file)
+				_ = try await provider.fetchItemMetadata(at: file)
+				let trashedFile = try await TrashableItem(at: file)
+				try await trashedFile.moveToTrash()
+				try await context.uploadPrerequisite("newer", to: file)
+
+				_ = try await provider.downloadFile(from: file, to: downloadURL)
+				try await trashedFile.erase()
+
+				#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "newer")
+			}
+		}
+
 		/// How long a folder has been in the trash before a test uses it, so that Google Drive's own delay can't be what lets a new or moved item miss it.
 		private static let timeInTrash: Duration = .seconds(5)
 	}
 }
 
-/// A folder that a test moves to the trash, like a person does in Google Drive. The library has no operation for it, and its lookups by path leave a trashed folder out, so this addresses the folder by its ID.
-private struct TrashableFolder: Sendable {
+/// An item that a test moves to the trash, like a person does in Google Drive. The library has no operation for it, and its lookups by path leave a trashed item out, so this addresses the item by its ID.
+private struct TrashableItem: Sendable {
 	private let id: String
 	private let tokenSource: any BearerTokenSource
 	private let client: GoogleDriveClient
@@ -170,7 +190,7 @@ private struct TrashableFolder: Sendable {
 		self.client = GoogleDriveClient.foreground(tokenSource: tokenSource)
 		var id = "root"
 		for name in cloudPath.pathComponents.dropFirst() {
-			let files = try await TrashableFolder.files(matching: GoogleDriveClient.query(inFolder: id, named: name), client: client)
+			let files = try await TrashableItem.files(matching: GoogleDriveClient.query(inFolder: id, named: name), client: client)
 			id = try #require(files.first { $0.name == name }?.id, "Google Drive doesn't list \(name)")
 		}
 		self.id = id
@@ -183,12 +203,12 @@ private struct TrashableFolder: Sendable {
 		request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 		request.httpBody = Data(#"{"trashed":true}"#.utf8)
 		let (_, response) = try await URLSession.shared.data(for: request)
-		try #require((response as? HTTPURLResponse)?.statusCode == 200, "Google Drive didn't move the folder to the trash")
+		try #require((response as? HTTPURLResponse)?.statusCode == 200, "Google Drive didn't move the item to the trash")
 	}
 
-	/// The names of the items in the folder, those in the trash included.
+	/// The names of the items in this item, which must be a folder, those in the trash included.
 	func names() async throws -> [String] {
-		return try await TrashableFolder.files(matching: GoogleDriveClient.query(inFolderIncludingTrash: id), client: client).compactMap(\.name)
+		return try await TrashableItem.files(matching: GoogleDriveClient.query(inFolderIncludingTrash: id), client: client).compactMap(\.name)
 	}
 
 	/// The files of all pages, because Google Drive can return a page that isn't full before the last one.

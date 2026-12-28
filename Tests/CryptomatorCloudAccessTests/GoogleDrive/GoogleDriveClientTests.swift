@@ -561,9 +561,11 @@ enum GoogleDriveMockResponse {
 	static let modifiedTime = "2026-10-20T11:05:00.123Z"
 	static let sessionURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=SECRET-UPLOAD-ID"
 
-	static func file(id: String, name: String, size: Int = 7, revision: String? = nil) -> String {
+	/// A file in the folder `parentID`, or without a folder if it is `nil`.
+	static func file(id: String, name: String, size: Int = 7, revision: String? = nil, parentID: String? = nil, isTrashed: Bool = false) -> String {
 		let revisionMember = revision.map { #","headRevisionId":"\#($0)""# } ?? ""
-		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"\#(revisionMember)}"#
+		let parentsMember = parentID.map { #","parents":["\#($0)"]"# } ?? ""
+		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"\#(revisionMember)\#(parentsMember),"trashed":\#(isTrashed)}"#
 	}
 
 	/// The response of version 2 of the API to the request that precedes the upload of a version.

@@ -18,6 +18,10 @@ extension UnitTests {
 		private static let rootWithFolder = GoogleDriveMockResponse.files([GoogleDriveMockResponse.folder(id: "D", name: "folder")])
 		private static let emptyFolder = GoogleDriveMockResponse.files([])
 		private static let fileShortcut = GoogleDriveMockResponse.shortcut(id: "S", name: "link.txt", targetID: "T", targetMimeType: "text/plain")
+		private static let rootWithFolderShortcut = GoogleDriveMockResponse.files([GoogleDriveMockResponse.shortcut(id: "S", name: "link", targetID: "T", targetMimeType: GoogleDriveJSON.folderMimeType)])
+		private static let inRoot = ReadLocation(path: "/file.txt", folders: [], lookups: [GoogleDriveClient.query(inFolder: "root", named: "file.txt")])
+		private static let inFolder = ReadLocation(path: "/folder/file.txt", folders: [rootWithFolder], lookups: [GoogleDriveClient.query(inFolder: "root", named: "folder"), GoogleDriveClient.query(inFolder: "D", named: "file.txt")])
+		private static let inFolderShortcut = ReadLocation(path: "/link/file.txt", folders: [rootWithFolderShortcut], lookups: [GoogleDriveClient.query(inFolder: "root", named: "link"), GoogleDriveClient.query(inFolder: "T", named: "file.txt")])
 		private static let gone = URLProtocolMock.handler(statusCode: 404, body: GoogleDriveMockResponse.error(status: 404, reason: "notFound"))
 		private static let outdated = URLProtocolMock.handler(statusCode: 412, body: GoogleDriveMockResponse.error(status: 412, reason: "conditionNotMet"))
 
@@ -394,10 +398,11 @@ extension UnitTests {
 		func lookupAndDownloadReportRevisionOfResolvedFile(isShortcut: Bool) async throws {
 			let requests = RequestRecorder()
 			let fileID = isShortcut ? "T" : "F"
+			let fileName = isShortcut ? "target.txt" : "link.txt"
 			URLProtocolMock.requestHandler = [
 				URLProtocolMock.handler(body: isShortcut ? GoogleDriveMockResponse.files([GoogleDriveCloudProviderTests.fileShortcut]) : GoogleDriveMockResponse.files([GoogleDriveMockResponse.file(id: "F", name: "link.txt")])),
-				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: "target.txt", revision: "R1"), onRequest: requests.record),
-				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: "target.txt", revision: "R2"), onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: fileName, revision: "R1"), onRequest: requests.record),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: fileID, name: fileName, revision: "R2"), onRequest: requests.record),
 				URLProtocolMock.handler(body: "content")
 			]
 
@@ -406,7 +411,7 @@ extension UnitTests {
 
 			#expect([metadata.version, downloadMetadata.version] == [CloudItemVersion("R1"), CloudItemVersion("R2")])
 			#expect(requests.requests.map(\.url?.path) == Array(repeating: "/drive/v3/files/\(fileID)", count: 2))
-			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("fields", of: $0) } == Array(repeating: "name,modifiedTime,size,headRevisionId,mimeType", count: 2))
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("fields", of: $0) } == Array(repeating: "name,modifiedTime,size,headRevisionId,mimeType,parents,trashed", count: 2))
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -1050,6 +1055,99 @@ extension UnitTests {
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
+		// MARK: - Items That Left Their Path
+
+		/// An answer whose name, folder or trash state doesn't show that the item left the path causes no second lookup.
+		@Test(arguments: [false, true])
+		func readOfItemAtItsPathSendsNoLookup(isDownload: Bool) async throws {
+			let cases = [
+				ReadCase(name: "same folder", location: GoogleDriveCloudProviderTests.inFolder, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "D")),
+				ReadCase(name: "no folder", location: GoogleDriveCloudProviderTests.inFolder, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt")),
+				ReadCase(name: "item in the root", location: GoogleDriveCloudProviderTests.inRoot, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "R")),
+				ReadCase(name: "item in a shortcut's target", location: GoogleDriveCloudProviderTests.inFolderShortcut, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "T")),
+				ReadCase(name: "shortcut", location: ReadLocation(path: "/link.txt", folders: [], lookups: [GoogleDriveClient.query(inFolder: "root", named: "link.txt")]), item: GoogleDriveCloudProviderTests.fileShortcut, identifier: "T", answer: GoogleDriveMockResponse.file(id: "T", name: "target.txt", parentID: "X", isTrashed: true))
+			]
+			for testCase in cases {
+				let provider = try GoogleDriveCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				let responses = testCase.location.folders + [GoogleDriveMockResponse.files([testCase.item ?? GoogleDriveMockResponse.file(id: "F", name: "file.txt")]), testCase.answer] + (isDownload ? ["content"] : [])
+				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [GoogleDriveCloudProviderTests.gone]
+
+				let metadata = try await provider.read(testCase.location.path, isDownload: isDownload, to: makeDownloadURL())
+
+				#expect(metadata.cloudPath == CloudPath(testCase.location.path), "\(testCase.name)")
+				#expect(try GoogleDriveCloudProviderTests.queriesAndPaths(of: requests) == testCase.location.lookups + GoogleDriveCloudProviderTests.readPaths(of: testCase.identifier, isDownload: isDownload), "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+			}
+		}
+
+		/// The cached identifier leads to an item that another client renamed, moved or put in the trash, so the read returns the item that a new lookup finds at the path.
+		@Test(arguments: [false, true])
+		func readOfItemThatLeftItsPathReturnsItemFoundThere(isDownload: Bool) async throws {
+			let cases = [
+				ReadCase(name: "renamed", location: GoogleDriveCloudProviderTests.inFolder, answer: GoogleDriveMockResponse.file(id: "F", name: "renamed.txt", parentID: "D")),
+				ReadCase(name: "moved", location: GoogleDriveCloudProviderTests.inFolder, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "E")),
+				ReadCase(name: "in the trash", location: GoogleDriveCloudProviderTests.inFolder, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "D", isTrashed: true)),
+				ReadCase(name: "renamed in the root", location: GoogleDriveCloudProviderTests.inRoot, answer: GoogleDriveMockResponse.file(id: "F", name: "renamed.txt", parentID: "R")),
+				ReadCase(name: "moved out of a shortcut's target", location: GoogleDriveCloudProviderTests.inFolderShortcut, answer: GoogleDriveMockResponse.file(id: "F", name: "file.txt", parentID: "E"))
+			]
+			let newItem = GoogleDriveMockResponse.file(id: "N", name: "file.txt", size: 3)
+			for testCase in cases {
+				let provider = try GoogleDriveCloudProvider(client: .mocked())
+				let requests = RequestRecorder()
+				let localURL = makeDownloadURL()
+				let responses = testCase.location.folders + [GoogleDriveMockResponse.files([testCase.item ?? GoogleDriveMockResponse.file(id: "F", name: "file.txt")]), testCase.answer] + testCase.location.folders + [GoogleDriveMockResponse.files([newItem]), newItem] + (isDownload ? ["new"] : [])
+				URLProtocolMock.requestHandler = responses.map { URLProtocolMock.handler(body: $0, onRequest: requests.record) } + [GoogleDriveCloudProviderTests.gone]
+
+				let metadata = try await provider.read(testCase.location.path, isDownload: isDownload, to: localURL)
+
+				#expect(metadata.size == 3, "\(testCase.name)")
+				#expect(try GoogleDriveCloudProviderTests.queriesAndPaths(of: requests) == testCase.location.lookups + GoogleDriveCloudProviderTests.readPaths(of: "F", isDownload: false) + testCase.location.lookups + GoogleDriveCloudProviderTests.readPaths(of: "N", isDownload: isDownload), "\(testCase.name)")
+				#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name)")
+				if isDownload {
+					#expect(try Data("new".utf8) == Data(contentsOf: localURL), "\(testCase.name)")
+				}
+			}
+		}
+
+		@Test(arguments: [false, true])
+		func readOfItemThatLeftItsPathThrowsItemNotFoundIfNothingIsThere(isDownload: Bool) async {
+			let localURL = makeDownloadURL()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile),
+				URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt", isTrashed: true)),
+				URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.emptyFolder),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.read("/file.txt", isDownload: isDownload, to: localURL) }
+
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+		}
+
+		/// Another client replaced the folder of the cached item by a shortcut, or the other way round. The download is marked by the new folder, because a vault folder delete must not follow a directory ID that it reached through a shortcut.
+		@Test(arguments: [true, false])
+		func downloadAfterFolderChangedItsKindUsesNewFolder(becomesShortcut: Bool) async throws {
+			let rootWithOwnFolder = GoogleDriveCloudProviderTests.rootWithFolder
+			let rootWithShortcut = GoogleDriveMockResponse.files([GoogleDriveMockResponse.shortcut(id: "S", name: "folder", targetID: "T", targetMimeType: GoogleDriveJSON.folderMimeType)])
+			let newFile = GoogleDriveMockResponse.file(id: "N", name: "file.txt")
+			URLProtocolMock.requestHandler = [
+				becomesShortcut ? rootWithOwnFolder : rootWithShortcut,
+				GoogleDriveCloudProviderTests.rootWithFile,
+				GoogleDriveMockResponse.file(id: "F", name: "renamed.txt"),
+				becomesShortcut ? rootWithShortcut : rootWithOwnFolder,
+				GoogleDriveMockResponse.files([newFile]),
+				newFile,
+				"new"
+			].map { URLProtocolMock.handler(body: $0) }
+
+			let metadata = try await provider.read("/folder/file.txt", isDownload: true, to: makeDownloadURL())
+
+			#expect(metadata.isAlias == becomesShortcut)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		// MARK: - Transfers
 
 		@Test
@@ -1564,6 +1662,20 @@ extension UnitTests {
 		/// The responses of the name lookup and the metadata request of `/file.txt`, before its download.
 		private func downloadPreparation() -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
 			return [URLProtocolMock.handler(body: GoogleDriveCloudProviderTests.rootWithFile), URLProtocolMock.handler(body: GoogleDriveMockResponse.file(id: "F", name: "file.txt"))]
+		}
+
+		private func makeDownloadURL() -> URL {
+			return tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+		}
+
+		/// The query of each lookup and the path of every other request.
+		private static func queriesAndPaths(of requests: RequestRecorder) throws -> [String?] {
+			return try requests.requests.map { try URLProtocolMock.queryParameter("q", of: $0) ?? $0.url?.path }
+		}
+
+		/// The paths of the requests that read an item by its identifier.
+		private static func readPaths(of identifier: String, isDownload: Bool) -> [String] {
+			return ["/drive/v3/files/\(identifier)"] + (isDownload ? ["/download/drive/v3/files/\(identifier)"] : [])
 		}
 	}
 }

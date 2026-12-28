@@ -1122,6 +1122,97 @@ extension UnitTests {
 		}
 
 		@Test
+		func fetchItemMetadataAfterRefusedListingThrowsItemNotFoundIfFileAndFolderAreMissing() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 404, onRequest: requests.record),
+				S3CloudProviderTests.listing(of: "a/b c/")
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/a/b c")) }
+
+			let request = try #require(requests.requests.first)
+			#expect(request.httpMethod == "HEAD")
+			#expect(URLProtocolMock.percentEncodedPath(of: request) == "/exampleBucket/a/b%20c")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// A file takes precedence over a folder of the same name, so the folder isn't listed.
+		@Test
+		func fetchItemMetadataAfterRefusedListingReturnsMetadataOfFile() async throws {
+			let provider = try makeVersioningProvider()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(headerFields: ["Content-Length": "7", "Last-Modified": "Sun, 18 Oct 2026 12:34:56 GMT", "ETag": "\"v1\""]),
+				S3CloudProviderTests.listing(of: "a/b.txt/", keys: ["a/b.txt/"])
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/a/b.txt"))
+
+			#expect(metadata == CloudItemMetadata(name: "b.txt", cloudPath: CloudPath("/a/b.txt"), itemType: .file, lastModifiedDate: Date(timeIntervalSince1970: 1_792_326_896), size: 7, version: CloudItemVersion("\"v1\"")))
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func fetchItemMetadataAfterRefusedListingFindsFolder() async throws {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 404),
+				S3CloudProviderTests.listing(of: "folder/", keys: ["folder/"])
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
+
+			#expect(metadata.cloudPath == CloudPath("/folder"))
+			#expect(metadata.itemType == .folder)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only a 404 means that there is no file, so any other failure of the `HEAD` request is thrown and the folder isn't listed.
+		@Test
+		func fetchItemMetadataAfterRefusedListingThrowsFailureOfHeadRequest() async {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 403),
+				S3CloudProviderTests.listing(of: "file.txt/")
+			]
+
+			await #expect(throws: CloudProviderError.unauthorized) { try await provider.fetchItemMetadata(at: CloudPath("/file.txt")) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [("/file.txt", 501, "Other"), ("/file.txt", 400, "NotImplemented"), ("/", 501, "NotImplemented")])
+		func fetchItemMetadataSendsHeadRequestOnlyAfterRefusedListingOfKey(path: String, statusCode: Int, code: String) async {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: statusCode, code: code),
+				URLProtocolMock.handler(statusCode: 404)
+			]
+
+			await #expect(throws: S3Error(statusCode: statusCode, code: code)) { try await provider.fetchItemMetadata(at: CloudPath(path)) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func fetchItemMetadataSendsNoHeadRequestInCancelledTask() async {
+			let provider: S3CloudProvider = provider
+			let canceller = TaskCanceller<CloudItemMetadata>()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 501, body: "<Error><Code>NotImplemented</Code></Error>", onRequest: { _ in
+					canceller.cancel()
+				}),
+				URLProtocolMock.handler(statusCode: 404)
+			]
+
+			let fetchTask = canceller.start {
+				try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: fetchTask) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
 		func createFolderPutsFolderMarker() async throws {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [

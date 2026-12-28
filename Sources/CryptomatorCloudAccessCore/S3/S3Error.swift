@@ -52,6 +52,11 @@ struct S3Error: Error, Equatable, CustomStringConvertible {
 		return code == S3Error.noSuchKeyCode || statusCode == 404
 	}
 
+	/// Whether the server answered that it doesn't support the request.
+	var isNotImplemented: Bool {
+		return statusCode == 501 && code == "NotImplemented"
+	}
+
 	/**
 	 Whether the error to a request of an upload with `If-Match` means that the object isn't the expected version anymore or is gone. Without a readable code, a 404, 409 or 412 counts.
 

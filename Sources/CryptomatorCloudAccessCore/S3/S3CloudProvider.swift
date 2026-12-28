@@ -80,22 +80,54 @@ public final class S3CloudProvider: CloudProvider, CommitPointMoving {
 		return try await getItem(at: cloudPath).metadata
 	}
 
-	/// Returns the metadata of the item and, for a file, the ETag of its object if the server listed one. Lists the item's key as prefix (without trailing slash) instead of sending a `headObject` request, because some providers don't respond to that with an access denied error. A sibling such as `a/b 2/` or `a/b.txt` sorts before the folder `a/b/`, so when the first page holds only a sibling, the folder's own prefix is listed as well.
+	/**
+	 Returns the metadata of the item and, for a file, the ETag of its object if the server named one.
+
+	 Lists the item's key as prefix (without trailing slash) instead of sending a `HEAD` request, because some providers don't respond to that with an access denied error. Only if the server doesn't support this listing for an item below the root, `getItemWithoutListingKey(at:)` sends one.
+
+	 A sibling such as `a/b 2/` or `a/b.txt` sorts before the folder `a/b/`, so when the first page holds only a sibling, the folder's own prefix is listed as well.
+	 */
 	private func getItem(at cloudPath: CloudPath) async throws -> (metadata: CloudItemMetadata, eTag: String?) {
 		return try await perform("fetchItemMetadata(at: \(cloudPath.path))") {
 			try cloudPath.checkResolvable()
 			let key = getKey(for: cloudPath)
-			let output = try await listObjects(withPrefix: key, recursive: false, pageToken: nil, maxKeys: 1)
+			let output: S3ListObjectsResult
+			do {
+				output = try await listObjects(withPrefix: key, recursive: false, pageToken: nil, maxKeys: 1)
+			} catch let error as S3Error where error.isNotImplemented && cloudPath != .root {
+				return try await getItemWithoutListingKey(at: cloudPath)
+			}
 			CloudAccessDDLogDebug("S3CloudProvider: fetchItemMetadata(at: \(cloudPath.path)) received output: \(output)")
 			if let item = CloudItemList(listObjects: output, reportsVersions: client.endpoint.supportsConditionalWrites).items.first(where: { $0.cloudPath == cloudPath }) {
 				let eTag = output.contents.first { $0.key.utf8.elementsEqual(key.utf8) }?.eTag
 				return (item, eTag)
 			}
-			guard cloudPath != .root, output.nextContinuationToken != nil, try await folderExists(at: cloudPath) else {
+			guard cloudPath != .root, output.nextContinuationToken != nil else {
 				throw CloudProviderError.itemNotFound
 			}
-			return (CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: nil, size: nil), nil)
+			return try await (getFolderMetadata(at: cloudPath), nil)
 		}
+	}
+
+	/**
+	 Looks the item up with a `HEAD` request for its key and, if there is no such object, a listing of the folder's prefix.
+
+	 Storj refuses to list a key as prefix if neither an object nor a folder is there. It does so in projects with self-managed encryption created after November 2025, and in older ones if the parent folder holds too many items. The refusal alone isn't taken for a missing item: if it ever came for an existing file, an upload could replace that file unnoticed.
+	 */
+	private func getItemWithoutListingKey(at cloudPath: CloudPath) async throws -> (metadata: CloudItemMetadata, eTag: String?) {
+		try Task.checkCancellation()
+		guard let object = try await client.headObject(key: getKey(for: cloudPath)) else {
+			return try await (getFolderMetadata(at: cloudPath), nil)
+		}
+		let version = client.endpoint.supportsConditionalWrites ? object.eTag.map(CloudItemVersion.init) : nil
+		return (CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .file, lastModifiedDate: object.lastModified, size: object.size, version: version), object.eTag)
+	}
+
+	private func getFolderMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
+		guard try await folderExists(at: cloudPath) else {
+			throw CloudProviderError.itemNotFound
+		}
+		return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: nil, size: nil)
 	}
 
 	@concurrent

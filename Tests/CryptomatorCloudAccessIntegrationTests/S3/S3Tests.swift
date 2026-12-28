@@ -201,7 +201,7 @@ extension IntegrationTests.ProviderSpecific {
 				copyResult = .failure(error)
 			}
 			let listRequest = URLRequest(url: client.endpoint.url(forKey: "", query: [URLQueryItem(name: "uploads", value: nil), URLQueryItem(name: "prefix", value: upload.request.targetKey)]))
-			let multipartUploads = try await client.send(listRequest) { body in
+			let multipartUploads = try await client.send(listRequest) { body, _ in
 				String(bytes: body, encoding: .utf8) ?? ""
 			}
 			let sourceExists = try await context.provider.checkForItemExistence(at: upload.sourceCloudPath)

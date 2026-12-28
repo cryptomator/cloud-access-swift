@@ -35,5 +35,44 @@ extension IntegrationTests.ProviderSpecific {
 				try await expectUploadRoundTrips(ofLength: 12 * DropboxTests.mebibyte, to: cloudPath, through: provider, in: context)
 			}
 		}
+
+		@Test
+		func versionSavedDuringUploadIsKept() async throws {
+			try await withIntegrationFixture(DropboxTests.backend) { context in
+				try await expectSingleRequestUploadToLoseRace(in: context)
+			}
+		}
+
+		/// The file is just longer than a chunk, because Dropbox needs chunks of 4 MiB before the last one.
+		@Test
+		func versionSavedDuringUploadSessionIsKept() async throws {
+			try await withIntegrationFixture(DropboxTests.backend) { context in
+				try await expectChunkedUploadToLoseRace(ofLength: 4 * DropboxTests.mebibyte + 1024, in: context) { hooks in
+					try DropboxTests.makeChunkingProvider(hooks: hooks)
+				}
+			}
+		}
+
+		@Test(arguments: [false, true])
+		func folderDeletedDuringUploadIsNoticed(replacesFile: Bool) async throws {
+			try await withIntegrationFixture(DropboxTests.backend) { context in
+				try await expectSingleRequestUploadToNoticeDeletedFolder(replacesFile: replacesFile, in: context)
+			}
+		}
+
+		@Test
+		func folderDeletedDuringUploadSessionIsNoticed() async throws {
+			try await withIntegrationFixture(DropboxTests.backend) { context in
+				try await expectChunkedUploadToNoticeDeletedFolder(in: context) { hooks in
+					try DropboxTests.makeChunkingProvider(uploadSessionThreshold: 0, hooks: hooks)
+				}
+			}
+		}
+
+		/// Returns a provider that uploads a file of the threshold or more, by default 4 MiB, in chunks of 4 MiB.
+		private static func makeChunkingProvider(uploadSessionThreshold: Int = 4 * mebibyte, hooks: SplitURLSession.Hooks) throws -> DropboxCloudProvider {
+			let client = try DropboxClient(tokenSource: SharedCredentials.dropbox.get().tokenSource, configuration: DropboxClient.foregroundConfiguration(), metadataConfiguration: nil, hooks: hooks)
+			return DropboxCloudProvider(client: client, maxPageSize: .max, uploadSessionThreshold: uploadSessionThreshold, uploadSessionChunkLength: 4 * mebibyte)
+		}
 	}
 }

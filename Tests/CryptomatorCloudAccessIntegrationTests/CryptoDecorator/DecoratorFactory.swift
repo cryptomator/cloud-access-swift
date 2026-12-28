@@ -100,7 +100,7 @@ enum DecoratorFactory {
 			}
 		}
 		try data.write(to: localURL)
-		_ = try await delegate.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+		_ = try await delegate.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 	}
 
 	private static func download(from cloudPath: CloudPath, with delegate: CloudProvider) async throws -> Data {

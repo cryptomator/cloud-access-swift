@@ -42,7 +42,7 @@ struct LateMutationCase: Sendable {
 	func perform(on provider: any CloudProvider) async throws {
 		switch kind {
 		case .upload:
-			_ = try await provider.uploadFile(from: localURL, to: LateMutationCase.target, replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: localURL, to: LateMutationCase.target, mode: .createOnly, progress: nil, onTaskCreation: nil)
 		case .createFolder:
 			try await provider.createFolder(at: LateMutationCase.target)
 		case .move:

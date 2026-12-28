@@ -219,8 +219,12 @@ extension IntegrationTests {
 				let overwrittenLocalURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("FileToOverwrite.txt")
 				let progress = Progress(totalUnitCount: 1)
-				let initialMetadata = try await context.provider.uploadFile(from: initialLocalURL, to: cloudPath, replaceExisting: false, progress: progress, onTaskCreation: nil)
-				let overwrittenMetadata = try await context.provider.uploadFile(from: overwrittenUploadURL, to: cloudPath, replaceExisting: true)
+				let initialMetadata = try await context.provider.uploadFile(from: initialLocalURL, to: cloudPath, mode: .createOnly, progress: progress, onTaskCreation: nil)
+				let overwrittenMetadata = try await context.provider.uploadFile(from: overwrittenUploadURL, to: cloudPath, mode: .replace)
+				if backend.kind.isEventuallyConsistent {
+					// pCloud can still report and serve the version before for up to about a second.
+					_ = try await eventually(on: backend.kind) { try await context.provider.fetchItemMetadata(at: cloudPath).size == overwrittenTestContent.utf8.count }
+				}
 				_ = try await context.provider.downloadFile(from: cloudPath, to: overwrittenLocalURL)
 				#expect(progress.fractionCompleted == 1.0)
 				try Conformance.expectMetadata(initialMetadata, ofFile: initialLocalURL, at: cloudPath)
@@ -234,7 +238,7 @@ extension IntegrationTests {
 			try await withIntegrationFixture(backend) { context in
 				let localURL = context.tmpDirURL.appending(component: "nonExistentFile.txt", directoryHint: .notDirectory)
 				let cloudPath = context.treeRoot.appendingPathComponent("testFolder/EmptySubfolder/nonExistentFile.txt")
-				try await expectCloudProviderError(.itemNotFound) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
+				try await expectCloudProviderError(.itemNotFound) { try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly) }
 			}
 		}
 
@@ -243,7 +247,7 @@ extension IntegrationTests {
 			try await withIntegrationFixture(backend) { context in
 				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "test 0.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.treeRoot.appendingPathComponent("testFolder/test 0.txt")
-				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
+				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly) }
 			}
 		}
 
@@ -253,7 +257,7 @@ extension IntegrationTests {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "overwriteFolder.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = try await context.makeSandbox().appendingPathComponent("overwriteFolder.txt")
 				try await context.createPrerequisiteFolder(at: cloudPath)
-				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true) }
+				try await expectCloudProviderError(.itemAlreadyExists) { try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .replace) }
 			}
 		}
 
@@ -262,7 +266,7 @@ extension IntegrationTests {
 			try await withIntegrationFixture(backend) { context in
 				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "test 0.txt", content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.treeRoot.appendingPathComponent("testFolder/thisFolderMustNotExist/test 0.txt")
-				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
+				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly) }
 			}
 		}
 
@@ -272,7 +276,87 @@ extension IntegrationTests {
 				let localURL = context.tmpDirURL.appending(component: "itemTypeMismatchFolder", directoryHint: .notDirectory)
 				try FileManager.default.createDirectory(at: localURL, withIntermediateDirectories: false)
 				let cloudPath = context.treeRoot.appendingPathComponent("itemTypeMismatchFolder")
-				try await expectCloudProviderError(.itemTypeMismatch) { try await context.provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
+				try await expectCloudProviderError(.itemTypeMismatch) { try await context.provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly) }
+			}
+		}
+
+		/// Every version of the file has another length, so that a provider that compares size and date can tell them apart, too.
+		@Test(arguments: IntegrationBackend.selected)
+		func uploadFileWithReplaceVersion(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let provider = context.provider
+				for name in Conformance.versionedFileNames(of: backend.format) {
+					let sandbox = try await context.makeSandbox()
+					let cloudPath = sandbox.appendingPathComponent(name)
+					let version = try await context.uploadVersion("1", to: cloudPath)
+					let listedVersion = try await provider.fetchItemListExhaustively(forFolderAt: sandbox).items.first { $0.cloudPath == cloudPath }?.version
+					let downloadedVersion = try await provider.downloadFile(from: cloudPath, to: context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)).version
+					let nextVersion = try await context.uploadVersion("22", to: cloudPath, mode: .replaceVersion(version))
+
+					let outdatedURL = try makeLocalFile(in: context.tmpDirURL, content: "333")
+					try await expectCloudProviderError(.itemAlreadyExists) { try await provider.uploadFile(from: outdatedURL, to: cloudPath, mode: .replaceVersion(version)) }
+					let remainingVersion = try await provider.fetchItemMetadata(at: cloudPath).version
+					let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+					_ = try await provider.downloadFile(from: cloudPath, to: downloadURL)
+					let listedNames = try await provider.fetchItemListExhaustively(forFolderAt: sandbox).items.map(\.name)
+
+					#expect(listedVersion == version)
+					#expect(downloadedVersion == version)
+					#expect(remainingVersion == nextVersion)
+					#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "22")
+					#expect(listedNames == [name])
+				}
+			}
+		}
+
+		@Test(arguments: IntegrationBackend.selected)
+		func uploadFileWithReplaceVersionOfDeletedFile(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let provider = context.provider
+				let sandbox = try await context.makeSandbox()
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "22")
+				for name in Conformance.versionedFileNames(of: backend.format) {
+					let cloudPath = sandbox.appendingPathComponent(name)
+					let version = try await context.uploadVersion("1", to: cloudPath)
+					try await provider.deleteFile(at: cloudPath)
+					let isDeleted = try await eventually(on: backend.kind) { try await !provider.checkForItemExistence(at: cloudPath) }
+
+					try await expectCloudProviderError(.itemAlreadyExists) { try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version)) }
+					let exists = try await provider.checkForItemExistence(at: cloudPath)
+
+					#expect(isDeleted)
+					#expect(!exists)
+				}
+			}
+		}
+
+		/// Some providers look at the folder before the file, so either error is valid.
+		@Test(arguments: IntegrationBackend.selected)
+		func uploadFileWithReplaceVersionInDeletedFolder(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let provider = context.provider
+				let folderPath = try await context.makeSandbox()
+				let localURL = try makeLocalFile(in: context.tmpDirURL, content: "22")
+				var files = [(cloudPath: CloudPath, version: CloudItemVersion)]()
+				for name in Conformance.versionedFileNames(of: backend.format) {
+					let cloudPath = folderPath.appendingPathComponent(name)
+					try await files.append((cloudPath, context.uploadVersion("1", to: cloudPath)))
+				}
+				try await provider.deleteFolder(at: folderPath)
+				let isDeleted = try await eventually(on: backend.kind) { try await !provider.checkForItemExistence(at: folderPath) }
+
+				for (cloudPath, version) in files {
+					do {
+						_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replaceVersion(version))
+						Issue.record("The upload into the deleted folder wasn't refused")
+					} catch CloudProviderError.itemAlreadyExists, CloudProviderError.parentFolderDoesNotExist {
+						// Refused as expected.
+					}
+				}
+				let exists = try await provider.checkForItemExistence(at: folderPath)
+
+				#expect(isDeleted)
+				#expect(!exists)
 			}
 		}
 
@@ -492,7 +576,7 @@ extension IntegrationTests {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, named: "sub", content: Conformance.testContentForSandboxItems)
 				let parentCloudPath = try await context.makeSandbox().appendingPathComponent("parent.txt")
 				try await context.uploadPrerequisite(Conformance.testContentForSandboxItems, to: parentCloudPath)
-				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: parentCloudPath.appendingPathComponent("sub"), replaceExisting: false) }
+				try await expectCloudProviderError(.parentFolderDoesNotExist) { try await context.provider.uploadFile(from: localURL, to: parentCloudPath.appendingPathComponent("sub"), mode: .createOnly) }
 			}
 		}
 
@@ -591,7 +675,7 @@ extension IntegrationTests {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, content: IntegrationFixture.testContentForFilesInTestFolder)
 				let cloudPath = context.sandboxPath()
 				let provider = try await context.makeUnauthorizedProvider()
-				try await expectCloudProviderError(.unauthorized) { try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false) }
+				try await expectCloudProviderError(.unauthorized) { try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly) }
 			}
 		}
 
@@ -657,7 +741,7 @@ extension IntegrationTests {
 				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 				let operations: [(String, @Sendable () async throws -> Void)] = [
 					("fetchItemMetadata", { _ = try await provider.fetchItemMetadata(at: existingFileCloudPath) }),
-					("uploadFile", { _ = try await provider.uploadFile(from: uploadURL, to: uploadCloudPath, replaceExisting: false) }),
+					("uploadFile", { _ = try await provider.uploadFile(from: uploadURL, to: uploadCloudPath, mode: .createOnly) }),
 					("downloadFile", { _ = try await provider.downloadFile(from: existingFileCloudPath, to: downloadURL) }),
 					("createFolder", { try await provider.createFolder(at: folderCloudPath) })
 				]
@@ -714,11 +798,11 @@ extension IntegrationTests {
 				let (writer, writerRecorder) = try context.makeRecordingProvider()
 
 				try await writer.createFolder(at: folderPath)
-				_ = try await writer.uploadFile(from: localURL, to: filePath, replaceExisting: false)
+				_ = try await writer.uploadFile(from: localURL, to: filePath, mode: .createOnly)
 				try await Conformance.waitUntilCreatedItemsAreVisible(of: writerRecorder, in: context)
-				_ = try await writer.uploadFile(from: overwritingURL, to: filePath, replaceExisting: true)
+				_ = try await writer.uploadFile(from: overwritingURL, to: filePath, mode: .replace)
 				try await Conformance.waitUntilCreatedItemsAreVisible(of: writerRecorder, in: context)
-				try await expectCloudProviderError(.itemAlreadyExists) { try await writer.uploadFile(from: localURL, to: filePath, replaceExisting: false) }
+				try await expectCloudProviderError(.itemAlreadyExists) { try await writer.uploadFile(from: localURL, to: filePath, mode: .createOnly) }
 				let uploadedPaths = writerRecorder.paths(of: .uploadFile)
 				let createdShortenedNames = Set((writerRecorder.paths(of: .createFolder) + uploadedPaths).compactMap { Conformance.shortenedName(in: $0, of: format) })
 				let uploadedNameFiles = Set(uploadedPaths.compactMap { Conformance.shortenedName(ofNameFileAt: $0, of: format) })
@@ -756,7 +840,7 @@ extension IntegrationTests {
 				let localURL = try makeLocalFile(in: context.tmpDirURL, content: Conformance.testContentForSandboxItems)
 				let (writer, writerRecorder) = try context.makeRecordingProvider()
 				try await writer.createFolder(at: folderPath)
-				_ = try await writer.uploadFile(from: localURL, to: filePath, replaceExisting: false)
+				_ = try await writer.uploadFile(from: localURL, to: filePath, mode: .createOnly)
 				try await Conformance.waitUntilCreatedItemsAreVisible(of: writerRecorder, in: context)
 
 				try await writer.moveFile(from: filePath, to: renamedFilePath)
@@ -769,7 +853,7 @@ extension IntegrationTests {
 				let shortTargetPath = writerRecorder.paths(of: .moveFile).last
 				let listingAfterShortening = try await Conformance.coldListing(of: sandbox, expecting: [folderPath, shortFilePath], in: context)
 
-				_ = try await writer.uploadFile(from: localURL, to: nestedFilePath, replaceExisting: false)
+				_ = try await writer.uploadFile(from: localURL, to: nestedFilePath, mode: .createOnly)
 				try await Conformance.waitUntilCreatedItemsAreVisible(of: writerRecorder, in: context)
 				let listingOfFolder = try await Conformance.coldListing(of: folderPath, expecting: [nestedFilePath], in: context)
 
@@ -786,9 +870,96 @@ extension IntegrationTests {
 			}
 		}
 
+		/**
+		 Another device moves two folders away and creates new ones at their paths, each with a file of the same name. Once this device has listed the parent, a delete is refused and reads go to the new folder.
+
+		 The delete is this device's next operation after the listing, because any other one would already correct what the device remembers. The wait for the new folders uses devices of its own.
+		 */
+		@Test(arguments: IntegrationBackend.selectedVaults)
+		func foldersReplacedByAnotherDevice(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let sandbox = try await context.makeSandbox()
+				let folders = ["FolderWithDelete", "FolderWithReads"].map { sandbox.appendingPathComponent($0) }
+				let movedFolders = folders.map { sandbox.appendingPathComponent("Moved\($0.lastPathComponent)") }
+				let newContent = "Content in the new folder"
+				let newFileURL = try makeLocalFile(in: context.tmpDirURL, content: newContent)
+				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				let filePath: (CloudPath) -> CloudPath = { $0.appendingPathComponent("file.txt") }
+				for folder in folders {
+					try await context.createPrerequisiteFolder(at: folder)
+					try await context.uploadPrerequisite("old", to: filePath(folder))
+				}
+				_ = try await context.provider.fetchItemListExhaustively(forFolderAt: sandbox)
+				for folder in folders {
+					_ = try await context.provider.fetchItemListExhaustively(forFolderAt: folder)
+				}
+
+				let otherDevice = try await context.makeProviderOfOtherDevice()
+				for (folder, movedFolder) in zip(folders, movedFolders) {
+					try await otherDevice.moveFolder(from: folder, to: movedFolder)
+					try await Conformance.waitUntilOtherDevicesSeeNothing(at: folder, in: context)
+					try await otherDevice.createFolder(at: folder)
+					_ = try await otherDevice.uploadFile(from: newFileURL, to: filePath(folder), mode: .createOnly)
+				}
+				for (folder, movedFolder) in zip(folders, movedFolders) {
+					try await Conformance.waitUntilOtherDevicesSee(fileWithSize: newContent.utf8.count, at: filePath(folder), in: context)
+					try await Conformance.waitUntilOtherDevicesSee(fileWithSize: "old".utf8.count, at: filePath(movedFolder), in: context)
+				}
+
+				_ = try await context.provider.fetchItemListExhaustively(forFolderAt: sandbox)
+				try await expectCloudProviderError(.itemNotFound) { try await context.provider.deleteFile(at: filePath(folders[0])) }
+				let movedFileExists = try await otherDevice.checkForItemExistence(at: filePath(movedFolders[0]))
+				let newFileExists = try await otherDevice.checkForItemExistence(at: filePath(folders[0]))
+				let listedSizes = try await context.provider.fetchItemListExhaustively(forFolderAt: folders[1]).items.map(\.size)
+				_ = try await context.provider.downloadFile(from: filePath(folders[1]), to: downloadURL)
+
+				#expect(movedFileExists, "The refused delete reached the file in the folder that was moved away")
+				#expect(newFileExists, "The refused delete reached the file in the new folder")
+				#expect(listedSizes == [newContent.utf8.count])
+				#expect(try String(contentsOf: downloadURL, encoding: .utf8) == newContent)
+			}
+		}
+
+		/// Another device renames one file and puts a new one in its place, and moves another file into a folder without renaming it. This device reads the old paths without listing the folder before, so it starts from the IDs that it remembers.
+		@Test(arguments: IntegrationBackend.selectedPlain.filter(\.kind.checksItemsReadByID))
+		func filesMovedByAnotherDevice(backend: IntegrationBackend) async throws {
+			try await withIntegrationFixture(backend) { context in
+				let sandbox = try await context.makeSandbox()
+				let replacedFile = sandbox.appendingPathComponent("replaced.txt")
+				let movedFile = sandbox.appendingPathComponent("moved.txt")
+				let folder = sandbox.appendingPathComponent("Folder")
+				let newContent = "Content of the new file"
+				let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+				try await context.createPrerequisiteFolder(at: folder)
+				for file in [replacedFile, movedFile] {
+					try await context.uploadPrerequisite("old", to: file)
+					_ = try await context.provider.fetchItemMetadata(at: file)
+				}
+
+				let otherDevice = try await context.makeProviderOfOtherDevice()
+				try await otherDevice.moveFile(from: replacedFile, to: sandbox.appendingPathComponent("renamed.txt"))
+				try await otherDevice.moveFile(from: movedFile, to: folder.appendingPathComponent("moved.txt"))
+				for file in [replacedFile, movedFile] {
+					try await Conformance.waitUntilOtherDevicesSeeNothing(at: file, in: context)
+				}
+				_ = try await otherDevice.uploadFile(from: makeLocalFile(in: context.tmpDirURL, content: newContent), to: replacedFile, mode: .createOnly)
+				try await Conformance.waitUntilOtherDevicesSee(fileWithSize: newContent.utf8.count, at: replacedFile, in: context)
+
+				_ = try await context.provider.downloadFile(from: replacedFile, to: downloadURL)
+				try await expectCloudProviderError(.itemNotFound) { try await context.provider.fetchItemMetadata(at: movedFile) }
+
+				#expect(try String(contentsOf: downloadURL, encoding: .utf8) == newContent)
+			}
+		}
+
 		// MARK: - Helpers
 
 		private static let testContentForSandboxItems = "AAAAAAAAAAAAAAAAAAAAAAAAAABBBBBBABABABABABBABABABBABABABABABAB"
+
+		/// The names under which a file's versions are tested: one that no vault shortens and, in a vault, one that it does.
+		private static func versionedFileNames(of format: IntegrationVaultFormat) -> [String] {
+			return ["file.txt"] + (format == .plain ? [] : [String(repeating: "f", count: 200)])
+		}
 
 		/// The items in the order of `listedItems()`.
 		private static func expectedRootFolderItems(in context: IntegrationTestContext) -> [ListedItem] {
@@ -832,6 +1003,30 @@ extension IntegrationTests {
 				return cloudPaths == expectedCloudPaths
 			}
 			return ColdListing(cloudPaths: cloudPaths, provider: provider, recorder: recorder)
+		}
+
+		/// Waits until a device that starts with cold caches sees a file of the size. Each look uses a new one, so that no cache can hold on to what an earlier look saw.
+		private static func waitUntilOtherDevicesSee(fileWithSize size: Int, at cloudPath: CloudPath, in context: IntegrationTestContext) async throws {
+			let isVisible = try await eventually(on: context.backend.kind) {
+				do {
+					return try await context.makeProviderOfOtherDevice().fetchItemMetadata(at: cloudPath).size == size
+				} catch CloudProviderError.itemNotFound {
+					return false
+				}
+			}
+			guard isVisible else {
+				throw IntegrationTestError.itemNotVisible(cloudPath)
+			}
+		}
+
+		/// Waits like `waitUntilOtherDevicesSee(fileWithSize:at:in:)` until the item is gone.
+		private static func waitUntilOtherDevicesSeeNothing(at cloudPath: CloudPath, in context: IntegrationTestContext) async throws {
+			let isGone = try await eventually(on: context.backend.kind) {
+				try await !context.makeProviderOfOtherDevice().checkForItemExistence(at: cloudPath)
+			}
+			guard isGone else {
+				throw IntegrationTestError.itemStillVisible(cloudPath)
+			}
 		}
 
 		/// Waits until the account's provider sees every item that the recorder's calls created since the last wait, so that the next step doesn't fail on the visibility lag.

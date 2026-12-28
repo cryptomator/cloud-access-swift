@@ -75,28 +75,33 @@ extension UnitTests {
 		}
 
 		@Test
-		func readsIdentifiersExactly() throws {
-			let listing = PCloudMockResponse.folder(id: UInt64.max, contents: [PCloudMockResponse.fileEntry(id: (1 << 53) + 1, name: "a"), PCloudMockResponse.folderEntry(id: UInt64.max, name: "b")])
+		func readsIdentifiersAndHashesExactly() throws {
+			let listing = PCloudMockResponse.folder(id: UInt64.max, contents: [PCloudMockResponse.fileEntry(id: (1 << 53) + 1, name: "a", hash: UInt64.max - 1), PCloudMockResponse.folderEntry(id: UInt64.max, name: "b")])
 
 			for chunkSize in PCloudListingReaderTests.chunkSizes {
 				let summary = try validate(listing, chunkSize: chunkSize)
 
 				#expect(try UInt64.max == PCloudJSON.folder(fromFields: summary.folderFields).identifier)
-				#expect(try [(1 << 53) + 1, UInt64.max] == children(of: listing, chunkSize: chunkSize).map(\.identifier))
+				let children = try children(of: listing, chunkSize: chunkSize)
+
+				#expect(children.map(\.identifier) == [(1 << 53) + 1, UInt64.max])
+				#expect(children.map(\.hash) == [UInt64.max - 1, nil])
 			}
 		}
 
 		@Test
 		func forEachChildStopsWhenBodyReturnsFalse() throws {
 			let fileURL = try makeLocalFile(in: tmpDirURL, content: PCloudMockResponse.folder(id: 0, contents: ["a", "b", "c"].enumerated().map { PCloudMockResponse.fileEntry(id: UInt64($0), name: $1) }))
-			var names = [String]()
+			for chunkSize in PCloudListingReaderTests.chunkSizes {
+				var names = [String]()
 
-			try PCloudListingReader.forEachChild(inFileAt: fileURL) { element in
-				try names.append(PCloudJSON.child(in: element).name)
-				return names.count < 2
+				try PCloudListingReader.forEachChild(inFileAt: fileURL, chunkSize: chunkSize) { element in
+					try names.append(PCloudJSON.child(in: element).name)
+					return names.count < 2
+				}
+
+				#expect(names == ["a", "b"])
 			}
-
-			#expect(names == ["a", "b"])
 		}
 
 		// MARK: - Grammar

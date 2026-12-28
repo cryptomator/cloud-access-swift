@@ -106,6 +106,20 @@ extension IntegrationTests.ProviderSpecific {
 			}
 		}
 
+		@Test
+		func versionSavedDuringUploadSessionIsKept() async throws {
+			try await withIntegrationFixture(MicrosoftGraphTests.backend) { context in
+				try await MicrosoftGraphTests.expectChunkedUploadToLoseRace(tokenSource: SharedCredentials.microsoftGraph.get().tokenSource, driveIdentifier: nil, in: context)
+			}
+		}
+
+		static func expectChunkedUploadToLoseRace(tokenSource: any BearerTokenSource, driveIdentifier: String?, in context: IntegrationTestContext) async throws {
+			try await CryptomatorCloudAccessIntegrationTests.expectChunkedUploadToLoseRace(ofLength: threeChunkFileLength, in: context) { hooks in
+				let client = MicrosoftGraphHTTPClient(tokenSource: tokenSource, configuration: MicrosoftGraphHTTPClient.foregroundConfiguration(), metadataConfiguration: nil, hooks: hooks)
+				return try MicrosoftGraphCloudProvider(client: client, driveIdentifier: driveIdentifier, uploadSessionChunkLength: uploadSessionChunkLength)
+			}
+		}
+
 		private static func makeFolder(in context: IntegrationTestContext) async throws -> MicrosoftGraphTestFolder {
 			return try await MicrosoftGraphTestFolder(tokenSource: SharedCredentials.microsoftGraph.get().tokenSource, driveIdentifier: nil, context: context)
 		}
@@ -157,7 +171,7 @@ struct MicrosoftGraphTestFolder: Sendable {
 		let fileCloudPath = cloudPath.appendingPathComponent("file.bin")
 		let data = patternedData(length: MicrosoftGraphTestFolder.fileLength, seed: 1)
 
-		_ = try await makeProvider().uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: data), to: fileCloudPath, replaceExisting: false)
+		_ = try await makeProvider().uploadFile(from: makeLocalFile(in: context.tmpDirURL, data: data), to: fileCloudPath, mode: .createOnly)
 
 		let downloadURL = context.tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 		let metadata = try await makeProvider().downloadFile(from: fileCloudPath, to: downloadURL)
@@ -206,13 +220,13 @@ struct MicrosoftGraphTestFolder: Sendable {
 		try await upload("", onlyIfFree: true)
 		let outdatedTag = try await #require(client.uploadOccupant(named: "file.bin", in: address).emptyFileTag)
 		try await upload("first", onlyIfFree: false)
-		try await expectCloudProviderError(.itemAlreadyExists) { try await client.createUploadSession(named: "file.bin", in: address, condition: .unchanged(eTag: outdatedTag)) }
+		try await expectCloudProviderError(.itemAlreadyExists) { try await client.createUploadSession(named: "file.bin", in: address, condition: .unchanged(tag: outdatedTag)) }
 		#expect(try await content() == "first")
 
 		for hasSentChunk in [false, true] {
 			try await upload("", onlyIfFree: false)
 			let currentTag = try await #require(client.uploadOccupant(named: "file.bin", in: address).emptyFileTag)
-			let uploadURL = try await client.createUploadSession(named: "file.bin", in: address, condition: .unchanged(eTag: currentTag))
+			let uploadURL = try await client.createUploadSession(named: "file.bin", in: address, condition: .unchanged(tag: currentTag))
 			if hasSentChunk {
 				try await uploadChunk(to: uploadURL)
 			}
@@ -235,7 +249,7 @@ struct MicrosoftGraphTestFolder: Sendable {
 
 	@discardableResult
 	private func upload(_ content: String, onlyIfFree: Bool) async throws -> String {
-		return try await client.uploadContent(named: "file.bin", in: address, fromFile: makeLocalFile(in: context.tmpDirURL, content: content), onlyIfFree: onlyIfFree, progress: nil, onTaskCreation: nil).id
+		return try await client.uploadContent(named: "file.bin", in: address, fromFile: makeLocalFile(in: context.tmpDirURL, content: content), condition: onlyIfFree ? .free : .none, progress: nil, onTaskCreation: nil).id
 	}
 
 	/// Uploads a chunk that isn't the last one.

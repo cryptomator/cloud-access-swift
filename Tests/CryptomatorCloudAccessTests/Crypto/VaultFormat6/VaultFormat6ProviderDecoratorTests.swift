@@ -69,7 +69,7 @@ extension UnitTests {
 			let fixture = try VaultFormat6Fixture(stacking: stacking, vaultPath: vaultPath, cryptor: cryptor)
 			let requests = fixture.provider.recordingRequests()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext1")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/Directory 2"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/Directory 2"), mode: .replace) }
 			#expect(requests() == RecordedRequests(calls: ["downloadFile", "fetchItemMetadata"], metadataReads: ["\(VaultTestFormat.directory1)/0dir2"], transfers: ["\(VaultTestFormat.rootDirectory)/0dir1"]))
 		}
 
@@ -91,7 +91,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
 			let decorator = fixture.decorator
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), replaceExisting: false)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), mode: .createOnly)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(fixture.provider.calls == ["downloadFile"])
@@ -128,7 +128,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
 			let decorator = fixture.decorator
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), replaceExisting: false)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 3"), mode: .createOnly)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(encryptions.withLock { $0 } == 1)
@@ -267,7 +267,7 @@ extension UnitTests {
 			}
 		}
 
-		/// The `.lng` name holds a `K`, which the provider reports as U+212A KELVIN SIGN, a canonically equivalent spelling. A stale cached ID can reach another item, so only the same bytes confirm the file.
+		/// The `.lng` name holds a `K`, which the provider reports as U+212A KELVIN SIGN, a canonically equivalent spelling. A provider can accept an item of such a name for the path, so only the same bytes confirm the file.
 		@Test
 		func readBelowFileReportingEquivalentNameThrowsItemTypeMismatch() async throws {
 			let lngPath = CloudPath("\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng")

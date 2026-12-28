@@ -276,7 +276,7 @@ extension UnitTests {
 			let (sessionRequest, put) = try (#require(requests.requests.first), #require(requests.requests.last))
 			#expect(sessionRequest.httpMethod == "POST")
 			#expect(sessionRequest.url?.path == "/upload/drive/v3/files")
-			#expect(try URLProtocolMock.queryParameters(of: sessionRequest) == ["uploadType": "resumable", "supportsAllDrives": "true", "fields": "id,name,modifiedTime,size,mimeType"])
+			#expect(try URLProtocolMock.queryParameters(of: sessionRequest) == ["uploadType": "resumable", "supportsAllDrives": "true", "fields": "id,name,modifiedTime,size,headRevisionId,mimeType"])
 			#expect(sessionRequest.value(forHTTPHeaderField: "X-Upload-Content-Type") == "application/octet-stream")
 			#expect(sessionRequest.value(forHTTPHeaderField: "X-Upload-Content-Length") == "12")
 			#expect(try (["name": "file.txt", "parents": ["P"]] as NSDictionary) == (JSONSerialization.jsonObject(with: URLProtocolMock.body(of: sessionRequest)) as? NSDictionary))
@@ -561,12 +561,38 @@ enum GoogleDriveMockResponse {
 	static let modifiedTime = "2026-10-20T11:05:00.123Z"
 	static let sessionURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=SECRET-UPLOAD-ID"
 
-	static func file(id: String, name: String, size: Int = 7) -> String {
-		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"}"#
+	/// A file in the folder `parentID`, or without a folder if it is `nil`.
+	static func file(id: String, name: String, size: Int = 7, revision: String? = nil, parentID: String? = nil, isTrashed: Bool = false) -> String {
+		let revisionMember = revision.map { #","headRevisionId":"\#($0)""# } ?? ""
+		let parentsMember = parentID.map { #","parents":["\#($0)"]"# } ?? ""
+		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"text/plain","modifiedTime":"\#(modifiedTime)","size":"\#(size)"\#(revisionMember)\#(parentsMember),"trashed":\#(isTrashed)}"#
+	}
+
+	/// The response of version 2 of the API to the request that precedes the upload of a version.
+	static func v2Version(eTag: String?, revision: String?, isTrashed: Bool = false) -> String {
+		let eTagMember = eTag.map { #""etag":"\"\#($0)\"","# } ?? ""
+		let revisionMember = revision.map { #""headRevisionId":"\#($0)","# } ?? ""
+		return #"{\#(eTagMember)\#(revisionMember)"labels":{"trashed":\#(isTrashed)}}"#
+	}
+
+	/// The response of version 2 of the API to the upload of a version.
+	static func v2UploadedFile(id: String, title: String, size: Int = 7, isTrashed: Bool = false) -> String {
+		return #"{"id":"\#(id)","title":"\#(title)","mimeType":"text/plain","modifiedDate":"\#(modifiedTime)","fileSize":"\#(size)","labels":{"trashed":\#(isTrashed)}}"#
 	}
 
 	static func folder(id: String, name: String) -> String {
 		return #"{"id":"\#(id)","name":"\#(name)","mimeType":"application/vnd.google-apps.folder","modifiedTime":"\#(modifiedTime)"}"#
+	}
+
+	/// The response to the check whether a folder is in the trash.
+	static func folderCheck(isTrashed: Bool) -> String {
+		return #"{"trashed":\#(isTrashed)}"#
+	}
+
+	/// The response to the check of an item that was stored in a trashed folder, before its deletion.
+	static func storedItemCheck(parentID: String, revision: String?, isFolder: Bool = false) -> String {
+		let revisionMember = revision.map { #","headRevisionId":"\#($0)""# } ?? ""
+		return #"{"parents":["\#(parentID)"],"mimeType":"\#(isFolder ? "application/vnd.google-apps.folder" : "text/plain")"\#(revisionMember)}"#
 	}
 
 	static func shortcut(id: String, name: String, targetID: String, targetMimeType: String?) -> String {

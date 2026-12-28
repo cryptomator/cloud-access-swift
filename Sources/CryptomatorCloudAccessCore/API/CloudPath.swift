@@ -81,7 +81,7 @@ extension String {
 	}
 
 	/// Whether appending the string to a cloud path adds exactly one component equal to the string, rather than nesting it, dropping a slash or resolving to the folder or its parent.
-	var isSinglePathComponent: Bool {
+	package var isSinglePathComponent: Bool {
 		return !isEmpty && !unicodeScalars.contains("/") && self != "." && self != ".."
 	}
 }
@@ -195,13 +195,13 @@ public struct CloudPath: Equatable, Codable, Sendable {
 	}
 }
 
-extension CloudPath {
+package extension CloudPath {
 	static var root: CloudPath {
 		return CloudPath("/")
 	}
 
 	/// Whether the path is the root or absolute with every component below the root naming one item, i.e., not empty, `.` or `..`. Only such a path reaches the root by removing its last component and resolves to the item it names. A decoded path keeps its spelling, unlike one built with `init(_:)`.
-	var isResolvable: Bool {
+	internal var isResolvable: Bool {
 		return self == .root || isAbsolute && pathComponents.dropFirst().allSatisfy(\.isSinglePathComponent)
 	}
 
@@ -225,5 +225,12 @@ extension CloudPath {
 			throw CloudProviderError.itemTypeMismatch
 		}
 		try checkResolvable()
+	}
+
+	/// Throws `CloudProviderError.invalidPath` for a path strictly below the folder, into which the folder can't be moved. Paths compare by bytes.
+	func checkIsOutside(_ folder: CloudPath) throws {
+		guard !path.hasUTF8Prefix(folder.path + "/") else {
+			throw CloudProviderError.invalidPath
+		}
 	}
 }

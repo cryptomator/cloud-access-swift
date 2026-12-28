@@ -114,12 +114,14 @@ struct IntegrationFixture: Sendable {
 
 	/// A vault backend gets a new decorator, so that each test starts with a cold directory ID cache.
 	func makeProvider() throws -> CloudProvider {
-		let delegate = account.provider
-		return try vault?.makeDecorator(delegate: delegate) ?? delegate
+		return try makeProvider(over: account.provider)
 	}
 
 	func makeLimitedProvider() throws -> CloudProvider {
-		let delegate = account.limitedProvider
+		return try makeProvider(over: account.limitedProvider)
+	}
+
+	func makeProvider(over delegate: CloudProvider) throws -> CloudProvider {
 		return try vault?.makeDecorator(delegate: delegate) ?? delegate
 	}
 
@@ -326,7 +328,7 @@ actor IntegrationFixtures {
 			case let .folder(cloudPath):
 				try await provider.createFolder(at: cloudPath)
 			case let .file(localURL, cloudPath):
-				_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+				_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 			}
 		}
 	}

@@ -35,6 +35,7 @@ enum MicrosoftGraphAPI {
 			case id
 			case name
 			case size
+			case cTag
 			case folder
 			case fileSystemInfo
 			case parentReference
@@ -48,6 +49,8 @@ enum MicrosoftGraphAPI {
 		let id: String
 		let name: String?
 		let size: Int64?
+		/// The tag of a file's content, which stays the same when the file is renamed.
+		let cTag: String?
 		let folder: Folder?
 		let remoteItem: RemoteItem?
 		let parentReference: ItemReference?

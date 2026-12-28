@@ -13,7 +13,7 @@ import Foundation
 
  SQLite reports a client bug if the files of an open database are deleted. A type that keeps a database in the folder therefore declares this object after the database, because Swift releases stored properties in the order of their declaration. Swift doesn't document that order, so the unit tests check it.
  */
-final class TemporaryDirectory: Sendable {
+package final class TemporaryDirectory: Sendable {
 	/// Lets tests observe the order of the release.
 	struct Events: Sendable {
 		var willDelete: @Sendable () -> Void = {}
@@ -22,7 +22,11 @@ final class TemporaryDirectory: Sendable {
 	let url: URL
 	private let events: Events
 
-	init(events: Events = Events()) throws {
+	package convenience init() throws {
+		try self.init(events: Events())
+	}
+
+	init(events: Events) throws {
 		self.url = try ProcessTemporaryDirectory.shared.makeDirectory()
 		self.events = events
 	}

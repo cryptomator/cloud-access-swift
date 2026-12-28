@@ -22,6 +22,8 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 	/// The alias markers move with the item and vanish with it, also when an upload replaces it.
 	private struct Item {
 		var data: Data?
+		/// Differs for every item, so a file that an upload replaces has another version afterwards.
+		var version = CloudItemVersion(UUID().uuidString)
 		var isAlias = false
 		var isAliasedDownload = false
 
@@ -52,9 +54,15 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 		}
 	}
 
+	struct Upload: Equatable {
+		let path: String
+		let mode: CloudUploadMode
+	}
+
 	private struct State {
 		var items: [String: Item]
 		var calls: [String] = []
+		var uploads: [Upload] = []
 		var createdFolders: [String] = []
 		var createdFiles: [String: Data] = [:]
 		var deleted: [String] = []
@@ -94,8 +102,17 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 			}
 		}
 
-		func checkUploadTarget(_ path: String, replaceExisting: Bool) throws {
-			if let existingItem = items[path], existingItem.isFolder || !replaceExisting {
+		func checkUploadTarget(_ path: String, mode: CloudUploadMode) throws {
+			let existingItem = items[path]
+			let isAccepted = switch mode {
+			case .createOnly:
+				existingItem == nil
+			case .replace:
+				existingItem?.isFolder != true
+			case let .replaceVersion(version):
+				existingItem?.isFolder == false && existingItem?.version == version
+			}
+			guard isAccepted else {
 				throw CloudProviderError.itemAlreadyExists
 			}
 			try requireParent(of: path)
@@ -148,6 +165,11 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 	/// The names of the methods called so far, also of a call that the provider refused or that then threw `CancellationError` because its task was cancelled.
 	var calls: [String] {
 		state.withLock { $0.calls }
+	}
+
+	/// The uploads called so far, in order, also those that the provider refused, so a test tells an attempt from a write by `createdFiles`.
+	var uploads: [Upload] {
+		state.withLock { $0.uploads }
 	}
 
 	/// The folders that a creation added, in order.
@@ -376,23 +398,24 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 
 	/// Checks the target before the transfer, and again when the upload takes effect after it.
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		record("uploadFile")
+		state.withLock { $0.uploads.append(Upload(path: cloudPath.path, mode: mode)) }
 		try Task.checkCancellation()
-		try state.withLock { try $0.checkUploadTarget(cloudPath.path, replaceExisting: replaceExisting) }
+		try state.withLock { try $0.checkUploadTarget(cloudPath.path, mode: mode) }
 		let data = try Data(contentsOf: localURL)
 		let phases = Progress.phases(of: progress, 999)
 		try await transferHook?(cloudPath, phases[0])
 		let item = Item(data: data)
 		try state.withLock { state in
-			try state.checkUploadTarget(cloudPath.path, replaceExisting: replaceExisting)
+			try state.checkUploadTarget(cloudPath.path, mode: mode)
 			state.items[cloudPath.path] = item
 			state.createdFiles[cloudPath.path] = data
 		}
 		mutationHook?()
 		phases.completeTransfer()
-		return metadata(of: item, at: cloudPath)
+		return metadata(of: item, at: cloudPath).replacingVersion(with: nil)
 	}
 
 	@concurrent
@@ -474,9 +497,9 @@ public final class CloudProviderMock: CloudProvider, @unchecked Sendable {
 
 	private func metadata(of item: Item, at cloudPath: CloudPath, isAlias: Bool = false) -> CloudItemMetadata {
 		if let data = item.data {
-			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .file, lastModifiedDate: lastModifiedDate, size: data.count, isAlias: isAlias)
+			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .file, lastModifiedDate: lastModifiedDate, size: data.count, version: item.version, isAlias: isAlias)
 		} else {
-			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: lastModifiedDate, size: 0, isAlias: isAlias)
+			return CloudItemMetadata(name: cloudPath.lastPathComponent, cloudPath: cloudPath, itemType: .folder, lastModifiedDate: lastModifiedDate, size: 0, version: nil, isAlias: isAlias)
 		}
 	}
 
@@ -602,8 +625,8 @@ final class CommitPointMovingMock: CommitPointMoving {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
-		return try await mock.uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		return try await mock.uploadFile(from: localURL, to: cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
 	@concurrent

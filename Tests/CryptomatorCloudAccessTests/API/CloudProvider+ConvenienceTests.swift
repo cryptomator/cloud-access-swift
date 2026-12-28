@@ -76,6 +76,12 @@ extension UnitTests {
 		}
 
 		@Test
+		func deleteFileIfExistingFulfillsForMissingItem() async throws {
+			let provider = ConvenienceCloudProviderMock()
+			try await provider.deleteFileIfExisting(at: CloudPath("/nonExistentFile"))
+		}
+
+		@Test
 		func deleteFolderIfExistingFulfillsForMissingItem() async throws {
 			let nonExistentItemPath = CloudPath("/nonExistentFolder")
 			let provider = ConvenienceCloudProviderMock()
@@ -185,7 +191,7 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		throw CloudProviderError.noInternetConnection
 	}
 
@@ -218,7 +224,7 @@ private final class ConvenienceCloudProviderMock: CloudProvider {
 
 	/// `/unlistableFolder` exists, but deleting it throws `itemNotFound`, as a vault provider does for a folder it can't list.
 	private func deleteItem(at cloudPath: CloudPath) throws {
-		let notFoundItemPaths = [CloudPath("/nonExistentFolder"), CloudPath("/unlistableFolder")]
+		let notFoundItemPaths = [CloudPath("/nonExistentFile"), CloudPath("/nonExistentFolder"), CloudPath("/unlistableFolder")]
 		let existingItemPath = CloudPath("/thisFolderExistsInTheCloud")
 		switch cloudPath {
 		case _ where notFoundItemPaths.contains(cloudPath):

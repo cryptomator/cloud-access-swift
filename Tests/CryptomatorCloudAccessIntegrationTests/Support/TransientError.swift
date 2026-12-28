@@ -6,6 +6,7 @@
 //  Copyright © 2026 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCloudAccessSFTP
 import Foundation
 @testable import CryptomatorCloudAccessCore
 
@@ -65,9 +66,17 @@ private func isTransientSwiftError(_ error: Error) -> Bool? {
 		return isTransientHTTPStatusCode(statusCode) || GoogleDriveError.isRetryable(statusCode: statusCode, reason: reason)
 	case let error as S3Error:
 		return S3Error.isTransient(code: error.code) || isTransientHTTPStatusCode(error.statusCode)
+	case is SFTPError:
+		// A lost connection arrives as `CloudProviderError.noInternetConnection`.
+		return false
 	default:
-		return (error as? PCloudError).map(isTransientPCloudError)
+		return (error as? PCloudError).map(isTransientPCloudError) ?? isTransientSMBError(error)
 	}
+}
+
+/// Returns `nil` for an error that isn't one of SMB. A status that ends the session arrives as a lost connection.
+private func isTransientSMBError(_ error: Error) -> Bool? {
+	return error is SMBConnectionLostError ? true : (error as? SMBError).map { _ in false }
 }
 
 private func isTransientPCloudError(_ error: PCloudError) -> Bool {

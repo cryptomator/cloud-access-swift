@@ -57,7 +57,7 @@ final class S3CopyTaskUtility: Sendable {
 	private func multipartCopy(_ request: S3CopyRequest) async throws {
 		CloudAccessDDLogDebug("S3CopyTaskUtility: multipartCopy(\(request)) called")
 		let parts = constructParts(itemSize: request.itemSize)
-		try await client.multipartUpload(key: request.targetKey, contentType: nil) { uploadID in
+		try await client.multipartUpload(key: request.targetKey, contentType: nil, ifMatch: nil) { uploadID in
 			try await mapConcurrently(parts, limit: concurrencyLimit) { part in
 				try await (partNumber: part.partNumber, eTag: self.copyPart(part, of: request, uploadID: uploadID))
 			}

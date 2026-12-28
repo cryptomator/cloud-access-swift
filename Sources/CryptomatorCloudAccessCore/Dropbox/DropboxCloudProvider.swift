@@ -97,24 +97,39 @@ public final class DropboxCloudProvider: CloudProvider {
 	/**
 	 A file of 150 MiB or more is uploaded through an upload session, whose chunk tasks aren't passed to `onTaskCreation`.
 
+	 With `.replaceVersion`, Dropbox checks the version when it stores the file, for an upload session once all chunks are sent.
+
+	 With any other mode and below the root, the parent folder is checked before and after the transfer, because Dropbox creates a folder again that is deleted in between. If the folder is gone afterwards or is another one, the upload throws `CloudProviderError.parentFolderDoesNotExist`, also if another client created the other folder. It then tries to delete the uploaded file, unless another client changed it meanwhile, together with the new folder if that holds nothing else. With `.replace`, the file stays in a folder that holds other items, because it can have replaced a file that another client created there. If the check after the transfer fails, the upload throws its error and leaves the file.
+
 	 - Warning: This function is not atomic, because the existence of the parent folder is checked first, otherwise Dropbox creates the missing folders automatically.
 	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let localFile = try LocalUploadFile(localURL)
 		let phases = Progress.phases(of: progress, 999)
-		let mode: DropboxClient.WriteMode = replaceExisting ? .overwrite : .add
-		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(mode), fileSize: \(localFile.size))") {
-			try await checkTarget(at: cloudPath)
+		let writeMode: DropboxClient.WriteMode = switch mode {
+		case .createOnly:
+			.add
+		case .replace:
+			.overwrite
+		case let .replaceVersion(version):
+			.update(rev: version.value)
+		}
+		let metadata = try await perform("uploadFile(from: \(localURL), to: \(cloudPath.path), mode: \(writeMode), fileSize: \(localFile.size))") {
+			let folder = try await checkTarget(at: cloudPath)
+			let folderID = try mode.expectedVersion == nil ? folder.map(DropboxCloudProvider.requiredID(of:)) : nil
 			try Task.checkCancellation()
 			let file = if localFile.size >= uploadSessionThreshold {
-				try await uploadLargeFile(from: localFile, to: cloudPath, mode: mode, progress: phases[0])
+				try await uploadLargeFile(from: localFile, to: cloudPath, mode: writeMode, progress: phases[0])
 			} else {
-				try await client.upload(from: localFile.url, path: cloudPath.path, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+				try await client.upload(from: localFile.url, path: cloudPath.path, mode: writeMode, progress: phases[0], onTaskCreation: onTaskCreation)
 			}
-			return try convertToCloudItemMetadata(file, at: cloudPath, untaggedAs: .file)
+			if let folderID {
+				try await checkFolder(ofUploadedFile: file, at: cloudPath, mode: mode, stillHasID: folderID)
+			}
+			return try convertToCloudItemMetadata(file, at: cloudPath, untaggedAs: .file).replacingVersion(with: nil)
 		}
 		phases.completeTransfer()
 		return metadata
@@ -240,6 +255,42 @@ public final class DropboxCloudProvider: CloudProvider {
 		}
 	}
 
+	/// Checks after an upload that its folder is still the one with the ID, and otherwise throws `CloudProviderError.parentFolderDoesNotExist`. The upload has committed, so this runs to its end even if the task is cancelled meanwhile.
+	private func checkFolder(ofUploadedFile file: DropboxMetadata, at cloudPath: CloudPath, mode: CloudUploadMode, stillHasID folderID: String) async throws {
+		try await withoutCancellation {
+			guard let folder = try await self.folder(at: cloudPath.deletingLastPathComponent()) else {
+				throw CloudProviderError.parentFolderDoesNotExist
+			}
+			let currentFolderID = try DropboxCloudProvider.requiredID(of: folder)
+			guard currentFolderID != folderID else {
+				return
+			}
+			await self.deleteUploadedFile(file, mode: mode, inFolderWithID: currentFolderID)
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+	}
+
+	/**
+	 Deletes the file of an upload whose folder was deleted or replaced meanwhile, and the new folder with it if that holds nothing else. It deletes only what a listing of the folder shows to be the unchanged upload. A failure is only logged, so that the upload reports the missing folder.
+
+	 An upload with `.replace` can have replaced the file of another client that created the folder again, e.g., a file with a long name in a vault, which always has its name file next to it. So its file is deleted only if the folder holds nothing else.
+	 */
+	private func deleteUploadedFile(_ file: DropboxMetadata, mode: CloudUploadMode, inFolderWithID folderID: String) async {
+		try? await perform("deleteUploadedFile(\(file.name), inFolderWithID: \(folderID))") {
+			let listing = try await client.listFolder(path: folderID, limit: 2)
+			guard let fileID = file.id, let rev = file.rev, listing.entries.contains(where: { $0.id == fileID && $0.rev == rev }) else {
+				CloudAccessDDLogDebug("DropboxCloudProvider: deleteUploadedFile(\(file.name), inFolderWithID: \(folderID)) keeps the file, because the folder doesn't list it unchanged")
+				return
+			}
+			let isOnlyEntry = listing.entries.count == 1 && !listing.hasMore
+			guard isOnlyEntry || mode == .createOnly else {
+				CloudAccessDDLogDebug("DropboxCloudProvider: deleteUploadedFile(\(file.name), inFolderWithID: \(folderID)) keeps the file, because it can have replaced one in a folder that holds other items")
+				return
+			}
+			try await client.delete(path: isOnlyEntry ? folderID : fileID, isSentOnce: true)
+		}
+	}
+
 	// MARK: - Helpers
 
 	/// Logs the operation and converts the errors that it throws.
@@ -247,20 +298,37 @@ public final class DropboxCloudProvider: CloudProvider {
 		try await performLogged(operation, by: "DropboxCloudProvider", convert: convertStandardError, body)
 	}
 
-	/// Throws `CloudProviderError.itemAlreadyExists` for the root as the target, which always exists, `CloudProviderError.invalidPath` for a target that isn't `isResolvable`, and `CloudProviderError.parentFolderDoesNotExist` if the target's parent is missing or no folder. Dropbox would otherwise create missing parent folders, and it reports a file parent as a conflict, which reads as `itemAlreadyExists`.
-	func checkTarget(at cloudPath: CloudPath) async throws {
+	/// Throws `CloudProviderError.itemAlreadyExists` for the root as the target, which always exists, `CloudProviderError.invalidPath` for a target that isn't `isResolvable`, and `CloudProviderError.parentFolderDoesNotExist` if the target's parent is missing or no folder. Dropbox would otherwise create missing parent folders, and it reports a file parent as a conflict, which reads as `itemAlreadyExists`. Returns the parent, or `nil` if the parent is the root, which has no metadata.
+	@discardableResult
+	private func checkTarget(at cloudPath: CloudPath) async throws -> DropboxMetadata? {
 		try cloudPath.checkAsTarget()
 		let parentCloudPath = cloudPath.deletingLastPathComponent()
 		if parentCloudPath == .root {
-			return
+			return nil
 		}
-		do {
-			guard try await fetchItemMetadata(at: parentCloudPath).itemType == .folder else {
-				throw CloudProviderError.parentFolderDoesNotExist
-			}
-		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch {
+		guard let folder = try await folder(at: parentCloudPath) else {
 			throw CloudProviderError.parentFolderDoesNotExist
 		}
+		return folder
+	}
+
+	/// Returns the folder at the path, or `nil` if the path holds nothing or a file.
+	private func folder(at cloudPath: CloudPath) async throws -> DropboxMetadata? {
+		do {
+			return try await perform("folder(at: \(cloudPath.path))") {
+				let metadata = try await client.metadata(path: cloudPath.path)
+				return try metadata.cloudItemType(untaggedAs: nil) == .folder ? metadata : nil
+			}
+		} catch CloudProviderError.itemNotFound, CloudProviderError.itemTypeMismatch {
+			return nil
+		}
+	}
+
+	private static func requiredID(of folder: DropboxMetadata) throws -> String {
+		guard let id = folder.id else {
+			throw DropboxError.unexpectedContent
+		}
+		return id
 	}
 
 	/// Dropbox reports no size or date for a folder.
@@ -271,7 +339,7 @@ public final class DropboxCloudProvider: CloudProvider {
 		guard let size = metadata.size else {
 			throw DropboxError.unexpectedContent
 		}
-		return try CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: metadata.lastModifiedDate, size: Int(size))
+		return try CloudItemMetadata(name: metadata.name, cloudPath: cloudPath, itemType: .file, lastModifiedDate: metadata.lastModifiedDate, size: Int(size), version: metadata.rev.map(CloudItemVersion.init))
 	}
 
 	/// Maps a 401 to `unauthorized`, except one for a suspended account, which signing in again can't lift.

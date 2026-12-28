@@ -41,10 +41,11 @@ extension UnitTests {
 		/// A name of 129 characters, which old Cryptomator versions shortened and current ones keep.
 		private let legacyOriginalName = "0" + String(repeating: "A", count: 128)
 		private let legacyShortenedName = "TZWGC22CUSVOSQATCBD3274ZQV7ZI53A.lng"
-		/// A legacy name whose spelling with U+212A KELVIN SIGN for its last `K` equals it as a `String` and shortens to the same name, because the name is hashed in NFC. Cryptolib can't decrypt that spelling.
+		/// A legacy name whose spelling with U+212A KELVIN SIGN for its last `K` equals it as a `String` but shortens to another name. Cryptolib can't decrypt that spelling.
 		private let legacyOriginalNameWithK = "0" + String(repeating: "K", count: 128)
 		private let legacyOriginalNameWithKelvinSign = "0" + String(repeating: "K", count: 127) + "\u{212A}"
 		private let legacyShortenedNameWithK = "GZFZP46N7NNDDAFEEDBD52V5HV4UQVDA.lng"
+		private let legacyShortenedNameWithKelvinSign = "JEMKGZKMGE27T7CGLVLJLSKTG5E26ZEM.lng"
 		private var legacyFolders: Set<String> {
 			VaultTestFormat.rootDirectoryAncestors.union([legacyDirPath])
 		}
@@ -168,6 +169,18 @@ extension UnitTests {
 			#expect(itemList.items.map(\.itemType) == [.file])
 		}
 
+		/// A move can change the version, so the listed one could make a later upload with `.replaceVersion` fail.
+		@Test
+		func fetchItemListReportsNoVersionForMovedLegacyShortenedName() async throws {
+			let originalName = String(repeating: "A", count: 129)
+			let shortenedName = shortenedNameHash(of: originalName, encoding: .base32) + ".lng"
+			let provider = CloudProviderMock(folders: legacyFolders, files: legacyFiles(shortenedName, nameFileContent: originalName))
+			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
+			let item = try #require(await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil).items.first)
+			#expect(item.name == originalName)
+			#expect(item.version == nil)
+		}
+
 		/// The legacy name is the only item, so the listing would throw if a failed move counted as a failed item.
 		@Test
 		func fetchItemListLeavesOutLegacyShortenedNameThatCannotBeMoved() async throws {
@@ -216,7 +229,7 @@ extension UnitTests {
 
 		 The test seeds the name that the item was moved to with another size than the shortened name, so that the size shows whose metadata the listing returns. The move fails before it takes effect, so the mock's files don't change. With a page size of 2 the page therefore holds both names, like a page listed during a move that copies and then deletes, and the listing returns the item once. The original name sorts before the shortened one, and the mock's page token is the start index, so with a page size of 1 the page at token `1` holds only the shortened name, like a page listed before the move.
 
-		 The shortened name stays readable, as through a stale cached ID or during a move that copies and then deletes. The metadata hook checks that the listing returns the original's metadata without reading the shortened name.
+		 The shortened name stays readable, as during a move that copies and then deletes. The metadata hook checks that the listing returns the original's metadata without reading the shortened name.
 		 */
 		@Test
 		func fetchItemListReturnsLegacyShortenedNameThatAnotherListingMoved() async throws {
@@ -240,7 +253,7 @@ extension UnitTests {
 			}
 		}
 
-		/// The metadata override reports at the original name either another name, as a stale cached ID on Box, Microsoft Graph or pCloud can, or the original name spelled with U+212A KELVIN SIGN, which equals it as a `String` but not by bytes. The test seeds the original name only so that, with a page size of 1, the page at token `1` holds only the shortened name.
+		/// The metadata override reports at the original name either another name, as Microsoft Graph does for a shared item whose target has another name, or the original name spelled with U+212A KELVIN SIGN, which equals it as a `String` but not by bytes. The test seeds the original name only so that, with a page size of 1, the page at token `1` holds only the shortened name.
 		@Test
 		func fetchItemListLeavesOutLegacyShortenedNameWhoseOriginalNameReportsAnotherName() async throws {
 			let cases = [
@@ -266,17 +279,17 @@ extension UnitTests {
 		}
 
 		/**
-		 A name file written outside Cryptomator can hold the original name with U+212A KELVIN SIGN, which shortens to the same name as the original name that the page lists. The mock finds a fixture item by `String` equality, so the lookup of that spelling reports the original item under the requested spelling, as Google Drive reports a name.
+		 A `.lng` file and its name file written outside Cryptomator can stand for the listed original name spelled with U+212A KELVIN SIGN. The mock finds a fixture item by `String` equality, so the lookup of that spelling reports the original item under the requested spelling, as Google Drive reports a name.
 
 		 The duplicate filter keeps a path's first entry, and the mock lists the original name first, so the provider reverses its pages to let the restored spelling come first.
 		 */
 		@Test
 		func fetchItemListKeepsOriginalNameWhenALegacyNameRestoresToACanonicallyEquivalentSpelling() async throws {
-			let files = legacyFiles(legacyShortenedNameWithK, nameFileContent: legacyOriginalNameWithKelvinSign).merging(["\(legacyDirPath)/\(legacyOriginalNameWithK)": Data()]) { $1 }
+			let files = legacyFiles(legacyShortenedNameWithKelvinSign, nameFileContent: legacyOriginalNameWithKelvinSign).merging(["\(legacyDirPath)/\(legacyOriginalNameWithK)": Data()]) { $1 }
 			let provider = CloudProviderMock(folders: legacyFolders, files: files, reversesPages: true)
 			provider.moveHook = { throw CloudProviderError.itemAlreadyExists }
 			let listedItems = try await provider.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil).items
-			#expect(listedItems.map(\.name) == [legacyShortenedNameWithK, legacyOriginalNameWithK])
+			#expect(listedItems.map(\.name) == [legacyShortenedNameWithKelvinSign, legacyOriginalNameWithK])
 			let shorteningDecorator = try VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: vaultPath)
 			let itemList = try await shorteningDecorator.fetchItemList(forFolderAt: CloudPath(legacyDirPath), withPageToken: nil)
 			#expect(itemList.items.map { Array($0.name.utf8) } == [Array(legacyOriginalNameWithKelvinSign.utf8), Array(legacyOriginalNameWithK.utf8)])
@@ -405,7 +418,7 @@ extension UnitTests {
 		func uploadFileWithLongName() async throws {
 			let (provider, decorator) = try makeDecoratorOverVaultWithoutNameFiles()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+			let metadata = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			#expect(provider.createdFolders.count == 3)
 			#expect(provider.createdFolders.contains("pathToVault/m"))
 			#expect(provider.createdFolders.contains("pathToVault/m/LT"))
@@ -424,7 +437,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameWhoseNameFileExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext6")
-			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), replaceExisting: false)
+			_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/File 6 (Long)"), mode: .createOnly)
 			#expect(provider.createdFolders == [])
 			#expect(provider.createdFiles == [
 				"\(VaultTestFormat.rootDirectory)/LTGFEUKABMKGWWR2EAL6LSHZC7OGDRMN.lng": Data("ciphertext6".utf8),
@@ -435,7 +448,7 @@ extension UnitTests {
 		@Test
 		func uploadFileWithLongNameOverExistingFileWithoutReplaceExistingThrowsItemAlreadyExists() async throws {
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext5")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 4 (Long)"), mode: .createOnly) }
 			#expect(provider.createdFiles["\(VaultTestFormat.rootDirectory)/2QODSHBUSLEFQ6UELQ45EKJ27HTAMZPH.lng"] == nil)
 		}
 

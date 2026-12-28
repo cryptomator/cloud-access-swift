@@ -10,7 +10,7 @@ import Foundation
 
 /// Checks for `CancellationError` and for `URLError.cancelled`, which `URLSession` reports for a cancelled task or an invalidated session. An `NSError` in `NSURLErrorDomain` casts to `URLError`.
 /// The first error of the underlying error chain that is either of them decides.
-func isCancellationError(_ error: Error) -> Bool {
+package func isCancellationError(_ error: Error) -> Bool {
 	for chainedError in underlyingErrorChain(of: error) {
 		if chainedError is CancellationError {
 			return true
@@ -29,6 +29,6 @@ func isCancellationError(_ error: Error) -> Bool {
 
  - Parameter operation: The work that must not stop halfway, e.g., the remote changes of a mutation after its commit point.
  */
-func withoutCancellation<T: Sendable>(_ operation: @escaping @concurrent @Sendable () async throws -> T) async throws -> T {
+package func withoutCancellation<T: Sendable>(_ operation: @escaping @concurrent @Sendable () async throws -> T) async throws -> T {
 	return try await Task { try await operation() }.value
 }

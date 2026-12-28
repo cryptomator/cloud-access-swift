@@ -8,6 +8,7 @@
 					<d:collection />
 				</d:resourcetype>
 				<d:getcontentlength>0</d:getcontentlength>
+				<d:getetag>"v1"</d:getetag>
 			</d:prop>
 			<d:status>HTTP/1.1 200 OK</d:status>
 		</d:propstat>

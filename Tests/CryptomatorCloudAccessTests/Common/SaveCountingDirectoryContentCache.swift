@@ -10,9 +10,10 @@ import Foundation
 import os
 @testable import CryptomatorCloudAccessCore
 
-/// Forwards to a cache, and runs a hook before each save with the number of saves so far, this one included.
+/// Forwards to a cache, and runs a hook before each save with the number of saves so far, this one included. A listing saves each element on its own, so that a test can act between two elements.
 final class SaveCountingDirectoryContentCache: DirectoryContentCache {
 	let cache: DirectoryContentDBCache
+	let maxElementsPerSave = 1
 	private let saves = OSAllocatedUnfairLock(initialState: 0)
 	private let onSave: @Sendable (_ count: Int) -> Void
 
@@ -20,18 +21,18 @@ final class SaveCountingDirectoryContentCache: DirectoryContentCache {
 		return saves.withLock { $0 }
 	}
 
-	init(cache: DirectoryContentDBCache, onSave: @escaping @Sendable (_ count: Int) -> Void) {
+	init(cache: DirectoryContentDBCache, onSave: @escaping @Sendable (_ count: Int) -> Void = { _ in /* Nothing observes the saves. */ }) {
 		self.cache = cache
 		self.onSave = onSave
 	}
 
-	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
+	func save(_ elements: [CloudItemMetadata], in snapshot: DirectoryContentSnapshot, startingAt index: Int64) throws {
 		let count = saves.withLock {
 			$0 += 1
 			return $0
 		}
 		onSave(count)
-		try cache.save(element, in: snapshot, index: index)
+		try cache.save(elements, in: snapshot, startingAt: index)
 	}
 
 	func discard(_ snapshot: DirectoryContentSnapshot) throws {

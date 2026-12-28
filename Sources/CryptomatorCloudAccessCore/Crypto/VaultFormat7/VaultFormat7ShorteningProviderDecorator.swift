@@ -31,7 +31,7 @@ func guessItemTypeByC9SItemName(_ c9sItemName: String) -> CloudItemType {
 /**
  Cloud provider decorator for Cryptomator vaults in vault format 7 (only name shortening).
 
- With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 7, see the name shortening section at the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.5/security/architecture/#name-shortening).
+ With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 7, see the name shortening section at the vault cryptography page on [docs.cryptomator.org](https://docs.cryptomator.org/security/vault/#name-shortening).
 
  It's meaningless to use this shortening decorator without being decorated by an instance of `VaultFormat7ProviderDecorator` or `VaultFormat8ProviderDecorator` (crypto decorator). This shortening decorator explicitly only shortens the fourth path component relative to `vaultPath` if it exceeds the threshold, which is 220 characters unless a vault format 8 configuration gives another.
  */
@@ -95,26 +95,19 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
-			let contentsFilePath = c9sDir.cloudPath.appendingContentsFileComponent()
-			let newC9SContentsFileMetadata = try await withoutCancellation { () -> CloudItemMetadata? in
-				guard try await self.delegate.createFolderUnlessPresent(at: c9sDir.cloudPath) else {
-					return nil
-				}
-				try await self.uploadNameFile(c9sDir)
-				return try await self.delegate.uploadFile(from: localURL, to: contentsFilePath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			// If the mode names a version, a missing `.c9s` means that the file is gone, so it must not be created.
+			if mode.expectedVersion == nil, let contentsFileMetadata = try await uploadContentsFile(from: localURL, toNew: c9sDir, mode: mode, progress: progress, onTaskCreation: onTaskCreation) {
+				return getOriginalFileMetadata(contentsFileMetadata, originalPath: cloudPath)
 			}
-			if let newC9SContentsFileMetadata {
-				return getOriginalFileMetadata(newC9SContentsFileMetadata, originalPath: cloudPath)
-			}
-			let contentsFileMetadata = try await uploadContentsFile(from: localURL, toExisting: c9sDir, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			let contentsFileMetadata = try await uploadContentsFile(from: localURL, toExisting: c9sDir, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 			return getOriginalFileMetadata(contentsFileMetadata, originalPath: cloudPath)
 		} else {
-			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 		}
 	}
 
@@ -131,13 +124,14 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		}
 	}
 
+	/// Deletes the `.c9s` of a shortened name to its end even if the task is cancelled, because a provider that deletes a folder item by item could otherwise leave a `.c9s` without content, which isn't listed but keeps its name taken.
 	@concurrent
 	func deleteFile(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
-			try await restoringNameFile(of: c9sDir) {
-				try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
+			try await withoutCancellation {
+				try await self.deleteC9SFolder(c9sDir)
 			}
 		} else {
 			try await delegate.deleteFile(at: shortened.cloudPath)
@@ -149,9 +143,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if case let .c9sDirectory(c9sDir) = shortened {
-			try await restoringNameFile(of: c9sDir) {
-				try await self.delegate.deleteFolder(at: c9sDir.cloudPath)
-			}
+			try await deleteC9SFolder(c9sDir)
 		} else {
 			try await delegate.deleteFolder(at: shortened.cloudPath)
 		}
@@ -247,14 +239,15 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 	private func getOriginalMetadata(_ shortenedMetadata: CloudItemMetadata) async throws -> CloudItemMetadata {
 		guard shortenedNameCache.isC9SDirectory(shortenedMetadata.cloudPath) else {
 			let originalPath = try await getOriginalPath(shortenedMetadata.cloudPath)
-			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size)
+			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: shortenedMetadata.version)
 		}
 		let c9sItemMetadata = try await fetchC9SItemMetadata(shortenedMetadata.cloudPath)
 		let originalPath = try await getOriginalPath(shortenedMetadata.cloudPath)
 		let originalItemType = guessItemTypeByC9SItemName(c9sItemMetadata.name)
 		let originalLastModifiedDate = originalItemType == .folder ? shortenedMetadata.lastModifiedDate : c9sItemMetadata.lastModifiedDate
 		let originalSize = originalItemType == .folder ? shortenedMetadata.size : c9sItemMetadata.size
-		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: originalLastModifiedDate, size: originalSize)
+		let originalVersion = originalItemType == .file ? c9sItemMetadata.version : nil
+		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: originalLastModifiedDate, size: originalSize, version: originalVersion)
 	}
 
 	private func getOriginalPath(_ shortenedPath: CloudPath) async throws -> CloudPath {
@@ -263,7 +256,7 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 
 	/// Doesn't request anything, so that a download and an upload can still build the metadata to return after their commit point.
 	private func getOriginalFileMetadata(_ contentsFileMetadata: CloudItemMetadata, originalPath: CloudPath) -> CloudItemMetadata {
-		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: .file, lastModifiedDate: contentsFileMetadata.lastModifiedDate, size: contentsFileMetadata.size)
+		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: .file, lastModifiedDate: contentsFileMetadata.lastModifiedDate, size: contentsFileMetadata.size, version: contentsFileMetadata.version)
 	}
 
 	private func downloadNameFile(_ c9sDirPath: CloudPath) async throws -> Data {
@@ -288,23 +281,40 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		throw C9SItemFileMissing()
 	}
 
+	/// Creates the `.c9s` directory of a file and uploads its name file and its contents file. Returns `nil` and uploads nothing if the `.c9s` already exists.
+	private func uploadContentsFile(from localURL: URL, toNew c9sDir: C9SDir, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata? {
+		return try await withoutCancellation {
+			guard try await self.delegate.createFolderUnlessPresent(at: c9sDir.cloudPath) else {
+				return nil
+			}
+			try await self.uploadNameFile(c9sDir)
+			return try await self.delegate.uploadFile(from: localURL, to: c9sDir.cloudPath.appendingContentsFileComponent(), mode: mode, progress: progress, onTaskCreation: onTaskCreation)
+		}
+	}
+
 	/**
-	 Uploads the contents file of a file to its `.c9s` directory that already exists, e.g., to overwrite the file or after a failed upload left the `.c9s`. The only remote change before the contents upload is a missing name file, which just completes the existing `.c9s`. So every step up to the contents upload can be cancelled.
+	 Uploads the contents file of a file to its `.c9s` directory without creating the directory, e.g., to overwrite the file or after a failed upload left the `.c9s`. The only remote change before the contents upload is a missing name file, which just completes the existing `.c9s`. So every step up to the contents upload can be cancelled.
 
 	 A `.c9s` that holds only a name file can also be another client's folder creation, between its name file and its `dir.c9r`. If this upload runs in between, both succeed, and the `.c9s` holds both `contents.c9r` and `dir.c9r`. That needs two clients to pick the same long name for a folder and a file at nearly the same time, so it isn't guarded against.
 
-	 - Throws: `CloudProviderError.itemAlreadyExists` if the `.c9s` is a file, if it holds a folder or a symlink, or if it holds `contents.c9r` and `replaceExisting` is `false`.
+	 - Throws: `CloudProviderError.itemAlreadyExists` if the `.c9s` is a file, if it holds a folder or a symlink, or if it holds `contents.c9r` and `mode` is `.createOnly`. With `.replaceVersion`, also if the `.c9s` is missing or holds no `contents.c9r`, in which case nothing is uploaded, or if `contents.c9r` isn't the given version.
 	 */
-	private func uploadContentsFile(from localURL: URL, toExisting c9sDir: C9SDir, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadContentsFile(from localURL: URL, toExisting c9sDir: C9SDir, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
+		let needsContentsFile = mode.expectedVersion != nil
 		let c9sItemNames: [String]
 		do {
 			c9sItemNames = try await delegate.fetchItemListExhaustively(forFolderAt: c9sDir.cloudPath).items.map(\.name)
 		} catch CloudProviderError.itemTypeMismatch {
 			throw CloudProviderError.itemAlreadyExists
+		} catch CloudProviderError.itemNotFound where needsContentsFile {
+			throw CloudProviderError.itemAlreadyExists
 		}
 		let c9sItemTypes = c9sItemNames.map { guessItemTypeByC9SItemName($0) }
 		if c9sItemTypes.contains(.folder) || c9sItemTypes.contains(.symlink) {
+			throw CloudProviderError.itemAlreadyExists
+		}
+		if needsContentsFile, !c9sItemNames.contains(C9RFileName.contents) {
 			throw CloudProviderError.itemAlreadyExists
 		}
 		try Task.checkCancellation()
@@ -312,12 +322,23 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 			try await uploadNameFile(c9sDir)
 			try Task.checkCancellation()
 		}
-		return try await delegate.uploadFile(from: localURL, to: c9sDir.cloudPath.appendingContentsFileComponent(), replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+		return try await delegate.uploadFile(from: localURL, to: c9sDir.cloudPath.appendingContentsFileComponent(), mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
 	private func createC9SFolderAndUploadNameFile(_ c9sDir: C9SDir) async throws {
 		try await delegate.createFolder(at: c9sDir.cloudPath)
 		try await uploadNameFile(c9sDir)
+	}
+
+	/// Deletes the `.c9s` with its name file last, if the provider deletes the items one by one.
+	private func deleteC9SFolder(_ c9sDir: C9SDir) async throws {
+		try await restoringNameFile(of: c9sDir) {
+			if let delegate = delegate as? ItemwiseFolderDeleting {
+				try await delegate.deleteFolder(at: c9sDir.cloudPath, deletingLast: C9RFileName.name)
+			} else {
+				try await delegate.deleteFolder(at: c9sDir.cloudPath)
+			}
+		}
 	}
 
 	/// Runs a delete or move of a `.c9s` and, if it left leftovers, restores its name file.
@@ -352,6 +373,6 @@ final class VaultFormat7ShorteningProviderDecorator: VaultShorteningDecorator {
 		}
 		try c9sDir.originalName.write(to: localNameFileURL, atomically: true, encoding: .utf8)
 		let nameFileCloudPath = c9sDir.cloudPath.appendingNameFileComponent()
-		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, replaceExisting: true)
+		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, mode: .replace)
 	}
 }

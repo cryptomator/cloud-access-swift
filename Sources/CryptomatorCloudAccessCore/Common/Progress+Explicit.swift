@@ -19,7 +19,7 @@ extension Progress {
 	 - Parameter progress: A fresh progress that the operation writes exclusively from now on, or `nil` if the caller doesn't observe progress. Must be split only once.
 	 - Parameter pendingUnitCounts: The share of each phase, summing up to 999.
 	 */
-	static func phases(of progress: Progress?, _ pendingUnitCounts: Int64...) -> ProgressPhases {
+	package static func phases(of progress: Progress?, _ pendingUnitCounts: Int64...) -> ProgressPhases {
 		guard let progress else {
 			return ProgressPhases(progress: nil, children: [])
 		}
@@ -37,7 +37,7 @@ extension Progress {
 }
 
 /// The explicit children that `Progress.phases(of:_:)` created for the phases of an operation.
-struct ProgressPhases: Sendable {
+package struct ProgressPhases: Sendable {
 	private let progress: Progress?
 	private let children: [Progress]
 
@@ -47,12 +47,12 @@ struct ProgressPhases: Sendable {
 	}
 
 	/// The child of the phase at the given index, or `nil` if the caller doesn't observe progress.
-	subscript(index: Int) -> Progress? {
+	package subscript(index: Int) -> Progress? {
 		return progress == nil ? nil : children[index]
 	}
 
 	/// Completes all phases and the reserved final unit. Must only be called when the operation is about to return successfully.
-	func completeTransfer() {
+	package func completeTransfer() {
 		guard let progress else {
 			return
 		}

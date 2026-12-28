@@ -24,6 +24,9 @@ struct S3Endpoint: Sendable {
 	private let basePath: String
 	let isVirtualHosted: Bool
 	let bucket: String
+	/// Whether the credential's host is an endpoint that is known to honor `If-Match` when it stores an object. A server that ignores the header would overwrite a version that another writer saved meanwhile.
+	let supportsConditionalWrites: Bool
+	private let isOVHcloud: Bool
 
 	/// - Throws: `URLError(.badURL)` if the credential's URL isn't an absolute HTTP or HTTPS URL with a host.
 	init(credential: S3Credential) throws {
@@ -48,12 +51,46 @@ struct S3Endpoint: Sendable {
 		}.joined(separator: "/")
 		self.bucket = credential.bucket
 		self.isVirtualHosted = credential.forcePathStyle != true && S3Endpoint.isVirtualHostedStyleCompliant(bucket: credential.bucket) && credential.bucket.allSatisfy(S3Endpoint.hostLabelCharacters.contains) && !S3Endpoint.isIPAddress(host)
+		self.supportsConditionalWrites = S3Endpoint.isConditionalWriteHost(host.lowercased())
+		self.isOVHcloud = S3Endpoint.isOVHcloudHost(host.lowercased())
+	}
+
+	/// Returns the value of an `If-Match` header that names the listed ETag. OVHcloud documents that it takes the ETag only without its quotes. Every other service takes it as listed, and Cloudflare R2 documents that it requires the quotes.
+	func ifMatchValue(for eTag: String) -> String {
+		guard isOVHcloud else {
+			return eTag
+		}
+		return eTag.removingUTF8Prefix("\"")?.removingUTF8Suffix("\"") ?? eTag
 	}
 
 	/// Whether the host is an IPv6 address in brackets or a string that URLSession connects to as an IPv4 address. `inet_aton` covers the short, hex and octal forms such as `127.1`, and `inet_pton` covers dotted quads with a zero-padded `08` or `09`, which `inet_aton` reads as invalid octal.
 	private static func isIPAddress(_ host: String) -> Bool {
 		var address = in_addr()
 		return host.hasPrefix("[") || inet_aton(host, &address) == 1 || inet_pton(AF_INET, host, &address) == 1
+	}
+
+	/// Whether the lowercased host is an endpoint of AWS, Cloudflare R2, Scaleway or OVHcloud whose documentation describes conditional writes. For AWS, these are the hosts that `relocatedURL(_:toRegion:)` moves.
+	private static func isConditionalWriteHost(_ host: String) -> Bool {
+		return ordinaryAWSHost(host) != nil
+			// The first label must be an account ID (32 hex digits). Otherwise, a host with a bucket in front of the account would match, with the account read as the jurisdiction.
+			|| host.wholeMatch(of: /[0-9a-f]{32}\.(?:[a-z0-9-]+\.)?r2\.cloudflarestorage\.com/) != nil
+			|| host.wholeMatch(of: /s3\.[a-z0-9-]+\.scw\.cloud/) != nil
+			|| isOVHcloudHost(host)
+	}
+
+	private static func isOVHcloudHost(_ host: String) -> Bool {
+		return host.wholeMatch(of: /s3\.[a-z0-9-]+\.io\.cloud\.ovh\.net/) != nil
+	}
+
+	/// Returns what precedes and what follows the region in a lowercased ordinary AWS S3 host (see `relocatedURL(_:toRegion:)`), or `nil` for any other host.
+	private static func ordinaryAWSHost(_ host: String) -> (prefix: String, suffix: String)? {
+		if host == "s3.amazonaws.com" {
+			return ("s3.", ".amazonaws.com")
+		}
+		guard let match = host.wholeMatch(of: /(s3\.(?:dualstack\.)?)([a-z0-9-]+)(\.amazonaws\.com(?:\.cn)?)/), match.output.2 != "dualstack", S3Signer.isValidRegion(String(match.output.2)) else {
+			return nil
+		}
+		return (String(match.output.1), String(match.output.3))
 	}
 
 	static func isVirtualHostedStyleCompliant(bucket: String) -> Bool {
@@ -69,16 +106,10 @@ struct S3Endpoint: Sendable {
 	 - Returns: `nil` for any other host, e.g., a FIPS, accelerate, legacy `s3-<region>` or PrivateLink host, whose routing is deliberate, and for a region that isn't valid.
 	 */
 	static func relocatedURL(_ url: URL, toRegion region: String) -> URL? {
-		guard S3Signer.isValidRegion(region), var components = URLComponents(url: url, resolvingAgainstBaseURL: false), let host = components.encodedHost?.lowercased() else {
+		guard S3Signer.isValidRegion(region), var components = URLComponents(url: url, resolvingAgainstBaseURL: false), let host = (components.encodedHost?.lowercased()).flatMap(ordinaryAWSHost) else {
 			return nil
 		}
-		if host == "s3.amazonaws.com" {
-			components.encodedHost = "s3.\(region).amazonaws.com"
-		} else if let match = host.wholeMatch(of: /s3\.(dualstack\.)?([a-z0-9-]+)\.(amazonaws\.com(?:\.cn)?)/), match.output.2 != "dualstack", S3Signer.isValidRegion(String(match.output.2)) {
-			components.encodedHost = "s3.\(match.output.1 ?? "")\(region).\(match.output.3)"
-		} else {
-			return nil
-		}
+		components.encodedHost = "\(host.prefix)\(region)\(host.suffix)"
 		return components.url
 	}
 

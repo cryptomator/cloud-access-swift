@@ -18,7 +18,7 @@ private func isLeftOutOfListing(_ error: Error) -> Bool {
 /**
  Cloud provider decorator for Cryptomator vaults in vault format 6 (only name shortening).
 
- With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 6, see the name shortening section at the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.4/security/architecture/#name-shortening).
+ With this decorator, it is expected that the cloud provider methods are being called with ciphertext paths. It transparently deflates/inflates filenames according to vault format 6, see the name shortening section at the [security architecture page of the 1.4 documentation](https://github.com/cryptomator/docs/blob/1.4.17/docs/security/architecture.md#name-shortening).
 
  It's meaningless to use this shortening decorator without being decorated by an instance of `VaultFormat6ProviderDecorator` (crypto decorator). This shortening decorator explicitly only shortens the fourth path component relative to `vaultPath`.
  */
@@ -79,16 +79,16 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 	}
 
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let shortened = shortenedNameCache.getShortenedPath(cloudPath)
 		if shortened.pointsToLNG {
 			try await uploadNameFile(shortened.cloudPath.lastPathComponent, originalName: cloudPath.lastPathComponent)
-			let shortenedMetadata = try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			let shortenedMetadata = try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 			return getOriginalMetadata(shortenedMetadata, originalPath: cloudPath)
 		} else {
-			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
+			return try await delegate.uploadFile(from: localURL, to: shortened.cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
 		}
 	}
 
@@ -174,7 +174,7 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		do {
 			try await delegate.moveFile(from: shortenedMetadata.cloudPath, to: originalPath)
 		} catch let error as CloudProviderError where [.itemNotFound, .itemAlreadyExists].contains(error) {
-			// Another listing or client may have moved the item after this page was listed, which a provider that checks the target first reports as `itemAlreadyExists`. The item at the original name is the one that the vault addresses under that name, so it is returned even if the listed name still exists. It is returned only if it reports the original name byte for byte, because the crypto decorator decrypts the reported name. A stale cached ID can report another item's name there, and cryptolib's Base32 decoder rejects a canonically equivalent spelling. Either entry would take the original's place in the page's duplicate filter. The check covers only the name, not that the item still occupies the original path.
+			// Another listing or client may have moved the item after this page was listed, which a provider that checks the target first reports as `itemAlreadyExists`. The item at the original name is the one that the vault addresses under that name, so it is returned even if the listed name still exists. It is returned only if it reports the original name byte for byte, because the crypto decorator decrypts the reported name. A provider can report another name there (see `reportsName(of:)`), and cryptolib's Base32 decoder rejects a canonically equivalent spelling. Such an entry would take the original's place in the page's duplicate filter. The check covers only the name, so it doesn't notice if another client moves the item right after the lookup.
 			try Task.checkCancellation()
 			let metadata: CloudItemMetadata
 			do {
@@ -195,7 +195,8 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		} catch let error where !(error is CancellationError) && error as? CloudProviderError != .noInternetConnection {
 			throw LegacyNameNotMoved()
 		}
-		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+		// The listed version may be outdated, because some providers change a file's version when it is moved.
+		return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: nil, isAlias: shortenedMetadata.isAlias)
 	}
 
 	/**
@@ -230,9 +231,9 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 	private func getOriginalMetadata(_ shortenedMetadata: CloudItemMetadata, originalPath: CloudPath) -> CloudItemMetadata {
 		if shortenedNameCache.needsShortening(originalPath) {
 			let originalItemType = parseVaultFormat6CiphertextName(originalPath.lastPathComponent).itemType
-			return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+			return CloudItemMetadata(name: originalPath.lastPathComponent, cloudPath: originalPath, itemType: originalItemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: shortenedMetadata.version, isAlias: shortenedMetadata.isAlias)
 		} else {
-			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, isAlias: shortenedMetadata.isAlias)
+			return CloudItemMetadata(name: shortenedMetadata.name, cloudPath: originalPath, itemType: shortenedMetadata.itemType, lastModifiedDate: shortenedMetadata.lastModifiedDate, size: shortenedMetadata.size, version: shortenedMetadata.version, isAlias: shortenedMetadata.isAlias)
 		}
 	}
 
@@ -263,6 +264,6 @@ final class VaultFormat6ShorteningProviderDecorator: VaultShorteningDecorator {
 		try await delegate.createFolderIfMissing(at: mPath)
 		try await delegate.createFolderIfMissing(at: lvl1Path)
 		try await delegate.createFolderIfMissing(at: lvl2Path)
-		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, replaceExisting: true)
+		_ = try await delegate.uploadFile(from: localNameFileURL, to: nameFileCloudPath, mode: .replace)
 	}
 }

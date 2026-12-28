@@ -11,17 +11,23 @@ import Foundation
 /// A file or folder. Only a response that Dropbox declares as `Metadata` tags it, e.g., an entry of a listing. An upload or a download returns a file without a tag.
 struct DropboxMetadata: Decodable, Sendable {
 	let tag: String?
+	/// Names the item wherever it is moved. A route takes it in place of a path.
+	let id: String?
 	let name: String
 	let size: Int64?
 	let serverModified: String?
+	/// The revision of a file.
+	let rev: String?
 	/// The hash of a file's content, as `DropboxContentHash` computes it.
 	let contentHash: String?
 
 	private enum CodingKeys: String, CodingKey {
 		case tag = ".tag"
+		case id
 		case name
 		case size
 		case serverModified = "server_modified"
+		case rev
 		case contentHash = "content_hash"
 	}
 

@@ -59,4 +59,9 @@ extension CloudItemList {
 	func replacingItems(_ items: [CloudItemMetadata]) -> CloudItemList {
 		return CloudItemList(items: items, nextPageToken: nextPageToken, hasItemLookupFailures: hasItemLookupFailures)
 	}
+
+	/// Returns this page with the prefix in front of its page token, if it has one.
+	func prefixingPageToken(with prefix: String) -> CloudItemList {
+		return CloudItemList(items: items, nextPageToken: nextPageToken.map { prefix + $0 }, hasItemLookupFailures: hasItemLookupFailures)
+	}
 }

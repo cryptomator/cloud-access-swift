@@ -119,7 +119,6 @@ extension UnitTests {
 			#expect(receipt.dirId == Data("dir1-id".utf8))
 			#expect(receipt.targetAncestors.isEmpty)
 			#expect(provider.files[targetDirFile] == Data("dir1-id".utf8))
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == Data("dir1-id".utf8))
 		}
 
 		/// `Directory 3 (Long)` has a shortened name, and so has the target, whose parent `Directory 1` lies in the root.
@@ -242,14 +241,40 @@ extension UnitTests {
 			await #expect(throws: CryptorMockError.notMocked) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory"), to: CloudPath("/Directory 1")) }
 		}
 
-		/// A stale cached dir ID of the source doesn't reach the target, which gets the one its dir file holds.
+		/// Both spellings of the folder encrypt to the same name, although they aren't equal as a `String`.
 		@Test(arguments: VaultTestFormat.allCases)
-		func hookedMoveCachesDirIdReadFromSource(format: VaultTestFormat) async throws {
+		func moveFolderIntoItselfUnderReorderedCombiningMarksThrowsInvalidPath(format: VaultTestFormat) async throws {
+			let fixture = try format.makeCommittingFixture()
+			await #expect(throws: CloudProviderError.invalidPath) { try await fixture.decorator.moveFolder(from: CloudPath("/a\u{305}\u{F73}"), to: CloudPath("/a\u{F73}\u{305}/b")) }
+		}
+
+		/// The dir IDs cached for both paths can be stale, so the next use of the target reads its dir file.
+		@Test(arguments: VaultTestFormat.allCases)
+		func hookedMoveDropsCachedDirIds(format: VaultTestFormat) async throws {
 			let fixture = try format.makeCommittingFixture()
 			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("stale-id".utf8))
+			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 2"), dirId: Data("stale-id".utf8))
 			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"), onCommit: ReceiptRecorder().onCommit)
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == Data("dir1-id".utf8))
+			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
+		}
+
+		/// Another device replaced `Directory 1` with a folder that also holds a `Directory 2`, which the person hasn't seen yet.
+		@Test(arguments: VaultTestFormat.allCases)
+		func hookedMoveOutOfReplacedFolderChangesNothing(format: VaultTestFormat) async throws {
+			let provider = format.makeNestedProvider(references: ["\(VaultTestFormat.directory1)/dir2": "dir2-id", "\(VaultTestFormat.directory3)/dir2": "dir4-id"])
+			let fixture = try format.makeCommittingFixture(provider: provider)
+			_ = try await fixture.decorator.fetchItemMetadata(at: CloudPath("/Directory 1/Directory 2"))
+			let dirFilePath = CloudPath(format.dirFilePath("dir1", in: root))
+			try await provider.deleteFile(at: dirFilePath)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir3-id"), to: dirFilePath, mode: .createOnly)
+			_ = try await fixture.decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let recorder = ReceiptRecorder()
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1/Directory 2"), to: CloudPath("/Directory 2"), onCommit: recorder.onCommit) }
+
+			#expect(recorder.recorded.isEmpty)
+			#expect(provider.moved.isEmpty)
 		}
 
 		/// `Directory 3 (Long)` is a folder whose `.c9s` holds `dir.c9r`, and a file move of it would copy that reference.
@@ -271,7 +296,7 @@ extension UnitTests {
 			let fixture = try VaultTestFormat.vf7.makeCommittingFixture()
 			let dirFile = CloudPath(directory3DirFile(format: .vf7))
 			try await fixture.provider.deleteFile(at: dirFile)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: Data(count: vaultDirFileMaxLength + 1)), to: dirFile, replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: Data(count: vaultDirFileMaxLength + 1)), to: dirFile, mode: .createOnly)
 			await #expect(throws: CloudProviderError.itemTypeMismatch) { try await fixture.decorator.moveFile(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/File 6 (Long)")) }
 			#expect(fixture.provider.moved.isEmpty)
 		}
@@ -346,7 +371,7 @@ extension UnitTests {
 				try await fixture.provider.deleteFile(at: nameFilePath)
 				switch nameFile {
 				case let .content(data):
-					_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: data), to: nameFilePath, replaceExisting: false)
+					_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, data: data), to: nameFilePath, mode: .createOnly)
 				case .missing:
 					break
 				case .folder:
@@ -368,8 +393,8 @@ extension UnitTests {
 			let c9sName = shortenedNameHash(of: shortName, encoding: .base64url) + ".c9s"
 			let target = rootDigest + [c9sName]
 			try await fixture.provider.createFolder(at: CloudPath(format.physicalPath(target)))
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir1-id"), to: CloudPath(format.dirFilePath(ofReference: target)), replaceExisting: false)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: shortName), to: CloudPath("\(format.physicalPath(target))/name.c9s"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "dir1-id"), to: CloudPath(format.dirFilePath(ofReference: target)), mode: .createOnly)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: shortName), to: CloudPath("\(format.physicalPath(target))/name.c9s"), mode: .createOnly)
 			let receipt = try VaultMoveReceipt(layout: .c9r, vaultBinding: String(repeating: "Z", count: 32), sourceReference: rootDigest + ["dir1.c9r"], targetReference: target, dirId: Data("dir1-id".utf8), targetAncestors: [])
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 			#expect(fixture.provider.deleted.isEmpty)
@@ -418,7 +443,7 @@ extension UnitTests {
 			let format = VaultTestFormat.vf7
 			let (fixture, receipt) = try await moveWithReceipt(format: format, from: source, to: "/Directory 2")
 			let container = format.physicalPath(receipt.sourceReference)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/\(item)"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/\(item)"), mode: .createOnly)
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .resolved)
 			#expect(fixture.provider.files["\(container)/dir.c9r"] == nil)
 			#expect(fixture.provider.files["\(container)/\(item)"] != nil)
@@ -431,7 +456,7 @@ extension UnitTests {
 			let format = VaultTestFormat.vf7
 			let (fixture, receipt) = try await moveWithReceipt(format: format, from: "/Directory 3 (Long)", to: "/Directory 2", maxPageSize: 1)
 			let container = format.physicalPath(receipt.sourceReference)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/symlink.c9r"), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "ciphertext1"), to: CloudPath("\(container)/symlink.c9r"), mode: .createOnly)
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .resolved)
 			#expect(fixture.provider.files["\(container)/dir.c9r"] == nil)
 			#expect(fixture.provider.files["\(container)/name.c9s"] != nil)
@@ -572,7 +597,7 @@ extension UnitTests {
 			let (fixture, receipt) = try await moveWithReceipt(format: format, to: target)
 			let nameFilePath = nameFilePath(of: receipt.targetAncestors.last?.reference ?? receipt.targetReference, format: format)
 			try await fixture.provider.deleteFile(at: nameFilePath)
-			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "other"), to: nameFilePath, replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "other"), to: nameFilePath, mode: .createOnly)
 			let deletedBefore = fixture.provider.deleted
 			#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
 			#expect(fixture.provider.deleted == deletedBefore)
@@ -585,7 +610,7 @@ extension UnitTests {
 			for sourceDirId in ["dir1-id", nil, "other-id"] as [String?] where sourceDirId == "dir1-id" || target == "/Directory 4 (Long)" {
 				let (fixture, receipt) = try await moveWithReceipt(format: format, to: target, maxPageSize: 1)
 				let c9sPath = format.physicalPath(receipt.targetAncestors.last?.reference ?? receipt.targetReference)
-				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), replaceExisting: false)
+				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: "item"), to: CloudPath("\(c9sPath)/\(itemFile)"), mode: .createOnly)
 				try await rewriteDirFile(of: receipt.sourceReference, to: sourceDirId, in: fixture, format: format)
 				let deletedBefore = fixture.provider.deleted
 				#expect(try await fixture.decorator.cleanupMoveSource(receipt) == .unresolved)
@@ -610,19 +635,6 @@ extension UnitTests {
 			#expect(result == .resolved)
 			released.fulfill()
 			try await cancellingValue(of: creation)
-			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1/Directory 4 (Long)")) == nil)
-		}
-
-		/// A move into the leftover whose cleanup resolves right before the move's first change caches no path below the leftover.
-		@Test(arguments: VaultTestFormat.allCases)
-		func moveIntoLeftoverRacingCleanupCachesNothing(format: VaultTestFormat) async throws {
-			let (fixture, receipt) = try await moveWithReceipt(format: format)
-			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("dir1-id".utf8))
-			let decorator = fixture.decorator
-			try await decorator.moveFolder(from: CloudPath("/Directory 3 (Long)"), to: CloudPath("/Directory 1/Directory 4 (Long)")) { _ in
-				let result = try await decorator.cleanupMoveSource(receipt)
-				#expect(result == .resolved)
-			}
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1/Directory 4 (Long)")) == nil)
 		}
 
@@ -669,7 +681,7 @@ extension UnitTests {
 			let dirFile = CloudPath(format.dirFilePath(ofReference: reference))
 			try await fixture.provider.deleteFile(at: dirFile)
 			if let dirId {
-				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: dirId), to: dirFile, replaceExisting: false)
+				_ = try await fixture.provider.uploadFile(from: makeLocalFile(in: tmpDirURL, content: dirId), to: dirFile, mode: .createOnly)
 			}
 		}
 

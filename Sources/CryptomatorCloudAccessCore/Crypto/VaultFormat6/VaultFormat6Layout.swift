@@ -24,7 +24,7 @@ func parseVaultFormat6CiphertextName(_ ciphertextName: String) -> (baseName: Str
 }
 
 /**
- The ciphertext layout of vault format 6, see the security architecture page on [docs.cryptomator.org](https://docs.cryptomator.org/en/1.4/security/architecture/): Base32 names, and a folder's dir ID in a dir file named like the folder with a `0` prefix.
+ The ciphertext layout of vault format 6, see the [security architecture page of the 1.4 documentation](https://github.com/cryptomator/docs/blob/1.4.17/docs/security/architecture.md): Base32 names, and a folder's dir ID in a dir file named like the folder with a `0` prefix.
 
  A folder delete lists the directories below the shortening decorator and reads a `.lng` name file only to tell whether the item is a dir file. A dir file whose name file can't be read therefore fails its item and keeps its parent. A listing through the shortening decorator would leave it out, which would orphan its directory. A legacy `.lng` dir file is followed where it lies, without moving it to its original name. A dir file that a download reaches through an alias fails its item.
  */
@@ -110,7 +110,7 @@ struct VaultFormat6Layout: VaultLayout {
 	}
 
 	func createReference(at referencePath: CloudPath, dirIdFileURL: URL, in decorator: VaultFormat6ProviderDecorator) async throws {
-		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath, replaceExisting: false)
+		_ = try await decorator.delegate.uploadFile(from: dirIdFileURL, to: referencePath, mode: .createOnly)
 	}
 
 	func didCreateDirectory(at dirPath: CloudPath, preparedFileURL: URL, in decorator: VaultFormat6ProviderDecorator) async throws {}

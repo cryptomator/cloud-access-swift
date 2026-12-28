@@ -168,7 +168,7 @@ extension UnitTests {
 			]
 
 			let metadata = try await cancellingValue(of: Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: probe.onTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: probe.onTaskCreation())
 			})
 
 			probe.expectAwaited()
@@ -203,7 +203,7 @@ extension UnitTests {
 			]
 
 			await expectCancelledBeforeResume {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 		}
 
@@ -218,6 +218,31 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
 			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+		}
+
+		/// A background download that iOS resumed after an interruption ends with a 206. If the object was replaced meanwhile and the server ignores `If-Range`, the file holds bytes of both versions, and the 206 carries the new object's ETag.
+		@Test(arguments: [
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: "\"v1\"", succeeds: true),
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: "\"v2\"", succeeds: false),
+			ResumedDownloadCase(statusCode: 206, listedETag: "&quot;v1&quot;", eTag: nil, succeeds: false),
+			ResumedDownloadCase(statusCode: 206, listedETag: nil, eTag: nil, succeeds: false),
+			ResumedDownloadCase(statusCode: 200, listedETag: "&quot;v1&quot;", eTag: "\"v2\"", succeeds: true)
+		])
+		func resumedDownloadIsCheckedAgainstListedETag(_ testCase: ResumedDownloadCase) async throws {
+			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "file.txt", body: S3MockResponse.listBucketResult(keys: ["file.txt"], eTag: testCase.listedETag)),
+				URLProtocolMock.handler(statusCode: testCase.statusCode, body: "content", headerFields: testCase.eTag.map { ["ETag": $0] })
+			]
+
+			if testCase.succeeds {
+				_ = try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil)
+			} else {
+				await #expect(throws: URLError(.badServerResponse)) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
+			}
+
+			#expect(FileManager.default.fileExists(atPath: localURL.path) == testCase.succeeds)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		/// The upload committed with its PUT, so a cancellation afterwards must not cut short the retries of the metadata request.
@@ -236,11 +261,348 @@ extension UnitTests {
 			]
 
 			let uploadTask = canceller.start {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			}
 			let metadata = try await cancellingValue(of: uploadTask)
 
 			#expect(CloudPath("/file.txt") == metadata.cloudPath)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Versions
+
+		@Test
+		func lookupAndListingReportETagOfFileAsVersion() async throws {
+			let provider = try makeVersioningProvider()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"], eTag: "&quot;v1&quot;"),
+				S3CloudProviderTests.listing(of: "f/", keys: ["f/", "f/file.txt"], commonPrefixes: ["f/sub/"], eTag: "&quot;v1&quot;"),
+				S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"])
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/f/file.txt"))
+			let itemList = try await provider.fetchItemList(forFolderAt: CloudPath("/f"), withPageToken: nil)
+			let metadataWithoutETag = try await provider.fetchItemMetadata(at: CloudPath("/f/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("\"v1\""))
+			#expect(itemList.items.map(\.name) == ["file.txt", "sub"])
+			#expect(itemList.items.map(\.version) == [CloudItemVersion("\"v1\""), nil])
+			#expect(metadataWithoutETag.version == nil)
+		}
+
+		/// The version comes from the lookup before the download, so it is never newer than the content.
+		@Test
+		func downloadReportsVersionOfPrecedingLookup() async throws {
+			let provider = try makeVersioningProvider()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"], eTag: "&quot;v1&quot;"),
+				URLProtocolMock.handler(body: "content", headerFields: ["ETag": "\"v2\""])
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("\"v1\""))
+		}
+
+		@Test
+		func fileOnHostWithoutKnownConditionalWritesHasNoVersion() async throws {
+			let listing = S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"], eTag: "&quot;v1&quot;")
+			URLProtocolMock.requestHandler = [
+				listing,
+				S3CloudProviderTests.listing(of: "", keys: ["file.txt"], eTag: "&quot;v1&quot;"),
+				listing,
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+			let itemList = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let downloadedMetadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(itemList.items.map(\.version) == [nil])
+			#expect(downloadedMetadata.version == nil)
+		}
+
+		// MARK: - Uploads of a Version
+
+		@Test(arguments: [false, true], S3CloudProviderTests.uploadModes)
+		func onlyStoringRequestOfVersionIsConditional(isMultipart: Bool, mode: CloudUploadMode) async throws {
+			let provider = try makeVersioningProvider(isMultipart: isMultipart)
+			let requests = RequestRecorder()
+			let transfer = isMultipart ? S3CloudProviderTests.partUploads(requests) + [S3CloudProviderTests.completeMultipartUpload(requests)] : [URLProtocolMock.handler(onRequest: requests.record)]
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.uploadLookup(for: mode, onRequest: requests.record)] + transfer + [S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"], onRequest: requests.record)]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+
+			let isConditional = mode.expectedVersion != nil
+			#expect(requests.requests.map(\.httpMethod) == ["GET"] + (isMultipart ? ["POST", "PUT", "PUT", "PUT", "POST"] : ["PUT"]) + ["GET"])
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "If-Match") } == Array(repeating: nil, count: isMultipart ? 5 : 1) + [isConditional ? "\"v1\"" : nil, nil])
+			#expect(requests.requests.allSatisfy { $0.value(forHTTPHeaderField: "If-None-Match") == nil })
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// OVHcloud documents that it takes the ETag without the quotes with which it lists it.
+		@Test(arguments: [false, true])
+		func ovhcloudGetsConditionWithoutQuotes(isMultipart: Bool) async throws {
+			let credential = try S3Credential(accessKey: "access", secretKey: "secret", url: #require(URL(string: "https://s3.gra.io.cloud.ovh.net")), bucket: "exampleBucket", region: "gra", identifier: UUID().uuidString)
+			let provider = try S3CloudProvider(client: .mocked(credential: credential), maxPageSize: .max, multipartUploadThreshold: isMultipart ? 9 : S3Client.maxPartSize, minPartSize: 4)
+			let requests = RequestRecorder()
+			let transfer = isMultipart ? S3CloudProviderTests.partUploads() + [S3CloudProviderTests.completeMultipartUpload(requests)] : [URLProtocolMock.handler(onRequest: requests.record)]
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.uploadLookup(for: S3CloudProviderTests.versionMode)] + transfer + [S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"])]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil)
+
+			#expect(requests.requests.map { $0.value(forHTTPHeaderField: "If-Match") } == ["v1"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test(arguments: S3CloudProviderTests.uploadModes)
+		func metadataOfUploadHasNoVersion(mode: CloudUploadMode) async throws {
+			let provider = try makeVersioningProvider()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.uploadLookup(for: mode),
+				URLProtocolMock.handler(),
+				S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"], size: 12, eTag: "&quot;v2&quot;")
+			]
+
+			let metadata = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "file content"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.size == 12)
+			#expect(metadata.version == nil)
+		}
+
+		@Test
+		func uploadOfVersionThatLookupDoesNotFindIsRefusedWithoutTransfer() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let upload: @Sendable (CloudProvider) async throws -> Void = { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/f/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) }
+			let cases = [
+				MutationGuardCase(name: "other version", responses: [S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"], eTag: "&quot;v2&quot;")], expected: .itemAlreadyExists, operation: upload),
+				MutationGuardCase(name: "no ETag", responses: [S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"])], expected: .itemAlreadyExists, operation: upload),
+				MutationGuardCase(name: "folder", responses: [S3CloudProviderTests.listing(of: "f/file.txt", commonPrefixes: ["f/file.txt/"])], expected: .itemAlreadyExists, operation: upload),
+				MutationGuardCase(name: "missing file", responses: [S3CloudProviderTests.listing(of: "f/file.txt")], expected: .itemAlreadyExists, operation: upload)
+			]
+			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try S3CloudProvider(client: .mocked(credential: .versioningStub), maxPageSize: .max) }
+		}
+
+		@Test
+		func uploadOfVersionOnHostWithoutKnownConditionalWritesThrowsWithoutRequest() async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let missingURL = tmpDirURL.appending(component: "missing.txt", directoryHint: .notDirectory)
+			let cases = [
+				MutationGuardCase(name: "existing local file", responses: [], expected: .itemAlreadyExists) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) },
+				MutationGuardCase(name: "missing local file", responses: [], expected: .itemNotFound) { _ = try await $0.uploadFile(from: missingURL, to: CloudPath("/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) },
+				MutationGuardCase(name: "invalid path", responses: [], expected: .invalidPath) { _ = try await $0.uploadFile(from: localURL, to: CloudPath("file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) }
+			]
+			try await MutationGuardCases.expectErrorsConsumingAllResponses(cases) { try S3CloudProvider(client: .mocked(), maxPageSize: .max) }
+		}
+
+		/// A completion can also be refused in a 200, because S3 sends the status before it finished. After a 5xx, `NoSuchUpload` means that an attempt was applied, or that it was refused and R2 aborted the upload. The abort then meets the same answer, which must not replace the refusal.
+		@Test
+		func refusedUploadOfVersionThrowsItemAlreadyExists() async throws {
+			let codes = [(412, "PreconditionFailed"), (409, "ConditionalRequestConflict"), (404, "NoSuchKey")]
+			let refusals = codes.map { (name: $0.1, response: S3CloudProviderTests.error(statusCode: $0.0, code: $0.1)) } + [404, 409, 412].map { (name: "\($0) without a body", response: URLProtocolMock.handler(statusCode: $0)) }
+			let abort = URLProtocolMock.handler(statusCode: 204)
+			let serverError = URLProtocolMock.handler(statusCode: 503)
+			let noSuchUpload = S3CloudProviderTests.error(statusCode: 404, code: "NoSuchUpload")
+			let parts = S3CloudProviderTests.partUploads()
+			let cases = refusals.map { RefusalCase(name: "PUT: \($0.name)", isMultipart: false, responses: [$0.response]) }
+				+ refusals.map { RefusalCase(name: "completion: \($0.name)", isMultipart: true, responses: parts + [$0.response, abort]) }
+				+ [
+					RefusalCase(name: "completion: refused in a 200", isMultipart: true, responses: parts + [S3CloudProviderTests.error(statusCode: 200, code: "PreconditionFailed"), abort]),
+					RefusalCase(name: "completion: outdated after a server error", isMultipart: true, responses: parts + [serverError, S3CloudProviderTests.error(statusCode: 412, code: "PreconditionFailed"), abort]),
+					RefusalCase(name: "completion: no upload after a server error", isMultipart: true, responses: parts + [serverError, noSuchUpload, noSuchUpload]),
+					RefusalCase(name: "completion: refused before the abort finds no upload", isMultipart: true, responses: parts + [S3CloudProviderTests.error(statusCode: 412, code: "PreconditionFailed"), noSuchUpload]),
+					RefusalCase(name: "part: no upload", isMultipart: true, responses: [S3CloudProviderTests.initiateMultipartUpload(), noSuchUpload, noSuchUpload])
+				]
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
+			for testCase in cases {
+				let provider = try makeVersioningProvider(isMultipart: testCase.isMultipart)
+				URLProtocolMock.requestHandler = [S3CloudProviderTests.uploadLookup(for: S3CloudProviderTests.versionMode)] + testCase.responses
+
+				await #expect(throws: CloudProviderError.itemAlreadyExists, "\(testCase.name)") { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(testCase.name)")
+			}
+		}
+
+		@Test(arguments: [CloudUploadMode.createOnly, .replace])
+		func errorsOfUploadWithoutVersionAreNoRefusals(mode: CloudUploadMode) async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789")
+			let noSuchUpload = S3CloudProviderTests.error(statusCode: 404, code: "NoSuchUpload")
+			let putProvider = try makeVersioningProvider()
+			let multipartProvider = try makeVersioningProvider(isMultipart: true)
+
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.uploadLookup(for: mode), URLProtocolMock.handler(statusCode: 412)]
+			await #expect(throws: S3Error(statusCode: 412)) { try await putProvider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil) }
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.uploadLookup(for: mode)] + S3CloudProviderTests.partUploads() + [URLProtocolMock.handler(statusCode: 503), noSuchUpload, noSuchUpload]
+			await #expect(throws: S3Error(statusCode: 404, code: "NoSuchUpload")) { try await multipartProvider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil) }
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The upload isn't repeated after the 503, so its only response is consumed.
+		@Test
+		func otherErrorsOfUploadOfVersionAreNoRefusals() async throws {
+			let provider = try makeVersioningProvider()
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let lookup = S3CloudProviderTests.uploadLookup(for: S3CloudProviderTests.versionMode)
+			let noSuchBucket = S3CloudProviderTests.error(statusCode: 404, code: "NoSuchBucket")
+			let cases = [
+				(responses: [noSuchBucket], error: S3Error(statusCode: 404, code: "NoSuchBucket")),
+				(responses: [lookup, noSuchBucket], error: S3Error(statusCode: 404, code: "NoSuchBucket")),
+				(responses: [lookup, URLProtocolMock.handler(statusCode: 503)], error: S3Error(statusCode: 503))
+			]
+			for (responses, error) in cases {
+				URLProtocolMock.requestHandler = responses
+
+				await #expect(throws: error) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil) }
+				#expect(URLProtocolMock.requestHandler.isEmpty, "\(error)")
+			}
+		}
+
+		// MARK: - Folders Deleted During Uploads
+
+		/// S3 accepts a file in a folder that was deleted during the upload, so the keys of the folder before and after the transfer have to show it. The uploaded object is deleted, once and without a retry, only if the listing shows nothing else and still names the ETag of the transfer, because the upload can have replaced another client's file, and another client can have replaced the upload. A failed deletion isn't thrown, so the last response shows whether the upload sent one more request.
+		@Test(arguments: [false, true])
+		func uploadChecksItsFolderAfterTransfer(isMultipart: Bool) async throws {
+			let deleted = URLProtocolMock.handler(statusCode: 204)
+			let gone = CloudProviderError.parentFolderDoesNotExist
+			let cases = [
+				FolderCheckCase(name: "marker stays", before: .keys(["f/"]), after: .keys(["f/", "f/file.txt"]), expectedError: nil),
+				FolderCheckCase(name: "marker is gone, only the upload is left", before: .keys(["f/"]), after: .keys(["f/file.txt"]), deletion: deleted, expectedError: gone),
+				FolderCheckCase(name: "marker is gone, another key is left", before: .keys(["f/", "f/a"]), after: .keys(["f/a", "f/file.txt"]), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, the listing shows only another key", before: .keys(["f/", "f/a"]), after: .keys(["f/a", "f/b"], hasNextPage: true), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, a further page", before: .keys(["f/"]), after: .keys(["f/file.txt"], hasNextPage: true), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, another client replaced the upload", before: .keys(["f/"]), after: .keys(["f/file.txt"], eTag: "&quot;newer&quot;"), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, the object has no ETag", before: .keys(["f/"]), after: .keys(["f/file.txt"], eTag: nil), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, the transfer named no ETag", before: .keys(["f/"]), transferETag: nil, after: .keys(["f/file.txt"]), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, neither the transfer nor the object has an ETag", before: .keys(["f/"]), transferETag: nil, after: .keys(["f/file.txt"], eTag: nil), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, the deletion is refused", before: .keys(["f/"]), after: .keys(["f/file.txt"]), deletion: S3CloudProviderTests.error(statusCode: 403, code: "AccessDenied"), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, S3 is too busy for the deletion", before: .keys(["f/"]), after: .keys(["f/file.txt"]), deletion: URLProtocolMock.handler(statusCode: 503), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, the deletion fails", before: .keys(["f/"]), after: .keys(["f/file.txt"]), deletion: S3MockResponse.failure(.notConnectedToInternet), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, no key is left", before: .keys(["f/"]), after: .keys([]), expectedError: gone),
+				FolderCheckCase(name: "marker is gone, no key is shown", before: .keys(["f/"]), after: .keys(["other"], hasNextPage: true), expectedError: gone),
+				FolderCheckCase(name: "no marker, another key stays", before: .keys(["f/a"]), after: .keys(["f/a", "f/file.txt"]), expectedError: nil),
+				FolderCheckCase(name: "no marker, another key takes its place", before: .keys(["f/a"]), after: .keys(["f/file.txt", "f/sub/b"]), expectedError: nil),
+				FolderCheckCase(name: "no marker, a further page", before: .keys(["f/a"]), after: .keys(["f/file.txt"], hasNextPage: true), expectedError: nil),
+				FolderCheckCase(name: "no marker, no key is shown", before: .keys(["f/a"]), after: .keys(["other"], hasNextPage: true), expectedError: nil),
+				FolderCheckCase(name: "no marker, no key is shown before and only the upload afterwards", before: .keys(["other"], hasNextPage: true), after: .keys(["f/file.txt"]), expectedError: gone),
+				FolderCheckCase(name: "no marker, only the upload is left", before: .keys(["f/a"]), after: .keys(["f/file.txt"]), expectedError: gone),
+				FolderCheckCase(name: "no marker, no key is left", before: .keys(["f/a"]), after: .keys([]), expectedError: gone),
+				FolderCheckCase(name: "failed listing", before: .keys(["f/"]), after: .error(statusCode: 400, code: "InvalidArgument"), expectedError: S3Error(statusCode: 400, code: "InvalidArgument"))
+			]
+			let provider = try makeMultipartProvider(multipartUploadThreshold: isMultipart ? 9 : 10)
+			for testCase in cases {
+				for mode in [CloudUploadMode.createOnly, .replace] {
+					try await expectFolderCheck(testCase, of: provider, isMultipart: isMultipart, mode: mode)
+				}
+			}
+		}
+
+		private func expectFolderCheck(_ testCase: FolderCheckCase, of provider: S3CloudProvider, isMultipart: Bool, mode: CloudUploadMode) async throws {
+			let deletions = RequestRecorder()
+			let cleanup: [MockResponse] = testCase.deletion.map { deletion in
+				[{ request in
+					deletions.record(request)
+					return try deletion(request)
+				}]
+			} ?? []
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.listing(of: "f/file.txt", keys: mode == .replace ? ["f/file.txt"] : []), testCase.before.response] + S3CloudProviderTests.transferResponses(isMultipart: isMultipart, eTag: testCase.transferETag) + [testCase.after.response] + cleanup
+			if testCase.expectedError == nil {
+				URLProtocolMock.requestHandler.append(S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"]))
+			}
+			URLProtocolMock.requestHandler.append(URLProtocolMock.handler(statusCode: 204))
+
+			var thrownError: Error?
+			do {
+				_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/f/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+			} catch {
+				thrownError = error
+			}
+
+			#expect(String(describing: thrownError) == String(describing: testCase.expectedError), "\(testCase.name), \(mode)")
+			#expect(deletions.requests.map(\.httpMethod) == (cleanup.isEmpty ? [] : ["DELETE"]), "\(testCase.name), \(mode)")
+			#expect(deletions.requests.allSatisfy { URLProtocolMock.percentEncodedPath(of: $0) == "/exampleBucket/f/file.txt" }, "\(testCase.name), \(mode)")
+			#expect(URLProtocolMock.requestHandler.count == 1, "\(testCase.name), \(mode)")
+		}
+
+		/// S3 tells keys apart by their bytes, so the canonically equivalent key is another client's file.
+		@Test
+		func uploadNextToCanonicallyEquivalentKeyInDeletedFolderKeepsItsFile() async {
+			let eTag = "&quot;etag&quot;"
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "f/\u{E9}.txt"),
+				S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/"], eTag: eTag)
+			] + S3CloudProviderTests.transferResponses(isMultipart: false) + [
+				S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/e\u{301}.txt", "f/\u{E9}.txt"], eTag: eTag),
+				URLProtocolMock.handler(statusCode: 204)
+			]
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/f/\u{E9}.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// Without a marker, a folder that held only the replaced file looks the same after its deletion, so it isn't listed again.
+		@Test
+		func replacingUploadOfOnlyFileDoesNotListFolderWithoutMarkerAgain() async throws {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"]),
+				S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/file.txt"]),
+				URLProtocolMock.handler(),
+				S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"])
+			]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/f/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil)
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The folder is deleted between the lookup of the file and the listing of the folder.
+		@Test
+		func replacingUploadIntoFolderWithoutKeysSendsNoTransfer() async {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"]),
+				S3CloudProviderTests.listing(of: "f/", recursive: true),
+				URLProtocolMock.handler()
+			]
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/f/file.txt"), mode: .replace, progress: nil, onTaskCreation: nil) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [false, true])
+		func uploadOfVersionDoesNotListFolder(isMultipart: Bool) async throws {
+			let provider = try makeVersioningProvider(isMultipart: isMultipart)
+			URLProtocolMock.requestHandler = [S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"], eTag: "&quot;v1&quot;")] + S3CloudProviderTests.transferResponses(isMultipart: isMultipart) + [S3CloudProviderTests.listing(of: "f/file.txt", keys: ["f/file.txt"])]
+
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt", content: "0123456789"), to: CloudPath("/f/file.txt"), mode: S3CloudProviderTests.versionMode, progress: nil, onTaskCreation: nil)
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file is stored by then, so the check runs to its end with its retries, and the deletion follows.
+		@Test
+		func uploadCancelledDuringFolderCheckStillDeletesItsFile() async throws {
+			let provider: S3CloudProvider = provider
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			let canceller = TaskCanceller<CloudItemMetadata>()
+			let deletions = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.listing(of: "f/file.txt"),
+				S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/"]),
+				S3CloudProviderTests.transferResponses(isMultipart: false)[0],
+				URLProtocolMock.handler(statusCode: 503, onRequest: { _ in
+					canceller.cancel()
+				}),
+				S3CloudProviderTests.listing(of: "f/", recursive: true, keys: ["f/file.txt"], eTag: "&quot;etag&quot;"),
+				URLProtocolMock.handler(statusCode: 204, onRequest: deletions.record)
+			]
+
+			let task = canceller.start {
+				try await provider.uploadFile(from: localURL, to: CloudPath("/f/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil)
+			}
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await cancellingValue(of: task) }
+			#expect(deletions.requests.map(\.httpMethod) == ["DELETE"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -265,7 +627,7 @@ extension UnitTests {
 				S3CloudProviderTests.listing(of: "file.bin", keys: ["file.bin"], size: 10, onRequest: requests.record)
 			]
 
-			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: progress, onTaskCreation: { _ in
+			let metadata = try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: progress, onTaskCreation: { _ in
 				onTaskCreationCalled.withLock { $0 = true }
 			})
 
@@ -301,7 +663,7 @@ extension UnitTests {
 				S3CloudProviderTests.listing(of: "file.bin", keys: ["file.bin"], size: 10, onRequest: requests.record)
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.bin", content: "0123456789"), to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: { _ in
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.bin", content: "0123456789"), to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: { _ in
 				onTaskCreationCalled.withLock { $0 = true }
 			})
 
@@ -329,7 +691,7 @@ extension UnitTests {
 				S3CloudProviderTests.listing(of: "file.bin", keys: ["file.bin"], size: 10)
 			]
 
-			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: linkURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 
 			#expect(requests.requests.map { String(bytes: $0.httpBody ?? Data(), encoding: .utf8) } == ["0123", "4567", "89"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
@@ -348,7 +710,7 @@ extension UnitTests {
 				S3CloudProviderTests.abortMultipartUpload(requests)
 			]
 
-			await #expect(throws: CloudProviderError.unauthorized) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.unauthorized) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
 
@@ -369,7 +731,7 @@ extension UnitTests {
 				S3CloudProviderTests.abortMultipartUpload(requests)
 			]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect((error as? S3Error)?.code == "InvalidPart")
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
@@ -391,7 +753,7 @@ extension UnitTests {
 				URLProtocolMock.handler(statusCode: 403, body: "<Error><Code>AccessDenied</Code></Error>", onRequest: requests.record)
 			]
 
-			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
 
@@ -412,7 +774,7 @@ extension UnitTests {
 				S3CloudProviderTests.abortMultipartUpload(requests)
 			]
 
-			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.uploadSourceSizeMismatch) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
 
@@ -430,7 +792,7 @@ extension UnitTests {
 				S3CloudProviderTests.abortMultipartUpload(requests)
 			]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect((error as? CocoaError)?.code == .fileNoSuchFile)
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
 		}
@@ -455,7 +817,7 @@ extension UnitTests {
 
 			await #expect(throws: CancellationError.self) {
 				try await cancellingValue(of: canceller.start {
-					try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 				})
 			}
 			try assertAborted(requests, attempts: 2, temporaryFiles: temporaryFiles)
@@ -482,7 +844,7 @@ extension UnitTests {
 
 			await #expect(throws: CancellationError.self) {
 				try await cancellingValue(of: canceller.start {
-					try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+					try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 				})
 			}
 			try assertAborted(requests, temporaryFiles: temporaryFiles)
@@ -510,7 +872,7 @@ extension UnitTests {
 			]
 
 			let metadata = try await cancellingValue(of: canceller.start {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil)
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil)
 			})
 
 			#expect(CloudPath("/file.bin") == metadata.cloudPath)
@@ -524,7 +886,7 @@ extension UnitTests {
 			let localURL = try makeFileOverMaximumSize()
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: S3MockResponse.listBucketResult(keys: []))]
 
-			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			#expect((error as? URLError)?.code == .dataLengthExceedsMaximum)
 			#expect(URLProtocolMock.requestHandler.count == 1)
 		}
@@ -544,10 +906,10 @@ extension UnitTests {
 			}
 
 			for (localURL, isExpected) in cases {
-				let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+				let error = try await #require(throws: (any Error).self) { try await provider.uploadFile(from: localURL, to: CloudPath("/file.bin"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 
 				#expect(isExpected(error), "\(error)")
-				let operation = "S3CloudProvider: uploadFile(from: \(localURL), to: /file.bin, replaceExisting: false)"
+				let operation = "S3CloudProvider: uploadFile(from: \(localURL), to: /file.bin, mode: createOnly)"
 				let messages = logCapture.messages
 				#expect(messages.filter { $0 == "\(operation) called" }.count == 1, "\(localURL)")
 				#expect(messages.filter { $0.hasPrefix("\(operation) failed with error:") }.count == 1, "\(localURL)")
@@ -760,6 +1122,97 @@ extension UnitTests {
 		}
 
 		@Test
+		func fetchItemMetadataAfterRefusedListingThrowsItemNotFoundIfFileAndFolderAreMissing() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 404, onRequest: requests.record),
+				S3CloudProviderTests.listing(of: "a/b c/")
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/a/b c")) }
+
+			let request = try #require(requests.requests.first)
+			#expect(request.httpMethod == "HEAD")
+			#expect(URLProtocolMock.percentEncodedPath(of: request) == "/exampleBucket/a/b%20c")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// A file takes precedence over a folder of the same name, so the folder isn't listed.
+		@Test
+		func fetchItemMetadataAfterRefusedListingReturnsMetadataOfFile() async throws {
+			let provider = try makeVersioningProvider()
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(headerFields: ["Content-Length": "7", "Last-Modified": "Sun, 18 Oct 2026 12:34:56 GMT", "ETag": "\"v1\""]),
+				S3CloudProviderTests.listing(of: "a/b.txt/", keys: ["a/b.txt/"])
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/a/b.txt"))
+
+			#expect(metadata == CloudItemMetadata(name: "b.txt", cloudPath: CloudPath("/a/b.txt"), itemType: .file, lastModifiedDate: Date(timeIntervalSince1970: 1_792_326_896), size: 7, version: CloudItemVersion("\"v1\"")))
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func fetchItemMetadataAfterRefusedListingFindsFolder() async throws {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 404),
+				S3CloudProviderTests.listing(of: "folder/", keys: ["folder/"])
+			]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
+
+			#expect(metadata.cloudPath == CloudPath("/folder"))
+			#expect(metadata.itemType == .folder)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only a 404 means that there is no file, so any other failure of the `HEAD` request is thrown and the folder isn't listed.
+		@Test
+		func fetchItemMetadataAfterRefusedListingThrowsFailureOfHeadRequest() async {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: 501, code: "NotImplemented"),
+				URLProtocolMock.handler(statusCode: 403),
+				S3CloudProviderTests.listing(of: "file.txt/")
+			]
+
+			await #expect(throws: CloudProviderError.unauthorized) { try await provider.fetchItemMetadata(at: CloudPath("/file.txt")) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [("/file.txt", 501, "Other"), ("/file.txt", 400, "NotImplemented"), ("/", 501, "NotImplemented")])
+		func fetchItemMetadataSendsHeadRequestOnlyAfterRefusedListingOfKey(path: String, statusCode: Int, code: String) async {
+			URLProtocolMock.requestHandler = [
+				S3CloudProviderTests.error(statusCode: statusCode, code: code),
+				URLProtocolMock.handler(statusCode: 404)
+			]
+
+			await #expect(throws: S3Error(statusCode: statusCode, code: code)) { try await provider.fetchItemMetadata(at: CloudPath(path)) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func fetchItemMetadataSendsNoHeadRequestInCancelledTask() async {
+			let provider: S3CloudProvider = provider
+			let canceller = TaskCanceller<CloudItemMetadata>()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(statusCode: 501, body: "<Error><Code>NotImplemented</Code></Error>", onRequest: { _ in
+					canceller.cancel()
+				}),
+				URLProtocolMock.handler(statusCode: 404)
+			]
+
+			let fetchTask = canceller.start {
+				try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+			}
+
+			await #expect(throws: CancellationError.self) { try await cancellingValue(of: fetchTask) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
 		func createFolderPutsFolderMarker() async throws {
 			let requests = RequestRecorder()
 			URLProtocolMock.requestHandler = [
@@ -939,8 +1392,10 @@ extension UnitTests {
 					return [S3CloudProviderTests.listing(of: "folder", commonPrefixes: ["folder/"])]
 				case .deleteFolderOfFile, .moveFolderOfFile:
 					return [S3CloudProviderTests.listing(of: "file.txt/", recursive: true), S3CloudProviderTests.listing(of: "file.txt", keys: ["file.txt"])]
-				case .createFolderInFile, .uploadFileIntoFile:
+				case .createFolderInFile:
 					return [S3CloudProviderTests.listing(of: "file.txt/sub"), S3CloudProviderTests.listing(of: "file.txt/")]
+				case .uploadFileIntoFile:
+					return [S3CloudProviderTests.listing(of: "file.txt/sub"), S3CloudProviderTests.listing(of: "file.txt/", recursive: true)]
 				case .moveFileIntoFile, .moveFolderIntoFile:
 					return [S3CloudProviderTests.listing(of: "file.txt/")]
 				case .createFolderBelowFileMidPath:
@@ -1470,9 +1925,9 @@ extension UnitTests {
 			}
 		}
 
-		/// Answers like `listing(of:recursive:body:onRequest:)` with a `ListBucketResult` of the arguments, in which every object has the given size and modification date.
-		private static func listing(of prefix: String, recursive: Bool = false, keys: [String] = [], commonPrefixes: [String] = [], nextContinuationToken: String? = nil, size: Int = S3MockResponse.defaultObjectSize, lastModified: String = S3MockResponse.defaultLastModified, onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
-			return listing(of: prefix, recursive: recursive, body: S3MockResponse.listBucketResult(keys: keys, commonPrefixes: commonPrefixes, nextContinuationToken: nextContinuationToken, size: size, lastModified: lastModified), onRequest: onRequest)
+		/// Answers like `listing(of:recursive:body:onRequest:)` with a `ListBucketResult` of the arguments, in which every object has the given size, modification date and ETag, the latter escaped as in XML.
+		fileprivate static func listing(of prefix: String, recursive: Bool = false, keys: [String] = [], commonPrefixes: [String] = [], nextContinuationToken: String? = nil, size: Int = S3MockResponse.defaultObjectSize, lastModified: String = S3MockResponse.defaultLastModified, eTag: String? = nil, onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return listing(of: prefix, recursive: recursive, body: S3MockResponse.listBucketResult(keys: keys, commonPrefixes: commonPrefixes, nextContinuationToken: nextContinuationToken, size: size, lastModified: lastModified, eTag: eTag), onRequest: onRequest)
 		}
 
 		/// Answers a `GET` whose `prefix` parameter is `prefix` and whose `delimiter` is the listing's (none if `recursive`, `/` otherwise) with the body. It compares the prefix by bytes, as S3 compares keys. It fails any other request, so that a check of another path or a listing of the other kind fails the test.
@@ -1521,6 +1976,33 @@ extension UnitTests {
 			return try S3CloudProvider(client: .mocked(hooks: hooks), maxPageSize: .max, multipartUploadThreshold: multipartUploadThreshold, minPartSize: 4, maxPartCount: maxPartCount)
 		}
 
+		private static let versionMode = CloudUploadMode.replaceVersion(CloudItemVersion("\"v1\""))
+		private static let uploadModes = [CloudUploadMode.createOnly, .replace, versionMode]
+
+		/// Returns a provider for a host whose files have versions. With `isMultipart`, it uploads a file of more than 9 bytes in parts of 4 bytes.
+		private func makeVersioningProvider(isMultipart: Bool = false) throws -> S3CloudProvider {
+			return try S3CloudProvider(client: .mocked(credential: .versioningStub), maxPageSize: .max, multipartUploadThreshold: isMultipart ? 9 : S3Client.maxPartSize, minPartSize: 4)
+		}
+
+		/// Answers the lookup before an upload to `/file.txt`: no file for `.createOnly`, and otherwise a file with the version of `versionMode`.
+		private static func uploadLookup(for mode: CloudUploadMode, onRequest: @escaping @Sendable (URLRequest) -> Void = { _ in }) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return listing(of: "file.txt", keys: mode == .createOnly ? [] : ["file.txt"], eTag: "&quot;v1&quot;", onRequest: onRequest)
+		}
+
+		/// The responses to the creation of a multipart upload and to the parts of a 10-byte file.
+		private static func partUploads(_ requests: RequestRecorder = RequestRecorder()) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+			return [initiateMultipartUpload(requests), part(1, requests), part(2, requests), part(3, requests)]
+		}
+
+		/// The responses to the transfer of a 10-byte file, which name the ETag, if any.
+		private static func transferResponses(isMultipart: Bool, eTag: String? = "\"etag\"") -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+			return isMultipart ? partUploads() + [completeMultipartUpload(eTag: eTag)] : [URLProtocolMock.handler(headerFields: eTag.map { ["ETag": $0] } ?? [:])]
+		}
+
+		fileprivate static func error(statusCode: Int, code: String) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return URLProtocolMock.handler(statusCode: statusCode, body: "<Error><Code>\(code)</Code></Error>")
+		}
+
 		private static func initiateMultipartUpload(_ requests: RequestRecorder = RequestRecorder()) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
 			return URLProtocolMock.handler(body: S3MockResponse.initiateMultipartUploadResult(), onRequest: requests.record)
 		}
@@ -1529,8 +2011,8 @@ extension UnitTests {
 			return URLProtocolMock.handler(headerFields: ["ETag": "\"etag-\(partNumber)\""], onRequest: requests.record)
 		}
 
-		private static func completeMultipartUpload(_ requests: RequestRecorder = RequestRecorder()) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
-			return URLProtocolMock.handler(body: S3MockResponse.completeMultipartUploadResult, onRequest: requests.record)
+		private static func completeMultipartUpload(_ requests: RequestRecorder = RequestRecorder(), eTag: String? = "\"etag\"") -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+			return URLProtocolMock.handler(body: S3MockResponse.completeMultipartUploadResult(eTag: eTag), onRequest: requests.record)
 		}
 
 		private static func abortMultipartUpload(_ requests: RequestRecorder) -> @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
@@ -1556,6 +2038,43 @@ extension UnitTests {
 	}
 }
 
+private typealias MockResponse = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)
+
+/// The answer to a recursive listing of `f/`.
+private enum FolderListing {
+	/// Every object has the ETag, escaped as in XML.
+	case keys([String], hasNextPage: Bool = false, eTag: String? = "&quot;etag&quot;")
+	case error(statusCode: Int, code: String)
+
+	var response: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data?) {
+		switch self {
+		case let .keys(keys, hasNextPage, eTag):
+			return UnitTests.S3CloudProviderTests.listing(of: "f/", recursive: true, keys: keys, nextContinuationToken: hasNextPage ? "next" : nil, eTag: eTag)
+		case let .error(statusCode, code):
+			return UnitTests.S3CloudProviderTests.error(statusCode: statusCode, code: code)
+		}
+	}
+}
+
+private struct FolderCheckCase {
+	let name: String
+	let before: FolderListing
+	/// The ETag that the response to the transfer names, if any.
+	var transferETag: String? = "\"etag\""
+	let after: FolderListing
+	/// The response to the deletion of the uploaded object, or `nil` if it must stay.
+	var deletion: MockResponse?
+	/// `nil` if the upload succeeds.
+	let expectedError: Error?
+}
+
+private struct RefusalCase {
+	let name: String
+	let isMultipart: Bool
+	/// The responses to the requests after the lookup, the abort of a multipart upload included.
+	let responses: [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)]
+}
+
 private struct HookError: Error, Equatable {}
 
 /// A mutation whose task the handler of one of its requests cancels.
@@ -1569,4 +2088,15 @@ private struct CancelledMutationCase {
 
 extension S3Credential {
 	static let stub = S3Credential(accessKey: "access", secretKey: "secret", url: URL(string: "https://www.example.com")!, bucket: "exampleBucket", region: "example-region", identifier: UUID().uuidString)
+
+	/// A credential for a host that supports conditional writes, so that its files have versions.
+	static let versioningStub = S3Credential(accessKey: "access", secretKey: "secret", url: URL(string: "https://s3.fr-par.scw.cloud")!, bucket: "exampleBucket", region: "fr-par", identifier: UUID().uuidString)
+}
+
+struct ResumedDownloadCase {
+	let statusCode: Int
+	/// Escaped as in the listing's XML.
+	let listedETag: String?
+	let eTag: String?
+	let succeeds: Bool
 }

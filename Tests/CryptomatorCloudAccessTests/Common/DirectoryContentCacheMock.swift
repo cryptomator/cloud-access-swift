@@ -10,28 +10,31 @@ import Foundation
 @testable import CryptomatorCloudAccessCore
 
 // swiftlint:disable all
-/// `@unchecked Sendable`: only the parser tests use it, and they never access it concurrently. A test that runs the parser in a task sets the mock up before it starts the task and reads it only after awaiting the task.
+/// `@unchecked Sendable`: no test accesses it concurrently. A test that uses it in a task sets the mock up before it starts the task and reads it only after awaiting the task.
 final class DirectoryContentCacheMock: DirectoryContentCache, @unchecked Sendable {
 	// MARK: - save
 
-	var saveInIndexThrowableError: Error?
-	var saveInIndexCallsCount = 0
-	var saveInIndexCalled: Bool {
-		saveInIndexCallsCount > 0
+	/// Saves each element on its own by default, so that a test sees the index of each one and can fail its save.
+	var maxElementsPerSave = 1
+
+	var saveStartingAtThrowableError: Error?
+	var saveStartingAtCallsCount = 0
+	var saveStartingAtCalled: Bool {
+		saveStartingAtCallsCount > 0
 	}
 
-	var saveInIndexReceivedArguments: (element: CloudItemMetadata, snapshot: DirectoryContentSnapshot, index: Int64)?
-	var saveInIndexReceivedInvocations: [(element: CloudItemMetadata, snapshot: DirectoryContentSnapshot, index: Int64)] = []
-	var saveInIndexClosure: ((CloudItemMetadata, DirectoryContentSnapshot, Int64) throws -> Void)?
+	var saveStartingAtReceivedArguments: (elements: [CloudItemMetadata], snapshot: DirectoryContentSnapshot, index: Int64)?
+	var saveStartingAtReceivedInvocations: [(elements: [CloudItemMetadata], snapshot: DirectoryContentSnapshot, index: Int64)] = []
+	var saveStartingAtClosure: (([CloudItemMetadata], DirectoryContentSnapshot, Int64) throws -> Void)?
 
-	func save(_ element: CloudItemMetadata, in snapshot: DirectoryContentSnapshot, index: Int64) throws {
-		if let error = saveInIndexThrowableError {
+	func save(_ elements: [CloudItemMetadata], in snapshot: DirectoryContentSnapshot, startingAt index: Int64) throws {
+		if let error = saveStartingAtThrowableError {
 			throw error
 		}
-		saveInIndexCallsCount += 1
-		saveInIndexReceivedArguments = (element: element, snapshot: snapshot, index: index)
-		saveInIndexReceivedInvocations.append((element: element, snapshot: snapshot, index: index))
-		try saveInIndexClosure?(element, snapshot, index)
+		saveStartingAtCallsCount += 1
+		saveStartingAtReceivedArguments = (elements: elements, snapshot: snapshot, index: index)
+		saveStartingAtReceivedInvocations.append((elements: elements, snapshot: snapshot, index: index))
+		try saveStartingAtClosure?(elements, snapshot, index)
 	}
 
 	// MARK: - discard

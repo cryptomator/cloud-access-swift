@@ -13,6 +13,8 @@ struct S3Object: Equatable {
 	/// Parsed only for the metadata of an item, because folder moves and deletions read only keys and sizes.
 	let lastModified: String?
 	let size: Int?
+	/// Kept as listed, quotes included, because AWS and Scaleway list exactly the value of a `GET`'s `ETag` header.
+	let eTag: String?
 }
 
 typealias S3CompletedPart = (partNumber: Int, eTag: String)
@@ -43,7 +45,7 @@ struct S3ListObjectsResult: Equatable {
 			guard let key = content.text(of: "Key") else {
 				return nil
 			}
-			return S3Object(key: key, lastModified: content.text(of: "LastModified"), size: content.text(of: "Size").flatMap { Int($0) })
+			return S3Object(key: key, lastModified: content.text(of: "LastModified"), size: content.text(of: "Size").flatMap { Int($0) }, eTag: content.text(of: "ETag"))
 		}
 		self.commonPrefixes = root.children("CommonPrefixes").compactMap { $0.text(of: "Prefix") }
 		let nextContinuationToken = root.text(of: "NextContinuationToken").flatMap { $0.isEmpty ? nil : $0 }
@@ -84,11 +86,13 @@ enum S3XML {
 		return eTag
 	}
 
+	/// Returns the ETag of the completed object, or `nil` if the result names none.
 	/// - Throws: `S3ResponseError.unparseableResult` if the body is no `CompleteMultipartUploadResult`.
-	static func validateCompleteMultipartUploadResult(_ body: Data) throws {
-		guard S3XMLElement.rootName(of: body) == "CompleteMultipartUploadResult" else {
+	static func completeMultipartUploadETag(in body: Data) throws -> String? {
+		guard let root = S3XMLElement.parse(body), root.name == "CompleteMultipartUploadResult" else {
 			throw S3ResponseError.unparseableResult
 		}
+		return root.text(of: "ETag")
 	}
 
 	/**

@@ -18,6 +18,8 @@ struct PropfindResponseElement: Equatable {
 	let collection: Bool
 	let lastModified: Date?
 	let contentLength: Int?
+	/// The text of `getetag` as the server sent it, which can also be a weak or malformed ETag.
+	let eTag: String?
 }
 
 private extension URL {
@@ -37,16 +39,17 @@ private struct PropfindResponseElementProperties: Equatable {
 	let collection: Bool
 	let lastModified: Date?
 	let contentLength: Int?
+	let eTag: String?
 
 	/// Combines the properties of two `propstat` groups of one element, because a server may spread an element's properties over several groups with status 200. The element is a collection if either group says so. For the other properties, a value in `other` wins.
 	func merging(_ other: PropfindResponseElementProperties) -> PropfindResponseElementProperties {
-		return PropfindResponseElementProperties(collection: collection || other.collection, lastModified: other.lastModified ?? lastModified, contentLength: other.contentLength ?? contentLength)
+		return PropfindResponseElementProperties(collection: collection || other.collection, lastModified: other.lastModified ?? lastModified, contentLength: other.contentLength ?? contentLength, eTag: other.eTag ?? eTag)
 	}
 }
 
 /// Outside a `response`, the delegate reads only the start of the next one. Inside a `response`, it reads the `href` and the start of a `propstat`. Inside a `propstat`, it reads only that group's properties and status. A `response` or `propstat` ends at the next end tag of that name, even a nested element's.
 ///
-/// It takes in text only inside the elements whose text it reads: a response's `href` and a propstat's `getlastmodified`, `getcontentlength` and `status`. More than 64 KiB of UTF-8 text since the latest start of such an element, or nesting deeper than 64 levels in any namespace, aborts the parsing with `WebDAVProviderError.responseTooLarge` (`WebDAVXMLLimits`).
+/// It takes in text only inside the elements whose text it reads: a response's `href` and a propstat's `getlastmodified`, `getcontentlength`, `getetag` and `status`. More than 64 KiB of UTF-8 text since the latest start of such an element, or nesting deeper than 64 levels in any namespace, aborts the parsing with `WebDAVProviderError.responseTooLarge` (`WebDAVXMLLimits`).
 private final class PropfindResponseParserDelegate: NSObject, XMLParserDelegate {
 	private struct PropstatState {
 		var text = WebDAVXMLText()
@@ -54,11 +57,12 @@ private final class PropfindResponseParserDelegate: NSObject, XMLParserDelegate 
 		var collection = false
 		var lastModified: Date?
 		var contentLength: Int?
+		var eTag: String?
 		var statusCode: Int?
 
 		mutating func didStartElement(_ elementName: String) {
 			switch elementName {
-			case "getlastmodified", "getcontentlength", "status":
+			case "getlastmodified", "getcontentlength", "getetag", "status":
 				text.start()
 			case "resourcetype":
 				insideOfResourceType = true
@@ -75,6 +79,8 @@ private final class PropfindResponseParserDelegate: NSObject, XMLParserDelegate 
 				lastModified = Date.date(fromRFC822: text.end())
 			case "getcontentlength":
 				contentLength = Int(text.end())
+			case "getetag":
+				eTag = text.end()
 			case "resourcetype":
 				insideOfResourceType = false
 			case "status":
@@ -172,7 +178,7 @@ private final class PropfindResponseParserDelegate: NSObject, XMLParserDelegate 
 			return
 		}
 		if let propstat = response?.propstat, propstat.statusCode == 200 {
-			response?.addElementProperties(PropfindResponseElementProperties(collection: propstat.collection, lastModified: propstat.lastModified, contentLength: propstat.contentLength))
+			response?.addElementProperties(PropfindResponseElementProperties(collection: propstat.collection, lastModified: propstat.lastModified, contentLength: propstat.contentLength, eTag: propstat.eTag))
 		}
 		response?.propstat = nil
 	}
@@ -181,7 +187,7 @@ private final class PropfindResponseParserDelegate: NSObject, XMLParserDelegate 
 		switch elementName {
 		case "response":
 			if let depth = response?.depth, let url = response?.url, let elementProperties = response?.elementProperties {
-				let element = PropfindResponseElement(depth: depth, url: url, collection: elementProperties.collection, lastModified: elementProperties.lastModified, contentLength: elementProperties.contentLength)
+				let element = PropfindResponseElement(depth: depth, url: url, collection: elementProperties.collection, lastModified: elementProperties.lastModified, contentLength: elementProperties.contentLength, eTag: elementProperties.eTag)
 				do {
 					try handleElement(element)
 				} catch {
@@ -256,26 +262,23 @@ final class PropfindResponseParser {
 }
 
 final class CachePropfindResponseParser {
-	let cache: DirectoryContentCache
-	let snapshot: DirectoryContentSnapshot
+	private let writer: DirectoryContentWriter
 	private let parser: PropfindResponseParser
-	private var elementsCached: Int64 = 0
 	private var isDirectory = false
 	/// The decoded path segments of the first usable element at the folder's depth, taken as the folder's own. The server may spell them differently from the request, and `String` equality treats canonically equivalent segments (NFC and NFD) as equal. Until that element arrives, an element's parent segments aren't compared with them.
 	private var folderSegments: [String]?
 	private let responseSegments: [String]
 
-	init(_ parser: XMLParser, responseURL: URL, cache: DirectoryContentCache, snapshot: DirectoryContentSnapshot) {
-		self.cache = cache
-		self.snapshot = snapshot
+	init(_ parser: XMLParser, responseURL: URL, writer: DirectoryContentWriter) {
+		self.writer = writer
 		self.responseSegments = responseURL.decodedPathSegments ?? []
 		self.parser = PropfindResponseParser(parser, responseURL: responseURL)
 	}
 
-	/// A failed cache save aborts the parsing, so that a snapshot missing an element is never published. Once the task is cancelled, the parsing stops at the next element.
+	/// A failed cache save aborts the parsing, but the last elements are saved only after this returns (see `DirectoryContentCache.publishSnapshot(of:fill:)`). Once the task is cancelled, the parsing stops at the next element.
 	/// - Throws: The error of a failed cache save, or `CancellationError`. `WebDAVProviderError.invalidResponse` if the response holds a second element at the folder's depth with another path, or no usable element of the folder itself. `CloudProviderError.itemTypeMismatch` if the folder's element is no collection. `WebDAVProviderError.responseTooLarge` if an element's text or the nesting exceeds `WebDAVXMLLimits`. Otherwise the parser's error.
 	func fillCache() throws {
-		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(snapshot.folderEnumerationPath) called")
+		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(writer.folderEnumerationPath) called")
 		try parser.parse { element in
 			try Task.checkCancellation()
 			try self.cacheElement(element)
@@ -286,7 +289,7 @@ final class CachePropfindResponseParser {
 		guard isDirectory else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(snapshot.folderEnumerationPath) finished")
+		CloudAccessDDLogDebug("CachePropfindResponseParser: fillCache() for \(writer.folderEnumerationPath) finished")
 	}
 
 	private func cacheElement(_ element: PropfindResponseElement) throws {
@@ -324,14 +327,7 @@ final class CachePropfindResponseParser {
 			CloudAccessDDLogDebug("CachePropfindResponseParser: skipping element \(element), because it isn't in the folder")
 			return
 		}
-		elementsCached += 1
-		let cloudPath = snapshot.folderEnumerationPath.appendingPathComponent(name)
-		let cloudItemMetadata = CloudItemMetadata(element, cloudPath: cloudPath)
-		do {
-			try cache.save(cloudItemMetadata, in: snapshot, index: elementsCached)
-		} catch {
-			CloudAccessDDLogDebug("CachePropfindResponseParser: caching element \(element) failed with error: \(error)")
-			throw error
-		}
+		let cloudPath = writer.folderEnumerationPath.appendingPathComponent(name)
+		try writer.append(CloudItemMetadata(element, cloudPath: cloudPath))
 	}
 }

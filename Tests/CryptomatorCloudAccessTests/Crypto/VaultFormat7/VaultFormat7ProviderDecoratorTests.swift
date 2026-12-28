@@ -72,7 +72,7 @@ extension UnitTests {
 			let provider = rootDirectoryIsFile ? CloudProviderMock(folders: [], files: [VaultTestFormat.rootDirectory: Data()]) : CloudProviderMock(folders: [vaultPath.path], files: [:])
 			let decorator = try VaultFormat7ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false) }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -81,7 +81,7 @@ extension UnitTests {
 		func uploadFileOverFolderWithReplaceExistingThrowsItemAlreadyExists() async throws {
 			let fixture = try VaultFormat7Fixture(stacking: .plain, vaultPath: vaultPath, cryptor: cryptor)
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1"), mode: .replace) }
 			#expect(fixture.provider.createdFiles == [:])
 		}
 
@@ -94,7 +94,7 @@ extension UnitTests {
 				try await provider.createFolder(at: CloudPath("\(VaultTestFormat.rootDirectory)/file3.c9r"))
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: true) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .replace) }
 			#expect(provider.createdFiles == [:])
 		}
 
@@ -376,7 +376,7 @@ extension UnitTests {
 			try await expectItemTypeMismatch(below: CloudPath("/Directory 1"), of: VaultFormat7ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor))
 		}
 
-		/// A stale cached ID can reach another item, which reports its own name.
+		/// An item that reports another name than the path's doesn't confirm a file (see `reportsName(of:)`).
 		@Test(arguments: zip(["/File 1", "/File 4 (Long)"], ["\(VaultTestFormat.rootDirectory)/file1.c9r", VaultFormat7ProviderDecoratorTests.shortenedFileC9SPath]))
 		func readBelowItemReportingAnotherNameThrowsItemTypeMismatch(cleartextPath: String, physicalPath: String) async throws {
 			let provider = CloudProviderMock.vaultFormat7()
@@ -423,7 +423,7 @@ extension UnitTests {
 			await #expect(throws: CloudProviderError.noInternetConnection) { try await decorator.fetchItemMetadata(at: CloudPath("/File 4 (Long)/File 3")) }
 		}
 
-		/// A shortened file whose `.c9s` can't be confirmed is refused by the delete's lookup of its `contents.c9r`: a stale cached ID reaches the `.c9s` under another name after another client renamed it, a later page of the confirming listing fails, or every listing of the `.c9s` fails, as a listing that leaves the file out would.
+		/// A shortened file whose `.c9s` can't be confirmed is refused by the delete's lookup of its `contents.c9r`: the `.c9s` reports another name, a later page of the confirming listing fails, or every listing of the `.c9s` fails, as a listing that leaves the file out would.
 		@Test(arguments: ["renamed", "laterPageFailsOnce", "listingFails"])
 		func deleteFolderOfUnconfirmedShortenedFileThrowsItemTypeMismatch(unconfirmedBy cause: String) async throws {
 			let provider = makeShortenedFileProvider(files: ["contents.c9r"], maxPageSize: cause == "laterPageFailsOnce" ? 1 : .max)

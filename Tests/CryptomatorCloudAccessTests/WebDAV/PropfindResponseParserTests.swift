@@ -85,7 +85,7 @@ extension UnitTests {
 			let rootURL = try #require(URL(string: "/"))
 			let parser = PropfindResponseParser(xmlParser, responseURL: rootURL)
 			let expectedElements = try [
-				PropfindResponseElement(depth: 1, url: #require(URL(string: "/folder/", relativeTo: rootURL)), collection: true, lastModified: Date.date(fromRFC822: "Thu, 18 May 2017 09:51:59 GMT"), contentLength: 0)
+				PropfindResponseElement(depth: 1, url: #require(URL(string: "/folder/", relativeTo: rootURL)), collection: true, lastModified: Date.date(fromRFC822: "Thu, 18 May 2017 09:51:59 GMT"), contentLength: 0, eTag: "\"v1\"")
 			]
 			#expect(try parser.getElements() == expectedElements)
 		}
@@ -227,7 +227,8 @@ extension UnitTests {
 			let props = [
 				"<d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 \(oversized)</d:status>",
 				"<d:prop><d:getlastmodified>Thu, \(oversized)</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status>",
-				"<d:prop><d:getcontentlength>1<x:part>\(oversized)</x:part></d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status>"
+				"<d:prop><d:getcontentlength>1<x:part>\(oversized)</x:part></d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status>",
+				"<d:prop><d:getetag>&quot;\(oversized)&quot;</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status>"
 			]
 			for prop in props {
 				let parser = try PropfindResponseParser(getXMLParser(forMultistatusContent: "<d:response xmlns:x=\"urn:example\"><d:href>/folder/a.txt</d:href><d:propstat>\(prop)</d:propstat></d:response>"), responseURL: #require(URL(string: "/folder/")))

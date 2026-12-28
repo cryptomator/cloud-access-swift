@@ -22,7 +22,13 @@ struct GoogleDriveFile: Decodable, Sendable {
 	let modifiedTime: String?
 	/// The size in bytes, an int64 in a string.
 	let size: String?
+	/// The identifier of the current content. Only a file with binary content has one, so a folder, a shortcut and a Google Docs file have none.
+	let headRevisionId: String?
 	let shortcutDetails: ShortcutDetails?
+	/// The identifiers of the folders that hold the item.
+	let parents: [String]?
+	/// Whether the item is in the trash, itself or with a folder that contains it. Drive can report the latter seconds late, and never for an item that was created in a trashed folder.
+	let trashed: Bool?
 
 	var cloudItemType: CloudItemType {
 		return mimeType.map(GoogleDriveJSON.cloudItemType(ofMimeType:)) ?? .unknown
@@ -42,6 +48,35 @@ struct GoogleDriveFile: Decodable, Sendable {
 			}
 			return sizeValue
 		}
+	}
+}
+
+/// A file of version 2 of the API with the fields that its request asked for, so that every field may be missing.
+struct GoogleDriveV2File: Decodable, Sendable {
+	struct Labels: Decodable, Sendable {
+		let trashed: Bool?
+	}
+
+	let id: String?
+	let title: String?
+	let mimeType: String?
+	let modifiedDate: String?
+	/// The size in bytes, an int64 in a string.
+	let fileSize: String?
+	let headRevisionId: String?
+	/// Changes with the content and with the metadata, e.g., when the file is renamed.
+	let etag: String?
+	let labels: Labels?
+
+	var isTrashed: Bool {
+		return labels?.trashed == true
+	}
+}
+
+extension GoogleDriveFile {
+	/// Both versions of the API write a file's date and size the same way.
+	init(_ file: GoogleDriveV2File) {
+		self.init(id: file.id, name: file.title, mimeType: file.mimeType, modifiedTime: file.modifiedDate, size: file.fileSize, headRevisionId: file.headRevisionId, shortcutDetails: nil, parents: nil, trashed: file.labels?.trashed)
 	}
 }
 

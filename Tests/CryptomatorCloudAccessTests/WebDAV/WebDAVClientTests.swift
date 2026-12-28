@@ -62,7 +62,7 @@ extension UnitTests {
 			_ = try await client.DELETE(url: fileURL)
 			_ = try await client.MOVE(sourceURL: fileURL, destinationURL: baseURL.appending(component: "moved.txt", directoryHint: .notDirectory))
 			_ = try await client.GET(from: fileURL, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
-			_ = try await client.PUT(url: fileURL, fileURL: uploadURL, progress: nil, onTaskCreation: nil)
+			_ = try await client.PUT(url: fileURL, fileURL: uploadURL, ifMatch: nil, progress: nil, onTaskCreation: nil)
 
 			#expect(sessions.withLock { $0 } == [
 				"OPTIONS ": "metadata",
@@ -125,7 +125,7 @@ extension UnitTests {
 			let response = try #require(HTTPURLResponse(url: baseURL, statusCode: 201, httpVersion: nil, headerFields: nil))
 			URLProtocolSequenceMock.steps = [.chunkedResponse(response, [Data(count: 1024 * 1024), Data(count: 1)])]
 
-			await #expect(throws: WebDAVError.unexpectedResponse) { try await client.PUT(url: baseURL.appending(component: "file.txt", directoryHint: .notDirectory), fileURL: fileURL, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: WebDAVError.unexpectedResponse) { try await client.PUT(url: baseURL.appending(component: "file.txt", directoryHint: .notDirectory), fileURL: fileURL, ifMatch: nil, progress: nil, onTaskCreation: nil) }
 		}
 
 		@Test

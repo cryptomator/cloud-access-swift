@@ -54,9 +54,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	@concurrent
 	public func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
-		let item = try await resolvePath(forItemAt: cloudPath)
-		try Task.checkCancellation()
-		return try await fetchItemMetadata(for: item)
+		return try await preflight.read(at: cloudPath) { try await fetchItemMetadata(for: $0) }
 	}
 
 	@concurrent
@@ -73,9 +71,7 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
 		let phases = Progress.phases(of: progress, 999)
-		let (item, parentItem) = try await preflight.resolveWithParent(at: cloudPath)
-		try Task.checkCancellation()
-		let metadata = try await downloadFile(for: item, in: parentItem, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation)
+		let metadata = try await preflight.read(at: cloudPath) { try await downloadFile(for: $0, to: localURL, progress: phases[0], onTaskCreation: onTaskCreation) }
 		phases.completeTransfer()
 		return metadata
 	}
@@ -83,29 +79,37 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	/**
 	 A file of more than 5 MiB is uploaded in chunks through an upload session, and their tasks aren't passed to `onTaskCreation`. Any other file is uploaded by a single task. If its name is free, or if it is empty, it goes up in one request, which leaves nothing behind if it breaks off. Otherwise it replaces a file through an upload session with one chunk.
 
-	 If a file of at most 5 MiB starts at a free name that is then taken, an upload with `replaceExisting` doesn't replace the item there. It throws Microsoft Graph's 409 as an error other than a `CloudProviderError`, because the system can send a file twice on its own, so the file there may be a newer version of the uploaded one. A new call of this method replaces it.
+	 If a file of at most 5 MiB starts at a free name that is then taken, an upload with `.replace` doesn't replace the item there. It throws Microsoft Graph's 409 as an error other than a `CloudProviderError`, because the system can send a file twice on its own, so the file there may be a newer version of the uploaded one. A new call of this method replaces it.
 
-	 If Microsoft Graph answered an earlier attempt with a 5xx, that attempt may have taken the free name itself. An upload that needs a free name then throws the error of that 5xx instead of reporting the name as taken, also without `replaceExisting`.
+	 If Microsoft Graph answered an earlier attempt with a 5xx, that attempt may have taken the free name itself. An upload that needs a free name then throws the error of that 5xx instead of reporting the name as taken, also with `.createOnly`.
 
-	 While an upload session is unfinished, Microsoft Graph keeps an empty file at a name that was free. A failed or cancelled upload tries to cancel its session, which removes that file. The file stays if the cancellation fails too, if the response that names the new session is lost, or if the process ends during the upload. An empty file therefore doesn't count as existing for an upload of more than 5 MiB, which replaces it even without `replaceExisting`, unless the empty file changes during the upload.
+	 While an upload session is unfinished, Microsoft Graph keeps an empty file at a name that was free. A failed or cancelled upload tries to cancel its session, which removes that file. The file stays if the cancellation fails too, if the response that names the new session is lost, or if the process ends during the upload. An empty file therefore doesn't count as existing for an upload of more than 5 MiB, which replaces it even with `.createOnly`, unless the empty file changes during the upload.
+
+	 With `.replaceVersion`, Microsoft Graph checks the version when the upload starts, and it ends the upload session when another client saves the file during the transfer. An upload session that expired looks the same, so it is also reported as `CloudProviderError.itemAlreadyExists`. A file that another user shared and that was added to My files has no version, so an upload with `.replaceVersion` doesn't replace it.
 	 */
 	@concurrent
-	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	public func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(localURL.isFileURL)
 		try Task.checkCancellation()
-		// The preflight only reports the file at the name, because an empty one may give way to a new file. `uploadSmallFile` and `uploadLargeFile` apply `replaceExisting`.
-		let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, replaceExisting: true)
-		let phases = Progress.phases(of: progress, 999)
-		let metadata = try await uploadFile(upload, to: cloudPath, replaceExisting: replaceExisting, progress: phases[0], onTaskCreation: onTaskCreation)
-		phases.completeTransfer()
-		return metadata
+		return try await preflight.performUpload(to: cloudPath, mode: mode) {
+			try await preflight.correctingFoldersIfMissing(onPathOf: cloudPath) {
+				// For `.createOnly`, the preflight only reports the file at the name, because `uploadLargeFile` may replace an empty one. It refuses any other file, and `uploadSmallFile` refuses every file.
+				let upload = try await preflight.prepareUpload(from: localURL, to: cloudPath, mode: mode == .createOnly ? .replace : mode)
+				let phases = Progress.phases(of: progress, 999)
+				let metadata = try await uploadFile(upload, to: cloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
+				phases.completeTransfer()
+				return metadata
+			}
+		}
 	}
 
 	@concurrent
 	public func createFolder(at cloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let creation = try await preflight.prepareCreateFolder(at: cloudPath)
-		try await createFolder(creation, with: cloudPath.lastPathComponent)
+		try await preflight.correctingFoldersIfMissing(onPathOf: cloudPath) {
+			let creation = try await preflight.prepareCreateFolder(at: cloudPath)
+			try await createFolder(creation, with: cloudPath.lastPathComponent)
+		}
 	}
 
 	@concurrent
@@ -125,22 +129,27 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 	@concurrent
 	public func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .file, operation: "moveFile")
-		try await moveItem(move, to: targetCloudPath)
+		try await preflight.correctingFoldersIfMissing(onPathOf: targetCloudPath) {
+			let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .file, operation: "moveFile")
+			try await moveItem(move, to: targetCloudPath)
+		}
 	}
 
 	@concurrent
 	public func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
-		let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .folder, operation: "moveFolder")
-		try await moveItem(move, to: targetCloudPath)
+		try await preflight.correctingFoldersIfMissing(onPathOf: targetCloudPath) {
+			let move = try await preflight.prepareMove(from: sourceCloudPath, to: targetCloudPath, type: .folder, operation: "moveFolder")
+			try await moveItem(move, to: targetCloudPath)
+		}
 	}
 
 	// MARK: - Operations
 
-	private func fetchItemMetadata(for item: MicrosoftGraphItem) async throws -> CloudItemMetadata {
-		let driveItem = try await perform { try await client.item(at: address(of: item)) }
-		return try convertToCloudItemMetadata(driveItem, at: item.cloudPath)
+	private func fetchItemMetadata(for read: Preflight.Read) async throws -> CloudItemMetadata {
+		let driveItem = try await perform { try await client.item(at: address(of: read.item)) }
+		try Self.checkIsAtPath(driveItem, of: read)
+		return try convertToCloudItemMetadata(driveItem, for: read.item)
 	}
 
 	private func fetchItemList(for item: MicrosoftGraphItem, pageToken: String?, changeMark: ChangeMark) async throws -> CloudItemList {
@@ -179,28 +188,26 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 				CloudAccessDDLogDebug("MicrosoftGraphCloudProvider: skipping item \(name) in \(cloudPath.path), because its name is no single path component")
 				continue
 			}
-			let childCloudPath = cloudPath.appendingPathComponent(name)
-			let child = MicrosoftGraphItem(cloudPath: childCloudPath, driveItem: driveItem)
+			let child = MicrosoftGraphItem(cloudPath: cloudPath.appendingPathComponent(name), driveItem: driveItem)
 			try identifierCache.addOrUpdate(child, ifStillBelow: folderItem, unchangedSince: changeMark)
-			try items.append(convertToCloudItemMetadata(driveItem, at: childCloudPath, isAlias: child.isRemoteItem))
+			try items.append(convertToCloudItemMetadata(driveItem, for: child, isAlias: child.isRemoteItem))
 		}
 		return CloudItemList(items: items, nextPageToken: collection.nextLink)
 	}
 
-	/// Whether the item, or the cached row of the folder that holds it, is a remote item, in which case the request reaches the remote item's target or an item inside it.
-	private func isReachedThroughRemoteItem(_ item: MicrosoftGraphItem, in parentItem: MicrosoftGraphItem) -> Bool {
-		return item.isRemoteItem || parentItem.isRemoteItem
+	/// Whether the item, or the folder that holds it, is a remote item, in which case the request reaches the remote item's target or an item inside it.
+	private func isReachedThroughRemoteItem(_ read: Preflight.Read) -> Bool {
+		return read.item.isRemoteItem || read.parent?.isRemoteItem == true
 	}
 
-	/// - Parameter parentItem: The cached row of the folder that holds the item, read together with the item's.
-	private func downloadFile(for item: MicrosoftGraphItem, in parentItem: MicrosoftGraphItem, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
-		guard item.effectiveItemType == .file else {
+	private func downloadFile(for read: Preflight.Read, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		guard read.item.effectiveItemType == .file else {
 			throw CloudProviderError.itemTypeMismatch
 		}
-		let itemAddress = address(of: item)
-		let isAlias = isReachedThroughRemoteItem(item, in: parentItem)
+		let itemAddress = address(of: read.item)
 		let driveItem = try await perform { try await client.itemWithDownloadURL(at: itemAddress) }
-		let remoteMetadata = try convertToCloudItemMetadata(driveItem, at: item.cloudPath, isAlias: isAlias)
+		try Self.checkIsAtPath(driveItem, of: read)
+		let remoteMetadata = try convertToCloudItemMetadata(driveItem, for: read.item, isAlias: isReachedThroughRemoteItem(read))
 		try Task.checkCancellation()
 		return try await DownloadOperation.download(to: localURL, transfer: { stagedFile in
 			if let downloadURL = MicrosoftGraphAPI.preAuthenticatedURL(driveItem.downloadURL) {
@@ -212,62 +219,75 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		})
 	}
 
-	/// Downloads from the pre-authenticated download URL without the access token. If the content host answers with a status outside 2xx, e.g., because the URL expired, it downloads once more through Graph with the access token. A 2xx other than 200 throws instead, because its body already occupies the staging file.
+	/// Downloads from the pre-authenticated download URL without the access token. If the content host answers with a status outside 2xx, e.g., because the URL expired, it downloads once more through Graph with the access token. A 2xx that doesn't complete the file throws instead, because its body already occupies the staging file.
 	private func download(from downloadURL: URL, fallingBackTo itemAddress: MicrosoftGraphAPI.ItemAddress, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
 		let response = try await perform { try await client.download(fromDownloadURL: downloadURL, to: stagingURL, progress: progress, onTaskCreation: onTaskCreation) }
-		switch response.statusCode {
-		case 200:
+		guard !(200 ... 299).contains(response.statusCode) else {
 			return
-		case 200 ... 299:
-			throw MicrosoftGraphHTTPClient.error(forStatusCode: response.statusCode)
-		default:
-			CloudAccessDDLogDebug("MicrosoftGraphCloudProvider: the download URL answered \(response.statusCode), downloading the content through Graph")
-			try Task.checkCancellation()
-			// The fallback's task adds a unit, so that its progress doesn't push the total past complete.
-			progress?.totalUnitCount += 1
-			try await perform { try await client.downloadContent(of: itemAddress, to: stagingURL, progress: progress, onTaskCreation: nil) }
 		}
+		CloudAccessDDLogDebug("MicrosoftGraphCloudProvider: the download URL answered \(response.statusCode), downloading the content through Graph")
+		try Task.checkCancellation()
+		// The fallback's task adds a unit, so that its progress doesn't push the total past complete.
+		progress?.totalUnitCount += 1
+		try await perform { try await client.downloadContent(of: itemAddress, to: stagingURL, progress: progress, onTaskCreation: nil) }
 	}
 
-	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	private func uploadFile(_ upload: Preflight.Upload, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		try Task.checkCancellation()
+		if mode.expectedVersion != nil, upload.existing?.isRemoteItem == true {
+			// A remote item has no version, so the caller's version is that of another file.
+			throw CloudProviderError.itemAlreadyExists
+		}
 		let name = cloudPath.lastPathComponent
-		let driveItem = if upload.file.size <= uploadSessionChunkLength {
-			try await uploadSmallFile(upload, named: name, replaceExisting: replaceExisting, progress: progress, onTaskCreation: onTaskCreation)
-		} else {
-			try await uploadLargeFile(upload, named: name, replaceExisting: replaceExisting, progress: progress)
+		let driveItem: MicrosoftGraphAPI.DriveItem
+		do {
+			driveItem = if upload.file.size <= uploadSessionChunkLength {
+				try await uploadSmallFile(upload, named: name, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
+			} else {
+				try await uploadLargeFile(upload, named: name, mode: mode, progress: progress)
+			}
+		} catch {
+			throw Self.convertTransferError(error, mode: mode)
 		}
 		let item = MicrosoftGraphItem(cloudPath: cloudPath, driveItem: driveItem)
 		try identifierCache.commitMutation(item, ifStillBelow: upload.parent, unchangedSince: upload.changeMark)
-		return try convertToCloudItemMetadata(driveItem, at: cloudPath)
+		return try convertToCloudItemMetadata(driveItem, for: item).replacingVersion(with: nil)
 	}
 
-	/// Uploads a file that fits in one chunk. Only an empty one replaces a file with one request, because an upload session's `Content-Range` can't express it. Any other edit goes through a session, because a repeated request could overwrite a version that another client saved after the first attempt.
-	private func uploadSmallFile(_ upload: Preflight.Upload, named name: String, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+	/// Uploads a file that fits in one chunk. Only an empty one replaces a file with one request, because an upload session's `Content-Range` can't express it. Any other edit goes through a session, because without a condition, a repeated request could overwrite a version that another client saved after the first attempt.
+	private func uploadSmallFile(_ upload: Preflight.Upload, named name: String, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
 		guard upload.existing != nil else {
 			do {
-				return try await uploadWholeFile(upload, named: name, onlyIfFree: true, progress: progress, onTaskCreation: onTaskCreation)
-			} catch CloudProviderError.itemAlreadyExists where replaceExisting {
+				return try await uploadWholeFile(upload, named: name, condition: .free, progress: progress, onTaskCreation: onTaskCreation)
+			} catch CloudProviderError.itemAlreadyExists where mode == .replace {
 				// The system may have sent the file twice, so the file at the name can be a newer version of this upload's own file.
 				throw MicrosoftGraphError.unexpectedHTTPStatusCode(code: 409)
 			}
 		}
-		guard replaceExisting else {
+		let condition: MicrosoftGraphHTTPClient.WriteCondition = switch mode {
+		case .createOnly:
 			throw CloudProviderError.itemAlreadyExists
+		case .replace:
+			.none
+		case let .replaceVersion(version):
+			.unchanged(tag: version.value)
 		}
 		if upload.file.size == 0 {
-			return try await uploadWholeFile(upload, named: name, onlyIfFree: false, progress: progress, onTaskCreation: onTaskCreation)
+			return try await uploadWholeFile(upload, named: name, condition: condition, progress: progress, onTaskCreation: onTaskCreation)
 		}
-		return try await uploadThroughSession(upload, named: name, condition: .none, progress: progress, onTaskCreation: onTaskCreation)
+		return try await uploadThroughSession(upload, named: name, condition: condition, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
-	private func uploadLargeFile(_ upload: Preflight.Upload, named name: String, replaceExisting: Bool, progress: Progress?) async throws -> MicrosoftGraphAPI.DriveItem {
-		let condition: MicrosoftGraphHTTPClient.WriteCondition = if replaceExisting {
-			.none
-		} else if upload.existing == nil {
+	private func uploadLargeFile(_ upload: Preflight.Upload, named name: String, mode: CloudUploadMode, progress: Progress?) async throws -> MicrosoftGraphAPI.DriveItem {
+		let condition: MicrosoftGraphHTTPClient.WriteCondition = switch mode {
+		case .createOnly where upload.existing == nil:
 			.free
-		} else {
+		case .createOnly:
 			try await conditionForReplacingEmptyFile(named: name, in: upload.parent)
+		case .replace:
+			.none
+		case let .replaceVersion(version):
+			.unchanged(tag: version.value)
 		}
 		try Task.checkCancellation()
 		return try await uploadThroughSession(upload, named: name, condition: condition, progress: progress, onTaskCreation: nil)
@@ -280,19 +300,19 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 			guard let eTag = occupant.emptyFileTag else {
 				throw CloudProviderError.itemAlreadyExists
 			}
-			return .unchanged(eTag: eTag)
+			return .unchanged(tag: eTag)
 		} catch CloudProviderError.itemNotFound {
 			return .free
 		}
 	}
 
 	/// Uploads the whole file with one request. It sends a copy instead of the local file, so that no change of the local file after its check can be sent, also not by a retry.
-	private func uploadWholeFile(_ upload: Preflight.Upload, named name: String, onlyIfFree: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
+	private func uploadWholeFile(_ upload: Preflight.Upload, named name: String, condition: MicrosoftGraphHTTPClient.WriteCondition, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> MicrosoftGraphAPI.DriveItem {
 		let copy = try LocalFileChunks(upload.file).chunk(at: 0, maxLength: max(1, upload.file.size))
 		defer {
 			try? FileManager.default.removeItem(at: copy.url)
 		}
-		return try await perform { try await client.uploadContent(named: name, in: address(of: upload.parent), fromFile: copy.url, onlyIfFree: onlyIfFree, progress: progress, onTaskCreation: onTaskCreation) }
+		return try await perform { try await client.uploadContent(named: name, in: address(of: upload.parent), fromFile: copy.url, condition: condition, progress: progress, onTaskCreation: onTaskCreation) }
 	}
 
 	/// Uploads the file through an upload session. Once the session is created, it tries to cancel the session after any failure or cancellation, so that no empty file stays at a name that was free. That includes an unreadable response to the final chunk, although the session has finished then.
@@ -405,14 +425,60 @@ public final class MicrosoftGraphCloudProvider: CloudProvider {
 		return MicrosoftGraphAPI.ItemAddress(driveIdentifier: item.driveIdentifier ?? driveIdentifier, itemIdentifier: item.identifier)
 	}
 
-	private func convertToCloudItemMetadata(_ driveItem: MicrosoftGraphAPI.DriveItem, at cloudPath: CloudPath, isAlias: Bool = false) throws -> CloudItemMetadata {
+	/**
+	 Checks that Graph doesn't report the item of a read under another name or in another folder than the read's path has.
+
+	 The root has no name of its own, and a remote item's read returns the name and folder of its target, so neither is checked. An item directly in the root or in a remote folder is compared by name only, because the root's cached identifier isn't the one that Graph reports, and because nobody observed whether both drives spell a remote folder's identifier the same. A missing name or folder is no contradiction.
+
+	 The folder's identifier is compared without regard to case, although `isSameItem(as:)` compares it exactly, because a wrong mismatch would fail the reads of an item that is at its path. The opposite mistake isn't expected, because no two folders whose identifiers differ only in case are known.
+
+	 - Throws: `ItemLeftPathError` if the name or the folder differs.
+	 */
+	private static func checkIsAtPath(_ driveItem: MicrosoftGraphAPI.DriveItem, of read: Preflight.Read) throws {
+		guard let parentItem = read.parent, !read.item.isRemoteItem else {
+			return
+		}
+		if let name = driveItem.name, !isSameName(name, read.item.cloudPath.lastPathComponent) {
+			throw ItemLeftPathError()
+		}
+		guard parentItem.cloudPath != .root, !parentItem.isRemoteItem else {
+			return
+		}
+		if let parentIdentifier = driveItem.parentReference?.id, parentIdentifier.caseInsensitiveCompare(parentItem.identifier) != .orderedSame {
+			throw ItemLeftPathError()
+		}
+	}
+
+	/// Compares names without regard to case and Unicode normalization, because Graph also finds an item by a name that differs in these.
+	private static func isSameName(_ name: String, _ otherName: String) -> Bool {
+		return caseFolded(name) == caseFolded(otherName)
+	}
+
+	/// Decomposes the name and then maps it to lowercase and to uppercase. Both mappings together take case variants such as `ẞ`, `ß` and `SS` for equal, while either one alone misses some. The decomposition comes first, because uppercasing turns a combining iota into a letter, whose place among the other marks must not depend on the normalization or the case.
+	private static func caseFolded(_ name: String) -> String {
+		return name.decomposedStringWithCanonicalMapping.lowercased().uppercased()
+	}
+
+	/// - Parameter item: The item at the path that `driveItem` was requested for. If it is a remote item, the metadata has no version. A listing reads such an item in the user's drive and a lookup in the drive that shares it, and it isn't known whether either `cTag` is the one that Graph compares for an upload to the path.
+	private func convertToCloudItemMetadata(_ driveItem: MicrosoftGraphAPI.DriveItem, for item: MicrosoftGraphItem, isAlias: Bool = false) throws -> CloudItemMetadata {
 		guard let name = driveItem.name else {
 			throw MicrosoftGraphError.missingItemName
 		}
 		let itemType = driveItem.cloudItemType
 		let lastModifiedDate = driveItem.fileSystemInfo?.lastModifiedDate
 		let size = Int(driveItem.size ?? 0)
-		return CloudItemMetadata(name: name, cloudPath: cloudPath, itemType: itemType, lastModifiedDate: lastModifiedDate, size: size, isAlias: isAlias)
+		let version = itemType == .file && !item.isRemoteItem ? driveItem.cTag.map { CloudItemVersion($0) } : nil
+		return CloudItemMetadata(name: name, cloudPath: item.cloudPath, itemType: itemType, lastModifiedDate: lastModifiedDate, size: size, version: version, isAlias: isAlias)
+	}
+
+	/// Converts an error of an upload's requests. If the upload replaces only a version, a 404 means that the file or its folder is gone, or that Graph ended the upload session because another client saved the file. An expired session can't be told apart from that. All of these are `CloudProviderError.itemAlreadyExists`. Reading the local file for these requests throws neither error.
+	private static func convertTransferError(_ error: Error, mode: CloudUploadMode) -> Error {
+		switch (mode, error) {
+		case (.replaceVersion, CloudProviderError.itemNotFound), (.replaceVersion, MicrosoftGraphError.unexpectedHTTPStatusCode(code: 404)):
+			return CloudProviderError.itemAlreadyExists
+		default:
+			return error
+		}
 	}
 
 	static func convertStandardError(_ error: Error) -> Error {

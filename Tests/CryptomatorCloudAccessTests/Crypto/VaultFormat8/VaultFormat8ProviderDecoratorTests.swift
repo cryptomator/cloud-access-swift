@@ -138,14 +138,15 @@ extension UnitTests {
 		}
 
 		@Test
-		func moveFolderWithMoveCompletedUpdatesCacheAndRethrows() async throws {
+		func moveFolderWithMoveCompletedDropsCachedDirIdsAndRethrows() async throws {
 			let provider = CloudProviderMock(folders: ["\(VaultTestFormat.rootDirectory)/dir1.c9r"], files: [:])
 			let cryptor = CryptorMock(dirIds: ["": VaultTestFormat.encryptedRootDirId], fileNames: ["dir1": "Directory 1", "dir2": "Directory 2"], contents: [:])
 			let decorator = try VaultFormat8ProviderDecorator(provider: provider, vaultPath: vaultPath, cryptor: cryptor)
 			try decorator.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("dir1-id".utf8))
+			try decorator.dirIdCache.addOrUpdate(CloudPath("/Directory 2"), dirId: Data("stale-id".utf8))
 			provider.mutationFailure = CloudProviderMock.failing("moveFolder", with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2")) }
-			#expect(try Data("dir1-id".utf8) == decorator.dirIdCache.get(CloudPath("/Directory 2")))
+			#expect(try decorator.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 			#expect(try decorator.dirIdCache.get(CloudPath("/Directory 1")) == nil)
 		}
 

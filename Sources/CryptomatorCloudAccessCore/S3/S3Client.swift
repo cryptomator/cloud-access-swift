@@ -70,22 +70,34 @@ final class S3Client: Sendable {
 		if let continuationToken {
 			query.append(URLQueryItem(name: "continuation-token", value: continuationToken))
 		}
-		return try await send(request(method: "GET", key: "", query: query)) { body in
+		return try await send(request(method: "GET", key: "", query: query)) { body, _ in
 			try S3ListObjectsResult(xml: body)
 		}
 	}
 
+	/// - Returns: The metadata of the object, or `nil` for any 404. The response to a `HEAD` request has no body, so a missing bucket also returns `nil`.
+	func headObject(key: String) async throws -> S3ObjectHead? {
+		do {
+			return try await send(request(method: "HEAD", key: key)) { _, response in
+				S3ObjectHead(response)
+			}
+		} catch let error as S3Error where error.isObjectGone {
+			return nil
+		}
+	}
+
 	func putEmptyObject(key: String, contentType: String) async throws {
-		try await send(request(method: "PUT", key: key, headers: ["Content-Type": contentType])) { _ in }
+		try await send(request(method: "PUT", key: key, headers: ["Content-Type": contentType])) { _, _ in }
 	}
 
 	/**
 	 An object that is gone (`NoSuchKey` or 404) counts as deleted, and any other error response refuses the deletion.
 
+	 - Parameter isSentOnce: Whether a transient failure ends the deletion instead of being retried after a delay, during which another client could change what a check found.
 	 - Throws: `CancellationError` only.
 	 */
-	func deleteObject(key: String) async throws -> S3DeletionOutcome {
-		let outcome = try await deletionOutcome(of: request(method: "DELETE", key: key)) { _ in .deleted }
+	func deleteObject(key: String, isSentOnce: Bool = false) async throws -> S3DeletionOutcome {
+		let outcome = try await deletionOutcome(of: request(method: "DELETE", key: key), isSentOnce: isSentOnce) { _ in .deleted }
 		if case let .refused(.request(error as S3Error)) = outcome, error.isObjectGone {
 			return .deleted
 		}
@@ -119,14 +131,14 @@ final class S3Client: Sendable {
 	}
 
 	/// Sends a deletion request and classifies how it ended: an error response refuses the deletion, and any other failure but cancellation leaves its outcome unknown.
-	private func deletionOutcome(of request: URLRequest, result: (Data) throws -> S3DeletionOutcome) async throws -> S3DeletionOutcome {
+	private func deletionOutcome(of request: URLRequest, isSentOnce: Bool = false, result: (Data) throws -> S3DeletionOutcome) async throws -> S3DeletionOutcome {
 		var answeredBefore = false
 		do {
-			return try await send(request, onRetry: { failure in
+			return try await send(request, isSentOnce: isSentOnce, onRetry: { failure in
 				if S3Client.isErrorResponse(failure) {
 					answeredBefore = true
 				}
-			}, result: result)
+			}, result: { body, _ in try result(body) })
 		} catch let refusal as S3TransientDeletionRefusal {
 			return .refused(.members(refusal.failures))
 		} catch where S3Client.isErrorResponse(error) {
@@ -142,14 +154,14 @@ final class S3Client: Sendable {
 	}
 
 	func copyObject(sourceKey: String, targetKey: String) async throws {
-		try await send(request(method: "PUT", key: targetKey, headers: ["x-amz-copy-source": endpoint.copySource(forKey: sourceKey)])) { body in
+		try await send(request(method: "PUT", key: targetKey, headers: ["x-amz-copy-source": endpoint.copySource(forKey: sourceKey)])) { body, _ in
 			_ = try S3XML.copyETag(in: body)
 		}
 	}
 
 	/// - Parameter contentType: The content type of the object, or `nil` for the default of the server.
 	func createMultipartUpload(key: String, contentType: String?) async throws -> String {
-		return try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploads", value: nil)], headers: contentType.map { ["Content-Type": $0] } ?? [:])) { body in
+		return try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploads", value: nil)], headers: contentType.map { ["Content-Type": $0] } ?? [:])) { body, _ in
 			try S3XML.uploadID(in: body)
 		}
 	}
@@ -158,20 +170,22 @@ final class S3Client: Sendable {
 	/// - Returns: The ETag of the part.
 	func uploadPartCopy(sourceKey: String, range: String, key: String, uploadID: String, partNumber: Int) async throws -> String {
 		let query = [URLQueryItem(name: "partNumber", value: String(partNumber)), URLQueryItem(name: "uploadId", value: uploadID)]
-		return try await send(request(method: "PUT", key: key, query: query, headers: ["x-amz-copy-source": endpoint.copySource(forKey: sourceKey), "x-amz-copy-source-range": range])) { body in
+		return try await send(request(method: "PUT", key: key, query: query, headers: ["x-amz-copy-source": endpoint.copySource(forKey: sourceKey), "x-amz-copy-source-range": range])) { body, _ in
 			try S3XML.copyETag(in: body)
 		}
 	}
 
-	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart]) async throws {
+	/// - Returns: The ETag of the object, or `nil` if S3 names none.
+	func completeMultipartUpload(key: String, uploadID: String, parts: [S3CompletedPart], ifMatch eTag: String?) async throws -> String? {
 		let body = S3XML.completeMultipartUploadBody(parts: parts)
-		try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: ["Content-Type": "application/xml"], body: body)) { body in
-			try S3XML.validateCompleteMultipartUploadResult(body)
+		let headers = uploadHeaders(contentType: "application/xml", ifMatch: eTag)
+		return try await send(request(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], headers: headers, body: body)) { body, _ in
+			try S3XML.completeMultipartUploadETag(in: body)
 		}
 	}
 
 	func abortMultipartUpload(key: String, uploadID: String) async throws {
-		try await send(request(method: "DELETE", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)])) { _ in }
+		try await send(request(method: "DELETE", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)])) { _, _ in }
 	}
 
 	/**
@@ -179,15 +193,18 @@ final class S3Client: Sendable {
 
 	 The completion commits the upload, so it runs to its end, with its retries, even if the task is cancelled meanwhile. Once the upload is created, any failure or cancellation before the completion, and a failed completion, abort it after `uploadParts` returned or threw. The abort runs without cancellation, so that its retries after a transient failure still run when the upload was cancelled.
 
+	 - Parameter eTag: The ETag that the object at the key must still have when S3 completes the upload, or `nil` to replace any object.
 	 - Parameter uploadParts: Gets the upload ID and returns the uploaded parts. It must return or throw only after every part it started finished, because S3 may keep a part that completes after the abort.
+	 - Returns: The ETag of the object, or `nil` if S3 names none.
 	 */
-	func multipartUpload(key: String, contentType: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws {
+	@discardableResult
+	func multipartUpload(key: String, contentType: String?, ifMatch eTag: String?, uploadParts: (String) async throws -> [S3CompletedPart]) async throws -> String? {
 		let uploadID = try await createMultipartUpload(key: key, contentType: contentType)
 		do {
 			let parts = try await uploadParts(uploadID)
 			try Task.checkCancellation()
-			try await withoutCancellation {
-				try await self.completeMultipartUpload(key: key, uploadID: uploadID, parts: parts)
+			return try await withoutCancellation {
+				try await self.completeMultipartUpload(key: key, uploadID: uploadID, parts: parts, ifMatch: eTag)
 			}
 		} catch {
 			try? await withoutCancellation {
@@ -199,14 +216,20 @@ final class S3Client: Sendable {
 
 	// MARK: - Transfers
 
-	/// Downloads the object to `stagingURL`, at which no item may exist.
-	func download(key: String, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
+	/**
+	 Downloads the object to `stagingURL`, at which no item may exist.
+
+	 - Parameter listedETag: The ETag that the lookup before the download reported. Without it, a download that the system resumed after an interruption fails.
+	 - Throws: `URLError(.badServerResponse)` for a resumed download that may hold bytes of two versions of the object.
+	 */
+	func download(key: String, listedETag: String?, to stagingURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws {
 		let url = signer.presignedURL(method: "GET", url: endpoint.url(forKey: key), headers: [:], expiresIn: S3Client.presignedURLLifetime, date: currentDate())
 		let request = URLRequest(url: url)
 		let outcome = try await session.download(request, route: .transfer, handler: HTTPClientSupport.downloadHandler(movingTo: stagingURL, maxErrorBodyLength: HTTPClientSupport.maxErrorBodyLength), bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			_ = try S3Client.successfulBody(of: outcome)
-			guard case .file = outcome.body else {
+			let response = try HTTPClientSupport.httpResponse(of: outcome)
+			guard case .file = outcome.body, S3Client.holdsOneVersion(response, listedETag: listedETag) else {
 				throw URLError(.badServerResponse)
 			}
 		} catch {
@@ -215,14 +238,22 @@ final class S3Client: Sendable {
 		}
 	}
 
-	func upload(key: String, fromFile fileURL: URL, contentType: String, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws {
-		let url = signer.presignedURL(method: "PUT", url: endpoint.url(forKey: key), headers: ["Content-Type": contentType], expiresIn: S3Client.presignedURLLifetime, date: currentDate())
+	/// - Parameter eTag: The ETag that the object at the key must still have when S3 stores the upload, or `nil` to replace any object.
+	/// - Returns: The ETag of the object, or `nil` if S3 names none.
+	@discardableResult
+	// swiftlint:disable:next function_parameter_count
+	func upload(key: String, fromFile fileURL: URL, contentType: String, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> String? {
+		let headers = uploadHeaders(contentType: contentType, ifMatch: eTag)
+		let url = signer.presignedURL(method: "PUT", url: endpoint.url(forKey: key), headers: headers, expiresIn: S3Client.presignedURLLifetime, date: currentDate())
 		var request = URLRequest(url: url)
 		request.httpMethod = "PUT"
-		request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+		for (name, value) in headers {
+			request.setValue(value, forHTTPHeaderField: name)
+		}
 		let outcome = try await session.upload(request, fromFile: fileURL, bodyLimit: HTTPClientSupport.maxErrorBodyLength, bodyLogging: .omitted, urlLogging: .redacted, progress: progress, cancelsBeforeResume: true, onTaskCreation: onTaskCreation)
 		do {
 			_ = try S3Client.successfulBody(of: outcome)
+			return (outcome.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
 		} catch {
 			HTTPClientSupport.logFailure(of: request, urlLogging: .redacted, with: error, label: S3Client.logLabel)
 			throw error
@@ -261,17 +292,18 @@ final class S3Client: Sendable {
 	// MARK: - Requests
 
 	/**
-	 Sends a metadata request, signing each attempt afresh, and returns the result that `result` reads from the body of a successful response.
+	 Sends a metadata request, signing each attempt afresh, and returns the result that `result` reads from the body and the headers of a successful response.
 
-	 A failed attempt is retried up to three times if its failure is transient. A transient failure is a connection that couldn't be made, dropped or timed out, including DNS and TLS failures. It is also a throttling, server or timeout status or error code; for a 2xx response, the code of its `<Error>` document counts. A 2xx response whose `<Error>` document or result can't be read is transient too (`S3ResponseError.unparseableResult`), and so is a `DeleteObjects` result whose refusals all have transient codes. A retry waits for the response's `Retry-After`, capped at 60 seconds, or else for a random exponential delay. A request that failed because of the device's clock is retried once with the server's clock.
+	 A failed attempt is retried up to three times if its failure is transient. A transient failure is a connection that couldn't be made, dropped or timed out, including DNS and TLS failures. It is also a throttling, server or timeout status or error code; for a 2xx response, the code of its `<Error>` document counts. A 2xx response whose `<Error>` document or result can't be read is transient too (`S3ResponseError.unparseableResult`), and so is a `DeleteObjects` result whose refusals all have transient codes. A retry waits for the response's `Retry-After`, capped at 60 seconds, or else for a random exponential delay. A request that failed because of the device's clock is retried once with the server's clock, unless it is a `HEAD` request, whose error names no code.
 
 	 A cancelled task stops the request instead of retrying it, also during the wait before a retry. The first attempt is sent and a running attempt finishes either way.
 
+	 - Parameter isSentOnce: Whether no transient failure is retried. A request that failed because of the device's clock is still sent again.
 	 - Parameter onRetry: Gets called with each failure before the request is sent again, also before the resend with the server's clock.
 	 */
-	func send<Output>(_ request: URLRequest, onRetry: (Error) -> Void = { _ in /* Nothing observes the retries. */ }, result: (Data) throws -> Output) async throws -> Output {
+	func send<Output>(_ request: URLRequest, isSentOnce: Bool = false, onRetry: (Error) -> Void = { _ in /* Nothing observes the retries. */ }, result: (Data, HTTPURLResponse) throws -> Output) async throws -> Output {
 		let payloadHash = request.httpBody.map(S3Signer.sha256Hex) ?? S3Signer.emptyPayloadHash
-		var retryCount = 0
+		var retryCount = isSentOnce ? S3Client.maxRetryCount : 0
 		var hasCorrectedClockSkew = false
 		while true {
 			var signedRequest = request
@@ -280,7 +312,7 @@ final class S3Client: Sendable {
 			let outcome = try await session.data(signedRequest, bodyLimit: HTTPClientSupport.maxMetadataBodyLength, bodyLogging: .omitted)
 			let failure: Error
 			do {
-				return try result(S3Client.successfulBody(of: outcome))
+				return try result(S3Client.successfulBody(of: outcome), HTTPClientSupport.httpResponse(of: outcome))
 			} catch {
 				failure = error
 			}
@@ -315,6 +347,12 @@ final class S3Client: Sendable {
 		// An empty body makes URLSession send `Content-Length: 0`, which S3 requires for a PUT or POST.
 		request.httpBody = body ?? (["PUT", "POST"].contains(method) ? Data() : nil)
 		return request
+	}
+
+	private func uploadHeaders(contentType: String, ifMatch eTag: String?) -> [String: String] {
+		var headers = ["Content-Type": contentType]
+		headers["If-Match"] = eTag.map(endpoint.ifMatchValue(for:))
+		return headers
 	}
 
 	// MARK: - Clock Skew
@@ -355,6 +393,14 @@ final class S3Client: Sendable {
 		return body
 	}
 
+	/// Whether all bytes of a download with the response are known to belong to one version of the object. A download that the system resumed after an interruption ends with a 206. If the object was replaced meanwhile and the server ignores `If-Range`, as Scaleway does, the file holds bytes of both versions. The ETag of the 206 then differs from the one listed before the download. A missing ETag on either side counts as a difference.
+	private static func holdsOneVersion(_ response: HTTPURLResponse, listedETag: String?) -> Bool {
+		guard response.statusCode == 206 else {
+			return true
+		}
+		return listedETag != nil && response.value(forHTTPHeaderField: "ETag") == listedETag
+	}
+
 	private static func isTransient(_ error: Error) -> Bool {
 		switch error {
 		case let urlError as URLError:
@@ -366,6 +412,20 @@ final class S3Client: Sendable {
 		default:
 			return false
 		}
+	}
+}
+
+/// The metadata of an object from the headers of the response to a `HEAD` request.
+struct S3ObjectHead {
+	/// In whole seconds, whereas a listing can name fractions of a second.
+	let lastModified: Date?
+	let size: Int?
+	let eTag: String?
+
+	init(_ response: HTTPURLResponse) {
+		self.lastModified = response.value(forHTTPHeaderField: "Last-Modified").flatMap(Date.date(fromRFC822:))
+		self.size = response.value(forHTTPHeaderField: "Content-Length").flatMap { Int($0) }
+		self.eTag = response.value(forHTTPHeaderField: "ETag")
 	}
 }
 

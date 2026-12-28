@@ -92,6 +92,9 @@ extension UnitTests {
 				RouteCase(name: "upload", response: DropboxMockResponse.file(name: "a.txt", tagged: false), expectedRoute: "files/upload", expectedArgument: ["path": "/a.txt", "mode": "overwrite", "autorename": false, "mute": false, "strict_conflict": true], expectedContentType: "application/octet-stream", expectedBody: "content") {
 					_ = try await client.upload(from: fileURL, path: "/a.txt", mode: .overwrite, progress: nil, onTaskCreation: nil)
 				},
+				RouteCase(name: "upload of revision", response: DropboxMockResponse.file(name: "a.txt", tagged: false), expectedRoute: "files/upload", expectedArgument: ["path": "/a.txt", "mode": [".tag": "update", "update": "0123456789abcdef"], "autorename": false, "mute": false, "strict_conflict": true], expectedContentType: "application/octet-stream", expectedBody: "content") {
+					_ = try await client.upload(from: fileURL, path: "/a.txt", mode: .update(rev: "0123456789abcdef"), progress: nil, onTaskCreation: nil)
+				},
 				RouteCase(name: "start", response: #"{"session_id":"SESSION"}"#, expectedRoute: "files/upload_session/start", expectedArgument: ["close": false], expectedContentType: "application/octet-stream", expectedBody: "") {
 					let sessionID = try await client.startUploadSession()
 					#expect(sessionID == "SESSION")
@@ -412,13 +415,15 @@ extension DropboxClient {
 
 enum DropboxMockResponse {
 	static let serverModified = "2026-10-21T08:15:38Z"
+	static let rev = "0123456789abcdef"
 
-	static func file(name: String, size: Int = 7, tagged: Bool = true) -> String {
-		return #"{\#(tagged ? #"".tag":"file","# : "")"name":"\#(name)","id":"id:\#(name)","size":\#(size),"server_modified":"\#(serverModified)","client_modified":"\#(serverModified)","rev":"0123456789abcdef"}"#
+	static func file(name: String, size: Int = 7, rev: String = rev, tagged: Bool = true) -> String {
+		return #"{\#(tagged ? #"".tag":"file","# : "")"name":"\#(name)","id":"id:\#(name)","size":\#(size),"server_modified":"\#(serverModified)","client_modified":"\#(serverModified)","rev":"\#(rev)"}"#
 	}
 
-	static func folder(name: String) -> String {
-		return #"{".tag":"folder","name":"\#(name)","id":"id:\#(name)"}"#
+	/// - Parameter id: The folder's ID, which defaults to one made from its name.
+	static func folder(name: String, id: String? = nil) -> String {
+		return #"{".tag":"folder","name":"\#(name)","id":"\#(id ?? "id:\(name)")"}"#
 	}
 
 	static func listing(_ entries: [String], cursor: String = "CURSOR", hasMore: Bool = false) -> String {

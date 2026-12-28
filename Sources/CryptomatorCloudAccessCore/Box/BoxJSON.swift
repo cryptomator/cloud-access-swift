@@ -12,6 +12,8 @@ import Foundation
 struct BoxEntry: Decodable, Sendable {
 	let type: String
 	let id: String
+	/// Box returns it whatever fields a request names.
+	let eTag: String?
 	let name: String?
 	let size: Int64?
 	let modifiedAt: String?
@@ -23,6 +25,7 @@ struct BoxEntry: Decodable, Sendable {
 	private enum CodingKeys: String, CodingKey {
 		case type
 		case id
+		case eTag = "etag"
 		case name
 		case size
 		case modifiedAt = "modified_at"

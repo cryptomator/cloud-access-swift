@@ -56,14 +56,14 @@ struct MutationGuardCase: Sendable {
 			case .moveFileOfFolder: return { try await $0.moveFile(from: CloudPath("/folder"), to: CloudPath("/renamed")) }
 			case .moveFolderOfFile: return { try await $0.moveFolder(from: CloudPath("/file.txt"), to: CloudPath("/renamed")) }
 			case .createFolderInFile: return { try await $0.createFolder(at: CloudPath("/file.txt/sub")) }
-			case .uploadFileIntoFile: return { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt/sub"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			case .uploadFileIntoFile: return { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt/sub"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 			case .moveFileIntoFile: return { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/file.txt/sub")) }
 			case .moveFolderIntoFile: return { try await $0.moveFolder(from: CloudPath("/folder"), to: CloudPath("/file.txt/sub")) }
 			case .createFolderBelowFileMidPath: return { try await $0.createFolder(at: CloudPath("/file.txt/x/new")) }
 			case .missingSourceOntoExistingTarget: return { try await $0.moveFile(from: CloudPath("/missing.txt"), to: CloudPath("/file.txt")) }
 			case .missingSourceIntoMissingParent: return { try await $0.moveFile(from: CloudPath("/missing.txt"), to: CloudPath("/missing/file.txt")) }
 			case .createFolderAtRoot: return { try await $0.createFolder(at: .root) }
-			case .uploadFileToRoot: return { _ = try await $0.uploadFile(from: localURL, to: .root, replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			case .uploadFileToRoot: return { _ = try await $0.uploadFile(from: localURL, to: .root, mode: .replace, progress: nil, onTaskCreation: nil) }
 			case .moveFileToRoot: return { try await $0.moveFile(from: CloudPath("/file.txt"), to: .root) }
 			case .moveFolderToRoot: return { try await $0.moveFolder(from: CloudPath("/folder"), to: .root) }
 			case .deleteFileOfRoot: return { try await $0.deleteFile(at: .root) }
@@ -132,7 +132,7 @@ enum MutationGuardCases {
 			("fetchItemList", { _ = try await $0.fetchItemList(forFolderAt: $1, withPageToken: nil) }),
 			("fetchItemList with a page token", { _ = try await $0.fetchItemList(forFolderAt: $1, withPageToken: "token") }),
 			("downloadFile", { _ = try await $0.downloadFile(from: $1, to: downloadURL, progress: nil, onTaskCreation: nil) }),
-			("uploadFile", { _ = try await $0.uploadFile(from: localURL, to: $1, replaceExisting: true, progress: nil, onTaskCreation: nil) }),
+			("uploadFile", { _ = try await $0.uploadFile(from: localURL, to: $1, mode: .replace, progress: nil, onTaskCreation: nil) }),
 			("createFolder", { try await $0.createFolder(at: $1) }),
 			("deleteFile", { try await $0.deleteFile(at: $1) }),
 			("deleteFolder", { try await $0.deleteFolder(at: $1) }),

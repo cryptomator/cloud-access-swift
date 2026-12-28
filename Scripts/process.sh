@@ -16,7 +16,12 @@ final_status=0
 function process_output() {
   printf '\n# Running %s\n' "$1"
   local start=$(date +%s)
-  local output=$(eval "$2" 2>&1)
+  local output
+  local exit_status=0
+  output=$(eval "$2" 2>&1) || exit_status=$?
+  if [[ -z "$output" && "$exit_status" -ne 0 ]]; then
+    output="$1 exited with status $exit_status."
+  fi
   if [[ ! -z "$output" ]]; then
     printf -- '---\n%s\n---\n' "$output"
     final_status=1
@@ -48,7 +53,9 @@ function lint_staged_swift() {
   scratch=$(export_staged_swift 'Sources/*.swift' 'Tests/*.swift') || return 1
   if [ -n "$(find "$scratch" -name '*.swift' -print -quit)" ]; then
     # Run from the scratch tree with the configuration copied there, because SwiftLint lints the configuration's own `included` paths instead of a path outside its directory.
-    cp .swiftlint.yml "$scratch/" && (cd "$scratch" && swiftlint lint --quiet) | sed "s|^.*/$(basename "$scratch")/||"
+    # Without the cache, because it is keyed by path and the scratch tree's path is never used again.
+    # A failure status is printed, because the pipe drops it.
+    cp .swiftlint.yml "$scratch/" && (cd "$scratch" && swiftlint lint --quiet --no-cache || echo "SwiftLint exited with status $?.") | sed "s|^.*/$(basename "$scratch")/||"
   fi
   rm -rf "$scratch"
 }
@@ -72,7 +79,7 @@ if [ "$staged_mode" = true ]; then
   process_output "SwiftLint" "lint_staged_swift"
   process_output "Workflow YAML parse" "parse_staged_workflows"
   if [[ "$final_status" -gt 0 ]]; then
-    printf '\nChanges werde made or are required. Please review the output above for further details.\n'
+    printf '\nChanges were made or are required. Please review the output above for further details.\n'
   fi
 else
   # With --quiet alone, SwiftFormat names neither the file nor the rule, and without it, even a clean run prints output, which counts as a failure.

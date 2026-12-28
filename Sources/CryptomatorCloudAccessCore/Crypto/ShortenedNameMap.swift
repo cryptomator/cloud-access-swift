@@ -57,9 +57,9 @@ func isBase32(_ string: String, count: Int) -> Bool {
 	return bytes.count == count && bytes.allSatisfy { (UInt8(ascii: "A") ... UInt8(ascii: "Z")).contains($0) || (UInt8(ascii: "2") ... UInt8(ascii: "7")).contains($0) }
 }
 
-/// Returns the hash that a long name shortens to, without the extension: the SHA-1 of the name's NFC form in UTF-8, in the given encoding.
+/// Returns the hash that a long name shortens to, without the extension: the SHA-1 of the name's UTF-8 bytes, in the given encoding. As in Cryptomator's desktop and Android apps, the name isn't normalized, so another spelling of it in a name file has another hash.
 func shortenedNameHash(of originalName: String, encoding: FileNameEncoding) -> String {
-	let digest = Data(Insecure.SHA1.hash(data: Data(originalName.precomposedStringWithCanonicalMapping.utf8)))
+	let digest = Data(Insecure.SHA1.hash(data: Data(originalName.utf8)))
 	switch encoding {
 	case .base32:
 		return digest.base32EncodedString()

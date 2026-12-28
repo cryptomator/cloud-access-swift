@@ -134,6 +134,27 @@ extension UnitTests {
 			#expect(!isNetworkConnectionError(error))
 		}
 
+		// MARK: - TCP connections
+
+		@Test(arguments: [TCPConnectionError.closedByPeer, .timedOut, .unreachable(underlying: POSIXError(.ECONNREFUSED))])
+		func tcpConnectionErrorIsNetworkConnectionError(error: TCPConnectionError) {
+			#expect(isNetworkConnectionError(error))
+			#expect(isNetworkConnectionError(NSError(domain: "com.example.test", code: 100, userInfo: [NSUnderlyingErrorKey: error])))
+		}
+
+		@Test
+		func urlErrorDecidesBeforeTCPConnectionError() {
+			let error = URLError(.badURL, userInfo: [NSUnderlyingErrorKey: TCPConnectionError.closedByPeer])
+			#expect(!isNetworkConnectionError(error))
+		}
+
+		/// The HTTP providers see these errors too, and their results must not depend on what a provider with its own connection needs.
+		@Test
+		func otherErrorsOfTCPConnectionsAreNoNetworkConnectionErrors() {
+			#expect(!isNetworkConnectionError(POSIXError(.ECONNREFUSED)))
+			#expect(!isNetworkConnectionError(LocalNetworkAccessDeniedError()))
+		}
+
 		// MARK: - Conversion
 
 		@Test

@@ -42,7 +42,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: PCloudMockResponse.result(2041))
 			]
 
-			await #expect(throws: PCloudError.apiError(code: 2041, message: "Error 2041.")) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: PCloudError.apiError(code: 2041, message: "Error 2041.")) { try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }
 		}
 
 		/// Each API error code that a method maps, scripted after the listings that resolve its paths.
@@ -54,7 +54,7 @@ extension UnitTests {
 			let rootWithFile = PCloudProviderTestResponse.rootWithFile
 			let cases = [
 				ProviderCase(name: "stat", responses: [rootWithFile, PCloudMockResponse.result(2009)], operation: { _ = try await $0.fetchItemMetadata(at: CloudPath("/file.txt")) }, expected: CloudProviderError.itemNotFound),
-				ProviderCase(name: "listfolder of an upload's parent", responses: [PCloudMockResponse.result(2005)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.parentFolderDoesNotExist),
+				ProviderCase(name: "listfolder of an upload's parent", responses: [PCloudMockResponse.result(2005)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.parentFolderDoesNotExist),
 				ProviderCase(name: "listfolder of a folder", responses: [rootWithFolder, PCloudMockResponse.result(2005)], operation: { _ = try await $0.fetchItemMetadata(at: CloudPath("/folder")) }, expected: CloudProviderError.itemNotFound),
 				ProviderCase(name: "listfolder of a listing", responses: [rootWithFolder, PCloudMockResponse.result(2005)], operation: { _ = try await $0.fetchItemList(forFolderAt: CloudPath("/folder"), withPageToken: nil) }, expected: CloudProviderError.itemNotFound),
 				ProviderCase(name: "listfolder of a path", responses: [rootWithFolder, PCloudMockResponse.result(2005)], operation: { _ = try await $0.fetchItemMetadata(at: CloudPath("/folder/file.txt")) }, expected: CloudProviderError.itemNotFound),
@@ -68,8 +68,8 @@ extension UnitTests {
 				ProviderCase(name: "createfolder 2004", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2004)], operation: { try await $0.createFolder(at: CloudPath("/folder")) }, expected: CloudProviderError.itemAlreadyExists),
 				ProviderCase(name: "createfolder 2002", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2002)], operation: { try await $0.createFolder(at: CloudPath("/folder")) }, expected: CloudProviderError.parentFolderDoesNotExist),
 				ProviderCase(name: "createfolder 2008", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2008)], operation: { try await $0.createFolder(at: CloudPath("/folder")) }, expected: CloudProviderError.quotaInsufficient),
-				ProviderCase(name: "uploadfile 2005", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2005)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.parentFolderDoesNotExist),
-				ProviderCase(name: "uploadfile 2008", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2008)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.quotaInsufficient),
+				ProviderCase(name: "uploadfile 2005", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2005)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.parentFolderDoesNotExist),
+				ProviderCase(name: "uploadfile 2008", responses: [PCloudMockResponse.folder(id: 0), PCloudMockResponse.result(2008)], operation: { _ = try await $0.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: nil) }, expected: CloudProviderError.quotaInsufficient),
 				ProviderCase(name: "renamefile 2005", responses: [rootWithFile, rootWithFile, PCloudMockResponse.result(2005)], operation: { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/renamed.txt")) }, expected: CloudProviderError.parentFolderDoesNotExist),
 				ProviderCase(name: "renamefile 2009", responses: [rootWithFile, rootWithFile, PCloudMockResponse.result(2009)], operation: { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/renamed.txt")) }, expected: CloudProviderError.itemNotFound),
 				ProviderCase(name: "renamefile 2008", responses: [rootWithFile, rootWithFile, PCloudMockResponse.result(2008)], operation: { try await $0.moveFile(from: CloudPath("/file.txt"), to: CloudPath("/renamed.txt")) }, expected: CloudProviderError.quotaInsufficient),
@@ -135,8 +135,8 @@ extension UnitTests {
 			let fileMetadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
 			let folderMetadata = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
 
-			PCloudProviderTestResponse.assertMetadata(fileMetadata, name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7)
-			PCloudProviderTestResponse.assertMetadata(folderMetadata, name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, size: nil)
+			PCloudProviderTestResponse.assertMetadata(fileMetadata, cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7, version: CloudItemVersion("9876543210987654321"))
+			PCloudProviderTestResponse.assertMetadata(folderMetadata, cloudPath: CloudPath("/folder"), itemType: .folder, size: nil, version: nil)
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -152,8 +152,8 @@ extension UnitTests {
 
 			#expect(itemList.items.count == 2)
 			#expect(itemList.nextPageToken == nil)
-			PCloudProviderTestResponse.assertMetadata(itemList.items[0], name: "file.txt", cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7)
-			PCloudProviderTestResponse.assertMetadata(itemList.items[1], name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, size: nil)
+			PCloudProviderTestResponse.assertMetadata(itemList.items[0], cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7, version: CloudItemVersion("9876543210987654321"))
+			PCloudProviderTestResponse.assertMetadata(itemList.items[1], cloudPath: CloudPath("/folder"), itemType: .folder, size: nil, version: nil)
 			#expect(URLProtocolMock.requestHandler.isEmpty, "The listed file was resolved through another listing")
 		}
 
@@ -185,7 +185,7 @@ extension UnitTests {
 			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/folder"))
 			await #expect(throws: PCloudError.unexpectedContent) { try await provider.fetchItemList(forFolderAt: CloudPath("/folder"), withPageToken: nil) }
 
-			PCloudProviderTestResponse.assertMetadata(metadata, name: "folder", cloudPath: CloudPath("/folder"), itemType: .folder, size: nil)
+			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/folder"), itemType: .folder, size: nil, version: nil)
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -199,7 +199,7 @@ extension UnitTests {
 
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/b"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "2")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "2")
 		}
 
 		@Test(arguments: [false, true])
@@ -212,8 +212,8 @@ extension UnitTests {
 
 			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
-			PCloudProviderTestResponse.assertMetadata(metadata, name: "x", cloudPath: CloudPath("/x"), itemType: .folder, size: nil)
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/x"), itemType: .folder, size: nil, version: nil)
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
 		}
 
 		@Test(arguments: [false, true])
@@ -228,7 +228,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
 			#expect(itemList.items.map(\.itemType) == (fileFirst ? [.file, .folder] : [.folder, .file]))
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
 		}
 
 		@Test
@@ -244,7 +244,7 @@ extension UnitTests {
 			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["fileid"] == "5")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == "5")
 		}
 
 		@Test
@@ -259,7 +259,29 @@ extension UnitTests {
 			await #expect(throws: (any Error).self) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 			_ = try await provider.fetchItemMetadata(at: CloudPath("/x"))
 
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "3")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "3")
+		}
+
+		/// The file overwrites the folder of its name in the first of three groups, and the listing's last group is incomplete.
+		@Test
+		func listingCachesItemsOfEveryGroupAndFolderOfSameName() async throws {
+			let requests = RequestRecorder()
+			let groupSize = provider.directoryContentCache.maxElementsPerSave
+			let files = (1 ... 2 * groupSize).map { PCloudMockResponse.fileEntry(id: UInt64(100 + $0), name: "file\($0)") }
+			let children = [PCloudMockResponse.folderEntry(id: 3, name: "x"), PCloudMockResponse.fileEntry(id: 5, name: "x")] + files
+			let fileNumbers = [1, groupSize, 2 * groupSize]
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: children)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 3, name: "x"), onRequest: requests.record)
+			] + fileNumbers.map { URLProtocolMock.handler(body: PCloudMockResponse.file(id: UInt64(100 + $0), name: "file\($0)"), onRequest: requests.record) }
+
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+			for name in ["x"] + fileNumbers.map({ "file\($0)" }) {
+				_ = try await provider.fetchItemMetadata(at: CloudPath("/\(name)"))
+			}
+
+			let parameters = try requests.requests.map { try URLProtocolMock.queryParameters(of: $0) }
+			#expect(parameters.map { $0["folderid"] ?? $0["fileid"] } == ["3"] + fileNumbers.map { "\(100 + $0)" })
 		}
 
 		@Test
@@ -278,7 +300,7 @@ extension UnitTests {
 			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFileAndFolderNamedX(fileFirst: true))]
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { _ = try await provider.uploadFile(from: localURL, to: CloudPath("/x"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { _ = try await provider.uploadFile(from: localURL, to: CloudPath("/x"), mode: .replace, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -310,7 +332,7 @@ extension UnitTests {
 			]
 			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
 
-			await #expect(throws: CloudProviderError.itemAlreadyExists) { _ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/x"), replaceExisting: true, progress: nil, onTaskCreation: nil) }
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { _ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/x"), mode: .replace, progress: nil, onTaskCreation: nil) }
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -344,6 +366,437 @@ extension UnitTests {
 			}
 		}
 
+		// MARK: - Items That Left Their Path
+
+		@Test(arguments: CheckedRead.allCases)
+		func unchangedItemIsReadWithoutFurtherRequest(read: CheckedRead) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, name: "/", contents: [PCloudMockResponse.folderEntry(id: 7, name: "parent")]), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 7, name: "parent", parentFolderID: 0, contents: [read.entry(id: 5)]), onRequest: requests.record),
+				URLProtocolMock.handler(body: read.answer(id: 5, parentFolderID: 7), onRequest: requests.record)
+			] + read.transferHandlers(onLinkRequest: requests.record)
+
+			let items = try await perform(read, on: provider, inFolderAt: CloudPath("/parent"))
+
+			#expect(items.map(\.version) == [read.version(id: 5)])
+			#expect(try sentCommands(requests) == ["/listfolder 0", "/listfolder 7", read.command(id: 5)] + (read == .download ? ["/getfilelink 5"] : []))
+			#expect(sleeps.durations.isEmpty)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The lookup accepts either normalization of a name, so the read must not take the other one for another name.
+		@Test
+		func nameInOtherNormalizationIsNoMismatch() async throws {
+			let decomposedName = "e\u{301}.txt"
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: decomposedName)])),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: decomposedName))
+			]
+
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/\u{E9}.txt"))
+
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Another device renamed the item or moved it to the folder 9, and then created another item at the path.
+		@Test(arguments: CheckedRead.allCases, [false, true])
+		func readOfItemThatLeftPathReturnsNewItem(read: CheckedRead, isRename: Bool) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let movedAnswer = URLProtocolMock.handler(body: isRename ? read.answer(id: 5, name: "renamed", parentFolderID: 0) : read.answer(id: 5, parentFolderID: 9), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [read.entry(id: 5)])),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [read.entry(id: 8)]), onRequest: requests.record),
+				URLProtocolMock.handler(body: read.answer(id: 8, parentFolderID: 0), onRequest: requests.record)
+			] + read.transferHandlers(onLinkRequest: requests.record)
+
+			let items = try await perform(read, on: provider, inFolderAt: .root)
+
+			#expect(items.map(\.version) == [read.version(id: 8)])
+			#expect(try sentCommands(requests) == Array(repeating: read.command(id: 5), count: 3) + ["/listfolder 0", read.command(id: 8)] + (read == .download ? ["/getfilelink 8"] : []))
+			#expect(sleeps.durations == [.milliseconds(500), .milliseconds(1500)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// For about a second after a move, pCloud can still report the item at its old place.
+		@Test(arguments: [1, 2])
+		func readWaitsUntilPCloudReportsMovedItemAtPath(outdatedAnswers: Int) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let outdatedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "old.txt"), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile)]
+				+ Array(repeating: outdatedAnswer, count: outdatedAnswers)
+				+ [URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5), onRequest: requests.record)]
+
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7, version: CloudItemVersion("9876543210987654321"))
+			#expect(try sentCommands(requests) == Array(repeating: "/stat 5", count: outdatedAnswers + 1))
+			#expect(sleeps.durations == Array([.milliseconds(500), .milliseconds(1500)].prefix(outdatedAnswers)))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		@Test
+		func downloadOfFileThatLeftPathRequestsNoLinkAndLeavesNoFile() async throws {
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: SleepRecorder()))
+			let requests = RequestRecorder()
+			let localURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+			let movedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "renamed.txt"), onRequest: requests.record)
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				movedAnswer
+			]
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.downloadFile(from: CloudPath("/file.txt"), to: localURL, progress: nil, onTaskCreation: nil) }
+
+			#expect(try sentCommands(requests) == ["/stat 5", "/stat 5", "/stat 5", "/listfolder 0", "/stat 5"])
+			#expect(!FileManager.default.fileExists(atPath: localURL.path))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The file moves away while the download waits for the link to serve the reported version.
+		@Test
+		func downloadChecksRepeatedMetadataBeforeItUsesLink() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let contentRequests = RequestRecorder()
+			let movedAnswer = URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, name: "renamed.txt", hash: 2))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/old", hash: 1)),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 8, name: "file.txt", hash: 3)])),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 8, hash: 3)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/new", hash: 3)),
+				URLProtocolMock.handler(body: "content", onRequest: contentRequests.record)
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("3"))
+			#expect(contentRequests.requests.map(\.url?.path) == ["/new"])
+			#expect(sleeps.durations == [.milliseconds(250), .milliseconds(500), .milliseconds(1500)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only the root's child and the new folder's child are saved, not the child in the three answers for the moved folder.
+		@Test
+		func listingOfFolderThatLeftPathFillsNoSnapshot() async throws {
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: SleepRecorder()), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
+			let movedAnswer = URLProtocolMock.handler(body: CheckedRead.listing.answer(id: 5, name: "renamed", parentFolderID: 0))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [CheckedRead.listing.entry(id: 5)])),
+				movedAnswer,
+				movedAnswer,
+				movedAnswer,
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [CheckedRead.listing.entry(id: 8)])),
+				URLProtocolMock.handler(body: CheckedRead.listing.answer(id: 8, parentFolderID: 0))
+			]
+			_ = try await provider.fetchItemList(forFolderAt: .root, withPageToken: nil)
+
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/folder"), withPageToken: nil)
+
+			#expect(cache.saveCount == 2)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		// MARK: - Uploads of a Version
+
+		/// A second device can save the file between the caller's lookup and the upload, so the condition is the hash of the caller's version, not the one that the upload's own lookup returned.
+		@Test
+		func uploadOfOutdatedVersionSendsItsHashAndDeletesConflictedCopy() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithChangedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedCopy(id: 9), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 9), onRequest: requests.record)
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(version)) }
+
+			let sent = requests.requests
+			try #require(sent.map(\.url?.path) == ["/uploadfile", "/stat", "/deletefile"])
+			#expect(try URLProtocolMock.queryParameter("ifhash", of: sent[0]) == "9876543210987654321")
+			#expect(try URLProtocolMock.queryParameter("fileid", of: sent[1]) == "9")
+			#expect(try URLProtocolMock.formParameters(of: sent[2])["fileid"] == "9")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Another device renames, edits or moves the copy before the process gets to delete it, or its state can't be read. A failed look isn't repeated, because that would delay the refusal. The queue's last response would answer a deletion or a repeated look.
+		@Test(arguments: [
+			PCloudMockResponse.conflictedCopy(id: 9, name: "file (conflicted).txt"),
+			PCloudMockResponse.conflictedCopy(id: 9, hash: 2),
+			PCloudMockResponse.conflictedCopy(id: 9, parentFolderID: 7),
+			PCloudMockResponse.result(2009),
+			PCloudMockResponse.result(5000)
+		])
+		func conflictedCopyThatIsNotAsUploadedStays(currentCopy: String) async {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithChangedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9)),
+				URLProtocolMock.handler(body: currentCopy),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 9))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(CloudItemVersion("1"))) }
+
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// Without a hash, an edited copy would look unchanged. The queue's last response would answer a request about the copy.
+		@Test
+		func conflictedCopyWithoutHashStays() async {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithChangedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9, hash: nil)),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedCopy(id: 9))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(CloudItemVersion("1"))) }
+
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test(arguments: [(CloudUploadMode.createOnly, nil), (.replace, nil), (.replaceVersion(CloudItemVersion("9876543210987654321")), "9876543210987654321")] as [(CloudUploadMode, String?)])
+		func onlyUploadOfVersionIsConditionalAndNoneReportsVersion(mode: CloudUploadMode, ifHash: String?) async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: mode == .createOnly ? PCloudMockResponse.folder(id: 0) : PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5), onRequest: requests.record)
+			]
+
+			let metadata = try await upload(mode: mode)
+
+			PCloudProviderTestResponse.assertMetadata(metadata, cloudPath: CloudPath("/file.txt"), itemType: .file, size: 7, version: nil)
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("ifhash", of: $0) } == [ifHash])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Only the key `conflicted` and another identifier together mark a copy. An unmarked file with another identifier was created, because the version's file was deleted meanwhile. The queue's last response would answer a deletion.
+		@Test(arguments: [
+			(PCloudMockResponse.conflictedFile(id: 5), UInt64(5)),
+			(PCloudMockResponse.uploadedFile(id: 8, name: "file [conflicted].txt"), UInt64(8))
+		])
+		func uploadOfVersionThatStoredNoCopySucceeds(response: String, fileID: UInt64) async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: response),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: fileID), onRequest: requests.record)
+			]
+
+			_ = try await upload(mode: .replaceVersion(CloudItemVersion("9876543210987654321")))
+			#expect(URLProtocolMock.requestHandler.count == 1)
+			_ = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(requests.requests.map(\.url?.path) == ["/stat"])
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == String(fileID))
+		}
+
+		/// The queue's last response would answer a repeated deletion.
+		@Test
+		func failedDeletionOfConflictedCopyIsLoggedOnceAndRefusalIsThrown() async {
+			let logCapture = LogCapture.start()
+			defer {
+				logCapture.stop()
+			}
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithChangedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedCopy(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.result(5000)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 9))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(CloudItemVersion("1"))) }
+
+			#expect(logCapture.messages.count(where: { $0.hasPrefix("PCloudCloudProvider: deleteConflictedCopy(9) failed with error:") }) == 1)
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		@Test
+		func cancelledUploadStillDeletesConflictedCopyAndThrowsRefusal() async throws {
+			let tokenSource = PausingTokenSource(pausedCall: 3)
+			let provider = try PCloudCloudProvider(client: .mocked(tokenSource: tokenSource))
+			let localURL = try makeLocalFile(in: tmpDirURL, named: "local.txt")
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithChangedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedCopy(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 9))
+			]
+
+			let task = Task {
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .replaceVersion(CloudItemVersion("1")), progress: nil, onTaskCreation: nil)
+			}
+			await tokenSource.entered.wait()
+			task.cancel()
+			tokenSource.resume()
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await cancellingValue(of: task) }
+			#expect(tokenSource.wasCancelled == false)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Another file takes the path before the upload's own lookup or during the transfer.
+		@Test(arguments: [true, false])
+		func lookupAfterRefusalReportsFileThatTookPath(beforeUpload: Bool) async throws {
+			let requests = RequestRecorder()
+			let rootWithOtherFile = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 6, name: "file.txt", hash: 2)])
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: beforeUpload ? rootWithOtherFile : PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedFile(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.conflictedCopy(id: 9)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 9), onRequest: requests.record),
+				URLProtocolMock.handler(body: rootWithOtherFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 6, hash: 2), onRequest: requests.record)
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(version)) }
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(requests.requests.map(\.url?.path) == ["/deletefile", "/stat"])
+			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["fileid"] == "9")
+			#expect(try requests.requests.last.map { try URLProtocolMock.queryParameter("fileid", of: $0) } == "6")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// pCloud ignores the condition at a free name, so the upload would create the file. The file that the listing lacks was deleted, renamed or moved to another folder.
+		@Test(arguments: [PCloudMockResponse.result(2009), PCloudMockResponse.file(id: 5, name: "renamed.txt"), PCloudMockResponse.file(id: 5, parentFolderID: 3)])
+		func versionOfMissingFileIsRefusedWithoutUploadAndLookedUpAgain(cachedFile: String) async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: cachedFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 6, name: "file.txt", hash: 2)])),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 6, hash: 2))
+			]
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(version)) }
+			let metadata = try await provider.fetchItemMetadata(at: CloudPath("/file.txt"))
+
+			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// pCloud's listing can leave out a file for a moment after its upload.
+		@Test
+		func uploadOfVersionReplacesFileThatListingStillLacks() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5), onRequest: requests.record)
+			]
+			_ = try await upload(mode: .createOnly)
+			let version = try #require(await provider.fetchItemMetadata(at: CloudPath("/file.txt")).version)
+
+			_ = try await upload(mode: .replaceVersion(version))
+
+			let sent = requests.requests
+			try #require(sent.map(\.url?.path) == ["/listfolder", "/stat", "/uploadfile"])
+			#expect(try URLProtocolMock.queryParameter("fileid", of: sent[1]) == "5")
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Without the look at the file, pCloud would replace it. The queue's last response would answer the upload or the move.
+		@Test(arguments: [false, true])
+		func fileThatListingStillLacksTakesItsName(isMove: Bool) async throws {
+			let source = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 6, name: "source.txt")])
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
+			] + (isMove ? [URLProtocolMock.handler(body: source)] : []) + [
+				URLProtocolMock.handler(body: source),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5)),
+				URLProtocolMock.handler(body: isMove ? PCloudMockResponse.file(id: 6) : PCloudMockResponse.uploadedFile(id: 5))
+			]
+			_ = try await upload(mode: .createOnly)
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) {
+				if isMove {
+					try await provider.moveFile(from: CloudPath("/source.txt"), to: CloudPath("/file.txt"))
+				} else {
+					_ = try await upload(mode: .createOnly)
+				}
+			}
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// A failed look at the file doesn't prove that its name is free. The queue's last response would answer the upload, which would replace the file.
+		@Test
+		func failedLookAtFileThatListingLacksStopsUpload() async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5)),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0)),
+				URLProtocolMock.handler(body: PCloudMockResponse.result(2003)),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
+			]
+			_ = try await upload(mode: .createOnly)
+
+			await #expect(throws: PCloudError.apiError(code: 2003, message: "Error 2003.")) { try await upload(mode: .createOnly) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
+		/// pCloud numbers folders and files separately, so a `stat` of the folder's ID could answer for any file.
+		@Test
+		func cachedFolderThatListingLacksIsNotLookedUpAsFile() async throws {
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFolder),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0), onRequest: requests.record),
+				URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 4), onRequest: requests.record)
+			]
+			_ = try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil)
+
+			try await provider.createFolder(at: CloudPath("/folder"))
+
+			#expect(requests.requests.map(\.url?.path) == ["/listfolder", "/createfolder"])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// pCloud could take an unreadable hash for no condition. The queue's last response would answer an upload.
+		@Test
+		func versionThatIsNoHashIsRefusedWithoutUpload() async {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
+			]
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await upload(mode: .replaceVersion(CloudItemVersion(""))) }
+			#expect(URLProtocolMock.requestHandler.count == 1)
+		}
+
 		// MARK: - Paging
 
 		@Test
@@ -359,7 +812,7 @@ extension UnitTests {
 			#expect(secondPage.items.map(\.name) == ["c", "d"])
 			#expect(thirdPage.items.map(\.name) == ["e"])
 			#expect(thirdPage.nextPageToken == nil)
-			PCloudProviderTestResponse.assertMetadata(thirdPage.items[0], name: "e", cloudPath: CloudPath("/e"), itemType: .file, size: 7)
+			PCloudProviderTestResponse.assertMetadata(thirdPage.items[0], cloudPath: CloudPath("/e"), itemType: .file, size: 7, version: CloudItemVersion("9876543210987654321"))
 		}
 
 		/// An item whose name is no single path component gets no snapshot position, because a gap in the positions would drop a later item from the pages. It gets no cached identifier either, so that it shadows no path and doesn't replace the cached root.
@@ -377,7 +830,7 @@ extension UnitTests {
 			#expect(firstPage.items.map(\.name) == ["a", "b"])
 			#expect(secondPage.items.map(\.name) == ["c"])
 			#expect(secondPage.nextPageToken == nil)
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["0"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["0"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -440,11 +893,14 @@ extension UnitTests {
 
 		@Test
 		func failedFillLeavesNoRows() async throws {
+			let cache = try SaveCountingDirectoryContentCache(cache: DirectoryContentDBCache(in: TemporaryDirectory(), maxPageSize: .max))
+			let provider = try PCloudCloudProvider(client: .mocked(), temporaryDirectory: TemporaryDirectory(), directoryContentCache: cache)
 			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: "a.txt"), #"{"isfolder":false,"name":"b.txt","modified":1792056600,"size":7}"#]))]
 
 			await #expect(throws: PCloudError.unexpectedContent) { try await provider.fetchItemList(forFolderAt: CloudPath("/"), withPageToken: nil) }
 
-			try assertDirectoryContentCacheIsEmpty(provider.directoryContentCache)
+			#expect(cache.saveCount == 1)
+			try assertDirectoryContentCacheIsEmpty(cache.cache)
 		}
 
 		@Test
@@ -526,6 +982,87 @@ extension UnitTests {
 
 		// MARK: - Transfers
 
+		/// Right after a replacement, the link can still serve the old version. The file can also be replaced after the metadata was read.
+		@Test(arguments: [(2, 1), (1, 2)] as [(UInt64, UInt64)])
+		func downloadRequestsMetadataAndLinkAgainUntilTheyNameSameVersion(reportedHash: UInt64, linkedHash: UInt64) async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, modified: 1_792_056_500, hash: reportedHash)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/first", hash: linkedHash)),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/second", hash: 2)),
+				URLProtocolMock.handler(body: "content", onRequest: requests.record)
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(metadata.lastModifiedDate == Date(timeIntervalSince1970: 1_792_056_600))
+			#expect(requests.requests.map(\.url?.path) == ["/second"])
+			#expect(sleeps.durations == [.milliseconds(250)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The app would otherwise take the old content for current and later overwrite the newer version with it.
+		@Test
+		func downloadThroughLinkOfOtherVersionReportsNeitherDateNorVersion() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			let requests = RequestRecorder()
+			let attempts = (1 ... 5).flatMap { [URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)), URLProtocolMock.handler(body: PCloudMockResponse.fileLink(path: "/\($0)", hash: 1))] }
+			URLProtocolMock.requestHandler = [URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile)] + attempts + [URLProtocolMock.handler(body: "content", onRequest: requests.record)]
+			let downloadURL = tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory)
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: downloadURL, progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(metadata.lastModifiedDate == nil)
+			#expect(metadata.size == 7)
+			#expect(try String(contentsOf: downloadURL, encoding: .utf8) == "content")
+			#expect(requests.requests.map(\.url?.path) == ["/5"])
+			#expect(sleeps.durations == [.milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2)])
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// Without both hashes, nothing tells whether the link serves the reported version, so the download doesn't wait for a match.
+		@Test
+		func downloadWithoutReportedHashKeepsDate() async throws {
+			let sleeps = SleepRecorder()
+			let provider = try PCloudCloudProvider(client: .mocked(sleeps: sleeps))
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2).replacingOccurrences(of: #","hash":2"#, with: "")),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink(hash: 1)),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == nil)
+			#expect(metadata.lastModifiedDate == Date(timeIntervalSince1970: 1_792_056_600))
+			#expect(sleeps.durations.isEmpty)
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
+		/// The version comes from the metadata request before the download. Without a hash in the link, the content can still be older.
+		@Test
+		func downloadReportsVersionOfPrecedingMetadataRequest() async throws {
+			URLProtocolMock.requestHandler = [
+				URLProtocolMock.handler(body: PCloudProviderTestResponse.rootWithFile),
+				URLProtocolMock.handler(body: PCloudMockResponse.file(id: 5, hash: 2)),
+				URLProtocolMock.handler(body: PCloudMockResponse.fileLink()),
+				URLProtocolMock.handler(body: "content")
+			]
+
+			let metadata = try await provider.downloadFile(from: CloudPath("/file.txt"), to: tmpDirURL.appending(component: "file.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)
+
+			#expect(metadata.version == CloudItemVersion("2"))
+			#expect(URLProtocolMock.requestHandler.isEmpty)
+		}
+
 		@Test
 		func downloadFileAwaitsOnTaskCreationBeforeResumingTask() async throws {
 			let provider = provider
@@ -554,7 +1091,7 @@ extension UnitTests {
 			]
 
 			let metadata = try await cancellingValue(of: Task {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: probe.onTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: probe.onTaskCreation())
 			})
 
 			probe.expectAwaited()
@@ -585,7 +1122,7 @@ extension UnitTests {
 			]
 
 			await expectCancelledBeforeResume {
-				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), replaceExisting: false, progress: nil, onTaskCreation: cancellingOnTaskCreation())
+				try await provider.uploadFile(from: localURL, to: CloudPath("/file.txt"), mode: .createOnly, progress: nil, onTaskCreation: cancellingOnTaskCreation())
 			}
 		}
 
@@ -612,7 +1149,7 @@ extension UnitTests {
 				URLProtocolMock.handler(body: PCloudMockResponse.uploadedFile(id: 5))
 			]
 
-			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+			_ = try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 
 			assertTransferProgress(fractions.withLock { $0 })
 			#expect(progress.fractionCompleted == 1)
@@ -674,7 +1211,7 @@ extension UnitTests {
 			}
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFile(at: CloudPath("/folder/x")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["8"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["8"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -782,7 +1319,7 @@ extension UnitTests {
 
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.deleteFolder(at: CloudPath("/folder/y")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["8"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["8"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -854,7 +1391,7 @@ extension UnitTests {
 			}
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: CloudPath("/folder")) }
 
-			#expect(try requests.requests.map { try URLProtocolMock.formParameters(of: $0)["folderid"] } == ["0"])
+			#expect(try requests.requests.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == ["0"])
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
@@ -944,11 +1481,36 @@ extension UnitTests {
 			await #expect(throws: CloudProviderError.itemNotFound) { try await provider.fetchItemMetadata(at: cloudPath) }
 
 			#expect(requests.requests.map(\.url?.path) == ["/listfolder"])
-			#expect(try requests.requests.first.map(URLProtocolMock.formParameters)?["folderid"] == "0")
+			#expect(try requests.requests.first.map { try URLProtocolMock.queryParameter("folderid", of: $0) } == "0")
 			#expect(URLProtocolMock.requestHandler.isEmpty)
 		}
 
 		// MARK: - Helpers
+
+		private func upload(mode: CloudUploadMode) async throws -> CloudItemMetadata {
+			return try await provider.uploadFile(from: makeLocalFile(in: tmpDirURL, named: "local.txt"), to: CloudPath("/file.txt"), mode: mode, progress: nil, onTaskCreation: nil)
+		}
+
+		/// Performs the read on the item of its name in the folder. Returns the listed items for a listing, and otherwise the metadata of the item.
+		private func perform(_ read: CheckedRead, on provider: PCloudCloudProvider, inFolderAt folderPath: CloudPath) async throws -> [CloudItemMetadata] {
+			let cloudPath = folderPath.appendingPathComponent(read.name)
+			switch read {
+			case .fileMetadata, .folderMetadata:
+				return try await [provider.fetchItemMetadata(at: cloudPath)]
+			case .listing:
+				return try await provider.fetchItemList(forFolderAt: cloudPath, withPageToken: nil).items
+			case .download:
+				return try await [provider.downloadFile(from: cloudPath, to: tmpDirURL.appending(component: "download.txt", directoryHint: .notDirectory), progress: nil, onTaskCreation: nil)]
+			}
+		}
+
+		/// The commands of the reads that were sent, each with the identifier that it names.
+		private func sentCommands(_ recorder: RequestRecorder) throws -> [String] {
+			return try recorder.requests.map { request in
+				let identifier = try URLProtocolMock.queryParameter("fileid", of: request) ?? URLProtocolMock.queryParameter("folderid", of: request)
+				return try "\(#require(request.url).path) \(#require(identifier))"
+			}
+		}
 
 		/// Runs `operation` until its request is paused at its login, runs `intervening` meanwhile, and then lets the request go on, so that its response is processed after `intervening`.
 		private func runningWhilePaused<Value: Sendable>(_ tokenSource: PausingTokenSource, _ operation: @escaping @Sendable () async throws -> Value, intervening: () async throws -> Void) async throws -> Value {
@@ -988,6 +1550,52 @@ extension UnitTests {
 	}
 }
 
+/// A read that compares pCloud's answer with the path, with the responses that it gets. The hash of a file, or of a listing's only child, is the identifier of the item that the answer is about.
+enum CheckedRead: CaseIterable {
+	case fileMetadata
+	case folderMetadata
+	case listing
+	case download
+
+	private var isOfFolder: Bool {
+		return self == .folderMetadata || self == .listing
+	}
+
+	var name: String {
+		return isOfFolder ? "folder" : "file.txt"
+	}
+
+	/// The item in the listing of its folder.
+	func entry(id: UInt64) -> String {
+		return isOfFolder ? PCloudMockResponse.folderEntry(id: id, name: name) : PCloudMockResponse.fileEntry(id: id, name: name, hash: id)
+	}
+
+	/// The answer to the request that `command(id:)` names.
+	func answer(id: UInt64, name: String? = nil, parentFolderID: UInt64) -> String {
+		if isOfFolder {
+			return PCloudMockResponse.folder(id: id, name: name ?? self.name, parentFolderID: parentFolderID, contents: [PCloudMockResponse.fileEntry(id: 100, name: "child", hash: id)])
+		}
+		return PCloudMockResponse.file(id: id, name: name ?? self.name, parentFolderID: parentFolderID, hash: id)
+	}
+
+	func command(id: UInt64) -> String {
+		return isOfFolder ? "/listfolder \(id)" : "/stat \(id)"
+	}
+
+	/// The version of what the read returns for the item, which is `nil` for a folder.
+	func version(id: UInt64) -> CloudItemVersion? {
+		return self == .folderMetadata ? nil : CloudItemVersion(String(id))
+	}
+
+	/// The responses that a download gets after its metadata.
+	func transferHandlers(onLinkRequest: @escaping @Sendable (URLRequest) -> Void) -> [@Sendable (URLRequest) throws -> (HTTPURLResponse, Data?)] {
+		guard self == .download else {
+			return []
+		}
+		return [URLProtocolMock.handler(body: PCloudMockResponse.fileLink(), onRequest: onLinkRequest), URLProtocolMock.handler(body: "content")]
+	}
+}
+
 /// A mutation whose request is the last of `responses`.
 private struct MutationRequestCase: Sendable {
 	let name: String
@@ -1004,6 +1612,8 @@ private struct ProviderCase<Expected: Error & Equatable>: Sendable {
 
 private enum PCloudProviderTestResponse {
 	static let rootWithFile = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: "file.txt")])
+	/// The listing's file is another version than the default one of `PCloudMockResponse`.
+	static let rootWithChangedFile = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.fileEntry(id: 5, name: "file.txt", hash: 2)])
 	static let rootWithFolder = PCloudMockResponse.folder(id: 0, contents: [PCloudMockResponse.folderEntry(id: 3, name: "folder")])
 
 	static let isListing: @Sendable (URLSessionTask) -> Bool = { $0.originalRequest?.url?.path == "/listfolder" }
@@ -1030,12 +1640,13 @@ private enum PCloudProviderTestResponse {
 		]
 	}
 
-	static func assertMetadata(_ metadata: CloudItemMetadata, name: String, cloudPath: CloudPath, itemType: CloudItemType, size: Int?, sourceLocation: SourceLocation = #_sourceLocation) {
-		#expect(name == metadata.name, sourceLocation: sourceLocation)
+	static func assertMetadata(_ metadata: CloudItemMetadata, cloudPath: CloudPath, itemType: CloudItemType, size: Int?, version: CloudItemVersion?, sourceLocation: SourceLocation = #_sourceLocation) {
+		#expect(cloudPath.lastPathComponent == metadata.name, sourceLocation: sourceLocation)
 		#expect(cloudPath == metadata.cloudPath, sourceLocation: sourceLocation)
 		#expect(itemType == metadata.itemType, sourceLocation: sourceLocation)
 		#expect(Date(timeIntervalSince1970: 1_792_056_600) == metadata.lastModifiedDate, sourceLocation: sourceLocation)
 		#expect(size == metadata.size, sourceLocation: sourceLocation)
+		#expect(version == metadata.version, sourceLocation: sourceLocation)
 	}
 }
 

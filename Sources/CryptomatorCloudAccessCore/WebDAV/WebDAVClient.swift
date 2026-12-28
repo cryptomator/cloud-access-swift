@@ -54,9 +54,11 @@ final class WebDAVClient: Sendable {
 		return try await webDAVSession.performDownloadTask(with: request, to: localURL, progress: progress, onTaskCreation: onTaskCreation)
 	}
 
-	func PUT(url: URL, fileURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> (HTTPURLResponse, Data?) {
+	/// - Parameter eTag: The ETag that the file at the URL must still have when the server replaces it, or `nil` to replace any file.
+	func PUT(url: URL, fileURL: URL, ifMatch eTag: String?, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> (HTTPURLResponse, Data?) {
 		var request = URLRequest(url: url)
 		request.httpMethod = "PUT"
+		request.setValue(eTag, forHTTPHeaderField: "If-Match")
 		return try await webDAVSession.performUploadTask(with: request, fromFile: fileURL, progress: progress, onTaskCreation: onTaskCreation)
 	}
 

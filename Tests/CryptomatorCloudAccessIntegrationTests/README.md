@@ -1,6 +1,6 @@
 # Integration Tests
 
-Test the individual `CloudProvider` implementations against the live API of the respective cloud.
+Test the individual `CloudProvider` implementations against the live API of the respective cloud. The SFTP tests run against servers that a script starts (see [SFTP](#sftp)).
 
 ## Secrets
 
@@ -33,13 +33,21 @@ export S3_REGION=...
 export WEBDAV_BASE_URL=...
 export WEBDAV_USERNAME=...
 export WEBDAV_PASSWORD=...
+export SMB_HOST=...
+export SMB_PORT=...
+export SMB_SHARE=...
+export SMB_ENCRYPTED_SHARE=...
+export SMB_USERNAME=...
+export SMB_PASSWORD=...
+# printed by Scripts/start-sftp-test-server.sh
+export SFTP_...=...
 ```
 
 The tests read this file when they run, so a build needs no secrets and a changed secret needs no rebuild. They don't run the file as a script but read only its `export KEY=value` lines, skipping empty lines and lines starting with `#`. A line whose value a shell would expand, unescape or split (a `$`, a backslash, an unquoted space or `~`) fails every test that needs a secret, and the error names the line's number. Put a value in single quotes if it holds anything but letters, digits and `_./:+=@%,-`.
 
 CI writes every value in single quotes, so a secret that CI passes can't hold a single quote.
 
-The tests find the file through the path of their own source, so they have to run on the machine that built them. CI writes the file from its secrets before it runs the tests.
+The tests find the file through the path of their own source, so they have to run on the machine that built them. Before it runs the tests, CI writes the file from its secrets and appends what `Scripts/start-sftp-test-server.sh` prints.
 
 ### How to Get the Secrets
 
@@ -127,6 +135,35 @@ The SharePoint tests authenticate as an app of the test tenant with the client c
 
 To get the access token and API host name for pCloud, sign in once in a debug build of the iOS app whose `PCloudSetup` gets a storage like the one in the Google Drive section. Make the storage print the `accessToken` of the saved JSON as `PCLOUD_ACCESS_TOKEN` and its `apiHost` as `PCLOUD_HTTP_API_HOST_NAME`.
 
+#### S3
+
+`S3_URL` must be an ordinary endpoint of AWS, Cloudflare R2, Scaleway or OVHcloud, whose host `S3Endpoint` recognizes as supporting conditional writes. Files on any other host, e.g. a FIPS endpoint of AWS, have no version, so the tests of `CloudUploadMode.replaceVersion` fail there.
+
+#### WebDAV
+
+The server must report strong ETags and honor `If-Match` for a `PUT`, as Nextcloud does. Without strong ETags, files have no version, so all tests of `CloudUploadMode.replaceVersion` fail. If the server only ignores `If-Match`, `WebDAVTests.versionSavedDuringUploadIsKept` fails.
+
+#### SMB
+
+The SMB tests need a Samba server with two shares of the same folder, of which `SMB_ENCRYPTED_SHARE` requires encryption (`server smb encrypt = required`). It must offer SMB 2.0.2 to 3.1.1 and must not lock the account after wrong passwords, because the tests send some.
+
+CI starts such a server itself with `Scripts/start-samba-test-server.sh`, which needs Homebrew's `samba`. It serves a temporary folder and appends the variables to `.integration-test-secrets.sh`, so CI has no secrets for SMB. The script is made for a machine that is discarded after the job: the server keeps running. To test locally, run it in a virtual machine, pass the address under which the tests reach that machine as `SMB_HOST`, and copy the lines that it appends into your own secrets file. The conformance tests also run against the file sharing of macOS, but `SMBTests` doesn't, because that server offers no SMB 3.1.1 and replaces a file that is open.
+
+#### SFTP
+
+The SFTP tests need no account. `Scripts/start-sftp-test-server.sh` starts the servers on the machine that runs it and prints all their secrets, which you append to the secrets file:
+
+```sh
+venv="$(mktemp -d)"
+python3 -m venv "$venv"
+"$venv/bin/pip" install --require-hashes -r Scripts/sftp-test-server/requirements.txt
+Scripts/start-sftp-test-server.sh --with-python "$venv/bin/python3" >> .integration-test-secrets.sh
+```
+
+`Scripts/start-sftp-test-server.sh --stop` ends them and deletes their files. Then remove the lines from the secrets file, because the next start prints new ones. Without `--with-python`, the tests that sign in with a password fail.
+
+The servers give whoever has a printed key or the password access to your user account. They listen only on this machine unless you pass `--listen`. To keep them off your machine, run the script in a macOS virtual machine or on another Mac with `--listen <its address>`, and copy what it prints into the secrets file here.
+
 ## Running the Tests
 
 The tests are Swift Testing suites that run in parallel in one process, so the tests of a provider share its credentials and fixtures. A backend is a provider combined with a vault format (`plain`, `vf6`, `vf8`) and is named by a token like `pcloud-vf8`. The conformance tests in `CloudProviderConformanceTests.swift` run once per selected backend.
@@ -153,15 +190,17 @@ A conformance test takes `IntegrationBackend.selected` as its arguments, or a su
 
 - The read-only tree at `context.treeRoot` (`test 0…4.txt` and `testFolder` with `EmptySubfolder` and `test 0…4.txt`) is built once per backend and read by all of its tests in parallel, so it must not be changed.
 - A test that changes anything works in a folder of its own from `context.makeSandbox()` and creates its items with `createPrerequisiteFolder(at:)` and `uploadPrerequisite(_:to:)`, which wait until the item is visible. `sandboxPath()` returns a unique path without creating anything.
-- Remote calls come before the expectations, because a retried test keeps the issues it recorded. For the same reason, expected errors go through `expectCloudProviderError(_:sourceLocation:_:)`, which rethrows a transient error instead of recording it. Use `eventually(on:_:)` to wait out the visibility lag after a change.
+- Remote calls come before the expectations, because a retried test keeps the issues it recorded. For the same reason, expected errors go through `expectCloudProviderError(_:sourceLocation:_:)` or, for any other error type, `expectError(_:sourceLocation:_:)`, which rethrow a transient error instead of recording it. Use `eventually(on:_:)` to wait out the visibility lag after a change.
 
 A test that has to cross an upload threshold or a chunk boundary lowers that threshold or chunk length through the provider's internal init parameter, as far as the cloud allows, instead of transferring files of the default size. The permit budget (see Retries) includes the transfer, which a slow uplink can't finish for files of several MiB.
+
+What another device does while an upload runs is tested per provider, because where a test can hold an upload back depends on the provider. The helpers are in `Support/`: `CompetingSave.swift` for another version of the file, and `DeletedUploadFolder.swift` for the deletion of its folder. Both hold the upload back with a `CompetingChange`, which a provider's own test can use for any other change, such as moving a folder to Google Drive's trash.
 
 The conformance tests check only what `CloudProvider` promises. Behavior that they can't observe through it, such as an upload session or a download URL, needs a provider-specific suite. Such a suite is nested in `IntegrationTests.ProviderSpecific`, so it runs within the sweep and cleanup of the run. It is gated with `.enabled(if: IntegrationBackend.isSelected(.<provider>))`. Its name is the provider token followed by `Tests`, compared case-insensitively, e.g. `S3Tests` or `GoogleDriveTests`, because `Scripts/run-integration-tests.sh` re-runs a failed test with the provider whose token it derives from the name. The script tests fail for a suite whose name doesn't match the provider it is gated on. A test that needs no fixture runs its body through `withIntegrationRetries(on:_:)`, which retries and bounds it the same way.
 
 Record issues only inside a test's body. An issue that the run's teardown or a shared fixture build records counts against no test or against the wrong one (see [Issues Outside a Test](../../Scripts/integration-tests/README.md#issues-outside-a-test)).
 
-To add a provider, add a case to `IntegrationProvider` and create its providers in `IntegrationProvider+Factory.swift`. Read its secrets through `IntegrationTestSecrets`, add them to the sample above, and add each to the `env` of the step in `.github/workflows/build.yml` that writes the secrets file, with the prefix `SECRET_`.
+To add a provider, add a case to `IntegrationProvider` and create its providers in `IntegrationProvider+Factory.swift`. Read its secrets through `IntegrationTestSecrets`, add them to the sample above, and add each to the `env` of the step in `.github/workflows/build.yml` that writes the secrets file, with the prefix `SECRET_`. A provider whose server CI starts itself (SMB) needs none there.
 
 ## Retries
 

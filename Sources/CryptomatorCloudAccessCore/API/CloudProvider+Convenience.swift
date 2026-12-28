@@ -33,8 +33,8 @@ public extension CloudProvider {
 	 Convenience wrapper for `uploadFile()` that ignores the progress and the underlying task.
 	 */
 	@concurrent
-	func uploadFile(from localURL: URL, to cloudPath: CloudPath, replaceExisting: Bool) async throws -> CloudItemMetadata {
-		try await uploadFile(from: localURL, to: cloudPath, replaceExisting: replaceExisting, progress: nil, onTaskCreation: nil)
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode) async throws -> CloudItemMetadata {
+		try await uploadFile(from: localURL, to: cloudPath, mode: mode, progress: nil, onTaskCreation: nil)
 	}
 
 	/**
@@ -73,13 +73,17 @@ public extension CloudProvider {
 
 	/**
 	 Convenience wrapper for `deleteFile()` that also satisfies if the item is not present.
+
+	 A vault provider also throws `CloudProviderError.itemNotFound` when another device replaced the folder of the file, although the new folder can hold a file of the name. The error is therefore rethrown if an item exists at the path.
 	 */
 	@concurrent
 	func deleteFileIfExisting(at cloudPath: CloudPath) async throws {
 		do {
 			try await deleteFile(at: cloudPath)
 		} catch CloudProviderError.itemNotFound {
-			return
+			if try await checkForItemExistence(at: cloudPath) {
+				throw CloudProviderError.itemNotFound
+			}
 		}
 	}
 

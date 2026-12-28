@@ -159,6 +159,55 @@ extension UnitTests {
 			#expect(S3Endpoint.relocatedURL(endpointURL, toRegion: "eu-central-1")?.absoluteString == "http://s3.eu-central-1.amazonaws.com:8080/prefix?x=1")
 		}
 
+		// MARK: - Conditional Writes
+
+		@Test
+		func onlyKnownStorageHostsSupportConditionalWrites() throws {
+			let account = "0123456789abcdef0123456789abcdef"
+			let cases: [(host: String, isSupported: Bool)] = [
+				("s3.amazonaws.com", true),
+				("s3.eu-central-1.amazonaws.com", true),
+				("S3.EU-CENTRAL-1.AMAZONAWS.COM", true),
+				("s3.dualstack.eu-central-1.amazonaws.com", true),
+				("s3.cn-north-1.amazonaws.com.cn", true),
+				("s3.dualstack.cn-north-1.amazonaws.com.cn", true),
+				("\(account).r2.cloudflarestorage.com", true),
+				("\(account).eu.r2.cloudflarestorage.com", true),
+				("s3.fr-par.scw.cloud", true),
+				("s3.gra.io.cloud.ovh.net", true),
+				("www.example.com", false),
+				("notamazonaws.com", false),
+				("s3.eu-central-1.notamazonaws.com", false),
+				("s3.eu-central-1.amazonaws.com.example.com", false),
+				("s3.execute-api.eu-central-1.amazonaws.com", false),
+				("s3-website.eu-central-1.amazonaws.com", false),
+				("s3-fips.us-east-1.amazonaws.com", false),
+				("s3-accelerate.amazonaws.com", false),
+				("s3-us-west-2.amazonaws.com", false),
+				("bucket.s3.eu-central-1.amazonaws.com", false),
+				("r2.cloudflarestorage.com", false),
+				("bucket.\(account).r2.cloudflarestorage.com", false),
+				("s3-website.fr-par.scw.cloud", false),
+				("bucket.s3.fr-par.scw.cloud", false),
+				("s3xfr-par.scw.cloud", false),
+				("s3.gra.perf.cloud.ovh.net", false),
+				("s3.gra.cloud.ovh.net", false),
+				("s3-website.gra.io.cloud.ovh.net", false)
+			]
+			for (host, isSupported) in cases {
+				#expect(try makeEndpoint(endpointURL: "https://\(host)", bucket: "mybucket").supportsConditionalWrites == isSupported, "\(host)")
+			}
+		}
+
+		/// The requests go to a host that looks like an R2 account's, but only because of the bucket's name.
+		@Test
+		func bucketNameDoesNotMakeHostSupportConditionalWrites() throws {
+			let bucket = "0123456789abcdef0123456789abcdef"
+			let endpoint = try makeEndpoint(endpointURL: "https://r2.cloudflarestorage.com", bucket: bucket)
+			#expect(endpoint.url(forKey: "file.txt").host() == "\(bucket).r2.cloudflarestorage.com")
+			#expect(!endpoint.supportsConditionalWrites)
+		}
+
 		// MARK: - Helpers
 
 		private func url(endpointURL: String, bucket: String, key: String, forcePathStyle: Bool? = nil) throws -> String {

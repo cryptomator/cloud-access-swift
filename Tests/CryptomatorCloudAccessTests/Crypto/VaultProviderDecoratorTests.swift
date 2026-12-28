@@ -74,13 +74,17 @@ enum VaultTestFormat: CaseIterable, CustomTestStringConvertible {
 		}
 	}
 
-	/// Returns the format's decorator, stacked onto the provider directly.
-	func makeDecorator(provider: CloudProvider, cryptor: VaultCryptor) throws -> any CloudProvider {
-		switch self {
-		case .vf6:
+	/// Returns the format's decorator, stacked onto the provider as `stacking` says.
+	func makeDecorator(provider: CloudProvider, cryptor: VaultCryptor, stacking: Stacking = .plain) throws -> any CloudProvider {
+		switch (self, stacking) {
+		case (.vf6, .plain):
 			return try VaultFormat6ProviderDecorator(provider: provider, vaultPath: Self.vaultPath, cryptor: cryptor)
-		case .vf7:
+		case (.vf6, .shortening):
+			return try VaultFormat6ProviderDecorator(shortening: VaultFormat6ShorteningProviderDecorator(delegate: provider, vaultPath: Self.vaultPath), vaultPath: Self.vaultPath, cryptor: cryptor)
+		case (.vf7, .plain):
 			return try VaultFormat7ProviderDecorator(provider: provider, vaultPath: Self.vaultPath, cryptor: cryptor)
+		case (.vf7, .shortening):
+			return try VaultFormat7ProviderDecorator(shortening: VaultFormat7ShorteningProviderDecorator(delegate: provider, vaultPath: Self.vaultPath), vaultPath: Self.vaultPath, cryptor: cryptor)
 		}
 	}
 
@@ -197,7 +201,7 @@ enum PathDerivingOperation: CaseIterable, CustomTestStringConvertible {
 			_ = try await provider.downloadFile(from: cloudPath, to: localURL)
 		case .uploadFile:
 			try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-			_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: false)
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .createOnly)
 		}
 	}
 }
@@ -247,7 +251,7 @@ enum PathCheckingOperation: CaseIterable, CustomTestStringConvertible {
 			try await provider.moveFolder(from: cloudPath, to: CloudPath("/Directory 2"))
 		case .uploadFile:
 			try "cleartext1".write(to: localURL, atomically: true, encoding: .utf8)
-			_ = try await provider.uploadFile(from: localURL, to: cloudPath, replaceExisting: true)
+			_ = try await provider.uploadFile(from: localURL, to: cloudPath, mode: .replace)
 		case .createFolder:
 			try await provider.createFolder(at: cloudPath)
 		case .moveFileTo:
@@ -255,6 +259,170 @@ enum PathCheckingOperation: CaseIterable, CustomTestStringConvertible {
 		case .moveFolderTo:
 			try await provider.moveFolder(from: CloudPath("/Directory 1"), to: cloudPath)
 		}
+	}
+}
+
+/// A mutation of an item in `Directory 1`, or into it.
+enum ReplacedFolderMutation: CaseIterable, CustomTestStringConvertible {
+	case deleteFile
+	case deleteFolder
+	case moveFileFrom
+	case moveFolderFrom
+	case uploadFile
+	case createFolder
+	case moveFileInto
+	case moveFolderInto
+
+	var testDescription: String {
+		return "\(self)"
+	}
+
+	var expectedError: CloudProviderError {
+		switch self {
+		case .deleteFile, .deleteFolder, .moveFileFrom, .moveFolderFrom:
+			return .itemNotFound
+		case .uploadFile, .createFolder, .moveFileInto, .moveFolderInto:
+			return .parentFolderDoesNotExist
+		}
+	}
+
+	func run(on provider: CloudProvider, localDirectoryURL: URL) async throws {
+		switch self {
+		case .deleteFile:
+			try await provider.deleteFile(at: CloudPath("/Directory 1/File 3"))
+		case .deleteFolder:
+			try await provider.deleteFolder(at: CloudPath("/Directory 1/Directory 2"))
+		case .moveFileFrom:
+			try await provider.moveFile(from: CloudPath("/Directory 1/File 3"), to: CloudPath("/File 3"))
+		case .moveFolderFrom:
+			try await provider.moveFolder(from: CloudPath("/Directory 1/Directory 2"), to: CloudPath("/Directory 2"))
+		case .uploadFile:
+			_ = try await provider.uploadFile(from: makeLocalFile(in: localDirectoryURL, content: "cleartext1"), to: CloudPath("/Directory 1/File 3"), mode: .replace)
+		case .createFolder:
+			try await provider.createFolder(at: CloudPath("/Directory 1/Directory 1"))
+		case .moveFileInto:
+			try await provider.moveFile(from: CloudPath("/File 1"), to: CloudPath("/Directory 1/File 1"))
+		case .moveFolderInto:
+			try await provider.moveFolder(from: CloudPath("/Directory 2"), to: CloudPath("/Directory 1/Directory 1"))
+		}
+	}
+}
+
+/// A mutation into `Directory 1` that fails after its first remote change.
+enum FailingMutation: CaseIterable, CustomTestStringConvertible {
+	case uploadFile
+	case createFolder
+	case moveFileToLongName
+	case moveFolder
+
+	var testDescription: String {
+		return "\(self)"
+	}
+
+	func run(on provider: CloudProvider, localURL: URL) async throws {
+		switch self {
+		case .uploadFile:
+			_ = try await provider.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), mode: .createOnly)
+		case .createFolder:
+			try await provider.createFolder(at: CloudPath("/Directory 1/Directory 1"))
+		case .moveFileToLongName:
+			try await provider.moveFile(from: CloudPath("/File 1"), to: CloudPath("/Directory 1/File 4 (Long)"))
+		case .moveFolder:
+			try await provider.moveFolder(from: CloudPath("/Directory 1/Directory 2"), to: CloudPath("/Directory 1/Directory 1"))
+		}
+	}
+}
+
+/// Forwards every call to a vault mock, and lets another device act during one of them, after it took effect. A failing upload, folder creation or move takes effect and then runs the closure and throws, like that of a provider which notices only afterwards that another device deleted the folder. A listing reads its page and then runs the closure before it returns.
+private final class InterruptedProvider: CloudProvider {
+	private typealias Interruption = @Sendable () async throws -> Void
+
+	private struct Interruptions {
+		var listing: Interruption?
+		var upload: Interruption?
+		var mutation: Interruption?
+	}
+
+	private let mock: CloudProviderMock
+	private let interruptions = OSAllocatedUnfairLock(initialState: Interruptions())
+
+	init(_ mock: CloudProviderMock) {
+		self.mock = mock
+	}
+
+	func failNextMutation(after interruption: @escaping @Sendable () async throws -> Void) {
+		interruptions.withLock { $0.mutation = interruption }
+	}
+
+	func interruptNextListing(_ interruption: @escaping @Sendable () async throws -> Void) {
+		interruptions.withLock { $0.listing = interruption }
+	}
+
+	func interruptNextUpload(_ interruption: @escaping @Sendable () async throws -> Void) {
+		interruptions.withLock { $0.upload = interruption }
+	}
+
+	private func failOnce() async throws {
+		let interruption = interruptions.withLock { $0.mutation.take() }
+		if let interruption {
+			try await interruption()
+			throw CloudProviderError.parentFolderDoesNotExist
+		}
+	}
+
+	@concurrent
+	func fetchItemMetadata(at cloudPath: CloudPath) async throws -> CloudItemMetadata {
+		return try await mock.fetchItemMetadata(at: cloudPath)
+	}
+
+	@concurrent
+	func fetchItemList(forFolderAt cloudPath: CloudPath, withPageToken pageToken: String?) async throws -> CloudItemList {
+		let itemList = try await mock.fetchItemList(forFolderAt: cloudPath, withPageToken: pageToken)
+		let interruption = interruptions.withLock { $0.listing.take() }
+		try await interruption?()
+		return itemList
+	}
+
+	@concurrent
+	func downloadFile(from cloudPath: CloudPath, to localURL: URL, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionDownloadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		return try await mock.downloadFile(from: cloudPath, to: localURL, progress: progress, onTaskCreation: onTaskCreation)
+	}
+
+	@concurrent
+	func uploadFile(from localURL: URL, to cloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+		let metadata = try await mock.uploadFile(from: localURL, to: cloudPath, mode: mode, progress: progress, onTaskCreation: onTaskCreation)
+		let interruption = interruptions.withLock { $0.upload.take() }
+		try await interruption?()
+		try await failOnce()
+		return metadata
+	}
+
+	@concurrent
+	func createFolder(at cloudPath: CloudPath) async throws {
+		try await mock.createFolder(at: cloudPath)
+		try await failOnce()
+	}
+
+	@concurrent
+	func deleteFile(at cloudPath: CloudPath) async throws {
+		try await mock.deleteFile(at: cloudPath)
+	}
+
+	@concurrent
+	func deleteFolder(at cloudPath: CloudPath) async throws {
+		try await mock.deleteFolder(at: cloudPath)
+	}
+
+	@concurrent
+	func moveFile(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await mock.moveFile(from: sourceCloudPath, to: targetCloudPath)
+		try await failOnce()
+	}
+
+	@concurrent
+	func moveFolder(from sourceCloudPath: CloudPath, to targetCloudPath: CloudPath) async throws {
+		try await mock.moveFolder(from: sourceCloudPath, to: targetCloudPath)
+		try await failOnce()
 	}
 }
 
@@ -510,7 +678,7 @@ extension UnitTests {
 			let rootDirId = try cryptor.encryptDirId(Data())
 			let provider = CloudProviderMock(folders: ["pathToVault/d/\(rootDirId.prefix(2))/\(rootDirId.dropFirst(2))"], files: [:])
 			let decorator = try format.makeDecorator(provider: provider, cryptor: cryptor)
-			_ = try await decorator.uploadFile(from: cleartextURL, to: cloudPath, replaceExisting: false)
+			_ = try await decorator.uploadFile(from: cleartextURL, to: cloudPath, mode: .createOnly)
 			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
 			let progress = Progress(totalUnitCount: 1)
 			// The transfer makes up the first 79.9 % of the progress, the decryption the following 20 %.
@@ -540,7 +708,7 @@ extension UnitTests {
 			let transfer = SuspendedTransfer()
 			fixture.provider.transferHook = transfer.run
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await transfer.suspended.wait()
 			#expect(progress.fractionCompleted > 0)
@@ -564,7 +732,7 @@ extension UnitTests {
 			let transfer = SuspendedTransfer()
 			fixture.provider.transferHook = transfer.run
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 3"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await transfer.suspended.wait()
 			transfer.resume(with: .failure(CloudProviderError.quotaInsufficient))
@@ -583,7 +751,7 @@ extension UnitTests {
 				withUnsafeCurrentTask { $0?.cancel() }
 			}
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), replaceExisting: false)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File 1"), mode: .createOnly)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			#expect(!fixture.provider.calls.contains("uploadFile"))
@@ -602,7 +770,7 @@ extension UnitTests {
 				}
 			}
 			let upload = Task {
-				try await decorator.uploadFile(from: localURL, to: CloudPath("/File"), replaceExisting: false, progress: progress, onTaskCreation: nil)
+				try await decorator.uploadFile(from: localURL, to: CloudPath("/File"), mode: .createOnly, progress: progress, onTaskCreation: nil)
 			}
 			await #expect(throws: CancellationError.self) { try await cancellingValue(of: upload) }
 			progressObserver.invalidate()
@@ -623,7 +791,7 @@ extension UnitTests {
 			fixture.cryptor.encryptContentHook = { cleartextURL, _ in
 				encryptedURLs.withLock { $0.append(cleartextURL) }
 			}
-			_ = try await fixture.decorator.uploadFile(from: linkURL, to: CloudPath("/File 3"), replaceExisting: false)
+			_ = try await fixture.decorator.uploadFile(from: linkURL, to: CloudPath("/File 3"), mode: .createOnly)
 			#expect(encryptedURLs.withLock { $0 }.map(\.lastPathComponent) == ["target"])
 		}
 
@@ -635,7 +803,7 @@ extension UnitTests {
 				try FileManager.default.createSymbolicLink(at: sourceURL, withDestinationURL: tmpDirURL.appending(component: "missing", directoryHint: .notDirectory))
 			}
 			await #expect(throws: sourceIsFolder ? CloudProviderError.itemTypeMismatch : .itemNotFound) {
-				try await fixture.decorator.uploadFile(from: sourceURL, to: CloudPath("/Directory 1/File"), replaceExisting: false)
+				try await fixture.decorator.uploadFile(from: sourceURL, to: CloudPath("/Directory 1/File"), mode: .createOnly)
 			}
 			#expect(fixture.provider.calls == [])
 		}
@@ -798,12 +966,13 @@ extension UnitTests {
 		// MARK: - Moves
 
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
-		func moveFolderWithMoveCompletedUpdatesCacheAndRethrows(format: VaultTestFormat, stacking: Stacking) async throws {
+		func moveFolderWithMoveCompletedDropsCachedDirIdsAndRethrows(format: VaultTestFormat, stacking: Stacking) async throws {
 			let fixture = try format.makeFixture(stacking: stacking)
 			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("dir1-id".utf8))
+			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 2"), dirId: Data("stale-id".utf8))
 			fixture.provider.mutationFailure = CloudProviderMock.failing(format.referenceMoveCall, with: CloudProviderError.moveCompletedWithSourceRemaining)
 			await #expect(throws: CloudProviderError.moveCompletedWithSourceRemaining) { try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2")) }
-			#expect(try Data("dir1-id".utf8) == fixture.dirIdCache.get(CloudPath("/Directory 2")))
+			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
 		}
 
@@ -819,16 +988,17 @@ extension UnitTests {
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 		}
 
-		/// A folder created at the uncached source once the move took effect caches its own dir ID there, which the move must not cache for its target. Over a cached source, that write would replace a dir ID and advance the generation, which refuses the target's write anyway.
-		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
-		func moveFolderLeavesTargetUncachedDespiteFolderCreatedAtSource(format: VaultTestFormat, stacking: Stacking) async throws {
-			let fixture = try format.makeFixture(stacking: stacking)
-			let dirIdCache = fixture.dirIdCache
-			fixture.provider.mutationHook = {
-				#expect(throws: Never.self) { try dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("created-id".utf8)) }
-			}
-			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"))
-			#expect(try dirIdCache.get(CloudPath("/Directory 2")) == nil)
+		/// Another device deleted `Directory 2` after this one used it. The move drops the dir ID remembered for that name, so the listing reads the dir file that was moved there.
+		@Test(arguments: VaultTestFormat.allCases)
+		func folderMovedOntoNameOfRememberedFolderIsReachedThere(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format, rootReferences: ["dir2": "dir2-id"])
+			let decorator = try format.makeDecorator(provider: provider, cryptor: format.makeCryptor())
+			_ = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 2"), withPageToken: nil)
+			try await Self.removeReference("dir2", from: provider, format: format)
+
+			try await decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"))
+
+			#expect(try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 2"), withPageToken: nil).items.map(\.name).sorted() == ["Directory 2", "File 1", "File 3"])
 		}
 
 		@Test(arguments: VaultTestFormat.allCases, Stacking.allCases)
@@ -993,7 +1163,7 @@ extension UnitTests {
 				try await fixture.provider.deleteFolder(at: referencePath)
 			}
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "ciphertext1")
-			_ = try await fixture.provider.uploadFile(from: localURL, to: CloudPath(format.filePath("dir1", in: VaultTestFormat.rootDirectory)), replaceExisting: false)
+			_ = try await fixture.provider.uploadFile(from: localURL, to: CloudPath(format.filePath("dir1", in: VaultTestFormat.rootDirectory)), mode: .createOnly)
 			let callCount = fixture.provider.calls.count
 			await #expect(throws: CloudProviderError.itemNotFound) { try await fixture.decorator.deleteFolder(at: folderPath) }
 			#expect(Self.mutationCalls.isDisjoint(with: fixture.provider.calls.dropFirst(callCount)))
@@ -1058,7 +1228,7 @@ extension UnitTests {
 			let fixture = try format.makeFixture(stacking: stacking)
 			let requests = fixture.provider.recordingRequests()
 			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext3")
-			_ = try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), replaceExisting: false)
+			_ = try await fixture.decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), mode: .createOnly)
 			let dirFilePath = format.dirFilePath("dir1", in: VaultTestFormat.rootDirectory)
 			let filePath = format.filePath("file2", in: VaultTestFormat.directory1)
 			switch format {
@@ -1127,8 +1297,241 @@ extension UnitTests {
 			try fixture.dirIdCache.addOrUpdate(CloudPath("/Directory 1"), dirId: Data("dir1-id".utf8))
 			try await fixture.decorator.moveFolder(from: CloudPath("/Directory 1"), to: CloudPath("/Directory 2"))
 			#expect(requests() == RecordedRequests(calls: [format.referenceMoveCall], moved: [format.referencePath("dir1", in: VaultTestFormat.rootDirectory): format.referencePath("dir2", in: VaultTestFormat.rootDirectory)]))
-			#expect(try Data("dir1-id".utf8) == fixture.dirIdCache.get(CloudPath("/Directory 2")))
+			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 2")) == nil)
 			#expect(try fixture.dirIdCache.get(CloudPath("/Directory 1")) == nil)
+		}
+
+		// MARK: - Replaced Folders
+
+		/// Another device moved `Directory 1` away and created a new one, which the next listing of the root lets the vault notice.
+		@Test(arguments: VaultTestFormat.allCases)
+		func readsGoToReplacedFolderOnceParentWasListed(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let requests = provider.recordingRequests()
+			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+
+			_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3"))
+			_ = try await decorator.downloadFile(from: CloudPath("/Directory 1/File 3"), to: localURL)
+			let itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: nil)
+
+			let newFile = format.filePath("file3", in: VaultTestFormat.directory3)
+			#expect(requests().metadataReads == [newFile])
+			#expect(requests().transfers == [format.dirFilePath("dir1", in: VaultTestFormat.rootDirectory), newFile])
+			#expect(requests().listings == [VaultTestFormat.directory3])
+			#expect(try String(contentsOf: localURL, encoding: .utf8) == "cleartext2")
+			#expect(itemList.items.map(\.name).sorted() == ["Directory 2", "File 2", "File 3"])
+		}
+
+		@Test(arguments: VaultTestFormat.allCases)
+		func readBelowNestedFolderGoesToReplacedFolder(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/Directory 2/File 3"))
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let requests = provider.recordingRequests()
+			let localURL = tmpDirURL.appending(component: UUID().uuidString, directoryHint: .notDirectory)
+
+			_ = try await decorator.downloadFile(from: CloudPath("/Directory 1/Directory 2/File 3"), to: localURL)
+
+			#expect(requests().transfers == [format.dirFilePath("dir1", in: VaultTestFormat.rootDirectory), format.dirFilePath("dir2", in: VaultTestFormat.directory3), format.filePath("file3", in: VaultTestFormat.directory4)])
+			#expect(try String(contentsOf: localURL, encoding: .utf8) == "cleartext2")
+		}
+
+		/// Without a listing of the parent, the vault keeps using the dir ID that it remembers, without a request to check it.
+		@Test(arguments: VaultTestFormat.allCases)
+		func rememberedFolderIsNotCheckedWithoutListingOfParent(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: nil)
+			let requests = provider.recordingRequests()
+
+			_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3"))
+			try await decorator.deleteFile(at: CloudPath("/Directory 1/File 3"))
+
+			let oldFile = format.filePath("file3", in: VaultTestFormat.directory1)
+			#expect(requests().metadataReads == [oldFile])
+			#expect(requests().transfers == [])
+			#expect(requests().deleted == [oldFile])
+		}
+
+		/// The new folder holds items of the same names, which the person hasn't seen yet. The refused mutation corrects the cache, so its repeat changes the new folder and never the one that was moved away.
+		@Test(arguments: VaultTestFormat.allCases, ReplacedFolderMutation.allCases)
+		func mutationOfReplacedFolderChangesNothing(format: VaultTestFormat, mutation: ReplacedFolderMutation) async throws {
+			let provider = try makeReplaceableVault(format: format, rootReferences: mutation == .moveFolderInto ? ["dir2": "dir2-id"] : [:])
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let callCount = provider.calls.count
+			let oldContents = contents(of: [VaultTestFormat.directory1, VaultTestFormat.directory2], in: provider)
+			let newContents = contents(of: [VaultTestFormat.directory3, VaultTestFormat.directory4], in: provider)
+
+			await #expect(throws: mutation.expectedError) { try await mutation.run(on: decorator, localDirectoryURL: tmpDirURL) }
+			#expect(Self.mutationCalls.isDisjoint(with: provider.calls.dropFirst(callCount)))
+
+			try await mutation.run(on: decorator, localDirectoryURL: tmpDirURL)
+			#expect(contents(of: [VaultTestFormat.directory1, VaultTestFormat.directory2], in: provider) == oldContents)
+			#expect(contents(of: [VaultTestFormat.directory3, VaultTestFormat.directory4], in: provider) != newContents)
+		}
+
+		/// The new folder holds a file of the name, so the file isn't gone, although the delete throws `itemNotFound`.
+		@Test(arguments: VaultTestFormat.allCases)
+		func deleteFileIfExistingRejectsForFileInReplacedFolder(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let newFile = format.filePath("file3", in: VaultTestFormat.directory3)
+
+			await #expect(throws: CloudProviderError.itemNotFound) { try await decorator.deleteFileIfExisting(at: CloudPath("/Directory 1/File 3")) }
+			#expect(provider.files[newFile] != nil)
+
+			try await decorator.deleteFileIfExisting(at: CloudPath("/Directory 1/File 3"))
+			#expect(provider.files[newFile] == nil)
+		}
+
+		/// During the listing, a lookup reads the folder's dir file, and then another device replaces the folder. The page can show the replacement, so the folder is checked again. This holds for each page, and the mark that an earlier page set is gone by then.
+		@Test(arguments: VaultTestFormat.allCases, [false, true])
+		func folderReplacedDuringListingIsNoticed(format: VaultTestFormat, isLaterPage: Bool) async throws {
+			let provider = try makeReplaceableVault(format: format, maxPageSize: 1)
+			let interruptedProvider = InterruptedProvider(provider)
+			let decorator = try format.makeDecorator(provider: interruptedProvider, cryptor: format.makeCryptor())
+			_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 1"))
+			let pageToken = try await isLaterPage ? #require(decorator.fetchItemList(forFolderAt: .root, withPageToken: nil).nextPageToken) : nil
+			let localDirectoryURL = tmpDirURL
+			interruptedProvider.interruptNextListing {
+				_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 1"))
+				try await VaultProviderDecoratorTests.replaceDirectory1(in: provider, format: format, localDirectoryURL: localDirectoryURL)
+			}
+
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: pageToken)
+
+			#expect(try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 2")).name == "File 2")
+		}
+
+		/// The creation still has to create the folder's directory after it wrote the dir file, its first upload. Another device replaces the folder in between, and a listing shows that to this one.
+		@Test(arguments: VaultTestFormat.allCases)
+		func folderReplacedDuringItsCreationIsNoticed(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let interruptedProvider = InterruptedProvider(provider)
+			let decorator = try format.makeDecorator(provider: interruptedProvider, cryptor: format.makeCryptor())
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext1")
+			let localDirectoryURL = tmpDirURL
+			try await VaultProviderDecoratorTests.removeReference("dir1", from: provider, format: format)
+			interruptedProvider.interruptNextUpload {
+				try await VaultProviderDecoratorTests.replaceDirectory1(in: provider, format: format, localDirectoryURL: localDirectoryURL)
+				_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			}
+
+			try await decorator.createFolder(at: CloudPath("/Directory 1"))
+
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 1"), mode: .createOnly) }
+			#expect(try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3")).name == "File 3")
+		}
+
+		/// A listing before the creation can't have shown another folder, so the new one needs no check.
+		@Test(arguments: VaultTestFormat.allCases)
+		func folderCreatedAfterListingIsUsedWithoutCheck(format: VaultTestFormat) async throws {
+			let fixture = try format.makeFixture(stacking: .shortening)
+			_ = try await fixture.decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			try await fixture.decorator.createFolder(at: CloudPath("/Directory 2"))
+			let requests = fixture.provider.recordingRequests()
+
+			_ = try await fixture.decorator.fetchItemList(forFolderAt: CloudPath("/Directory 2"), withPageToken: nil)
+
+			#expect(requests().listings == [VaultTestFormat.newDirectory])
+			#expect(requests().transfers == [])
+		}
+
+		/// The old folder holds an item of the name, and this device hasn't noticed yet that the folder was replaced. The conflict makes the vault check the folder before a retry. In vault format 6, a request before the first change finds the conflict.
+		@Test(arguments: VaultTestFormat.allCases, [false, true])
+		func conflictInReplacedFolderIsCheckedAgain(format: VaultTestFormat, isUpload: Bool) async throws {
+			let provider = try makeReplaceableVault(format: format)
+			let decorator = try await makeDecoratorThatUsedDirectory1(provider: provider, format: format)
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext1")
+			try await replaceDirectory1(in: provider, format: format)
+			let mutation = {
+				if isUpload {
+					_ = try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/Directory 2"), mode: .createOnly)
+				} else {
+					try await decorator.createFolder(at: CloudPath("/Directory 1/File 1"))
+				}
+			}
+
+			await #expect(throws: CloudProviderError.itemAlreadyExists) { try await mutation() }
+			await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await mutation() }
+		}
+
+		/// Another device deletes the folder during a mutation in it, which fails after it left an item in the directory. That directory stays here, so only the check of the folder keeps the retry out of it. The iOS app would take the item for its own finished upload.
+		@Test(arguments: VaultTestFormat.allCases, FailingMutation.allCases)
+		func retryAfterFailedMutationInDeletedFolderNoticesDeletion(format: VaultTestFormat, mutation: FailingMutation) async throws {
+			let localURL = try makeLocalFile(in: tmpDirURL, content: "cleartext1")
+			for isUpload in [false, true] {
+				let provider = try makeReplaceableVault(format: format)
+				let interruptedProvider = InterruptedProvider(provider)
+				let decorator = try format.makeDecorator(provider: interruptedProvider, cryptor: format.makeCryptor(), stacking: .shortening)
+				_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3"))
+				interruptedProvider.failNextMutation {
+					try await VaultProviderDecoratorTests.removeReference("dir1", from: provider, format: format)
+				}
+
+				await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await mutation.run(on: decorator, localURL: localURL) }
+
+				#expect(provider.folders.contains(VaultTestFormat.directory1))
+				if isUpload {
+					await #expect(throws: CloudProviderError.parentFolderDoesNotExist) { try await decorator.uploadFile(from: localURL, to: CloudPath("/Directory 1/File 2"), mode: .createOnly) }
+				} else {
+					await #expect(throws: CloudProviderError.itemNotFound) { try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3")) }
+				}
+			}
+		}
+
+		/// The items of the new directory couldn't follow those of the old one, and the decorator would leave out whatever it can't decrypt.
+		@Test(arguments: VaultTestFormat.allCases)
+		func laterPageOfReplacedFolderThrowsPageTokenInvalid(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format, maxPageSize: 1)
+			let decorator = try format.makeDecorator(provider: provider, cryptor: format.makeCryptor())
+			let firstPage = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: nil)
+			try await replaceDirectory1(in: provider, format: format)
+			_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			let requests = provider.recordingRequests()
+
+			await #expect(throws: CloudProviderError.pageTokenInvalid) { try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: firstPage.nextPageToken) }
+			#expect(requests().listings == [])
+		}
+
+		@Test(arguments: VaultTestFormat.allCases)
+		func pageTokenThatNamesNoDirectoryThrowsPageTokenInvalid(format: VaultTestFormat) async throws {
+			let provider = try makeReplaceableVault(format: format, maxPageSize: 1)
+			let decorator = try format.makeDecorator(provider: provider, cryptor: format.makeCryptor())
+
+			await #expect(throws: CloudProviderError.pageTokenInvalid) { try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: "1") }
+			#expect(!provider.calls.contains("fetchItemList"))
+		}
+
+		/// Until the parent is listed, a listing goes on in the folder that it began in. After it was, the later pages of an unchanged folder still work.
+		@Test(arguments: VaultTestFormat.allCases, [false, true])
+		func laterPagesContinueInListedFolder(format: VaultTestFormat, isReplaced: Bool) async throws {
+			let provider = try makeReplaceableVault(format: format, maxPageSize: 1)
+			let decorator = try format.makeDecorator(provider: provider, cryptor: format.makeCryptor())
+			var itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: nil)
+			if isReplaced {
+				try await replaceDirectory1(in: provider, format: format)
+			} else {
+				_ = try await decorator.fetchItemList(forFolderAt: .root, withPageToken: nil)
+			}
+
+			var names = itemList.items.map(\.name)
+			while let pageToken = itemList.nextPageToken {
+				itemList = try await decorator.fetchItemList(forFolderAt: CloudPath("/Directory 1"), withPageToken: pageToken)
+				names += itemList.items.map(\.name)
+			}
+
+			#expect(names.sorted() == ["Directory 2", "File 1", "File 3"])
 		}
 
 		// MARK: - Cancellation
@@ -1164,6 +1567,64 @@ extension UnitTests {
 		}
 
 		// MARK: - Internal
+
+		/// Returns a vault whose root holds `Directory 1` and `File 1`. `Directory 1` holds `File 1`, `File 3` and `Directory 2`, which holds another `File 3`. The directories of `dir3-id` and `dir4-id` hold what a replacement of `Directory 1` holds (see `replaceDirectory1(in:format:)`): `File 2`, `File 3` and `Directory 2`, which holds another `File 3`. The content of each `File 3` is `cleartext1` in the old folders and `cleartext2` in the new ones.
+		private func makeReplaceableVault(format: VaultTestFormat, rootReferences: [String: String] = [:], maxPageSize: Int = .max) throws -> CloudProviderMock {
+			let rootReferences = Dictionary(uniqueKeysWithValues: rootReferences.map { ("\(VaultTestFormat.rootDirectory)/\($0.key)", $0.value) })
+			let base = format.makeNestedProvider(references: ["\(VaultTestFormat.directory1)/dir2": "dir2-id", "\(VaultTestFormat.directory3)/dir2": "dir4-id"].merging(rootReferences) { $1 })
+			let files = [
+				format.filePath("file1", in: VaultTestFormat.rootDirectory): "ciphertext1",
+				format.filePath("file1", in: VaultTestFormat.directory1): "ciphertext1",
+				format.filePath("file3", in: VaultTestFormat.directory1): "ciphertext1",
+				format.filePath("file3", in: VaultTestFormat.directory2): "ciphertext1",
+				format.filePath("file2", in: VaultTestFormat.directory3): "ciphertext2",
+				format.filePath("file3", in: VaultTestFormat.directory3): "ciphertext2",
+				format.filePath("file3", in: VaultTestFormat.directory4): "ciphertext2"
+			].mapValues { Data($0.utf8) }
+			return CloudProviderMock(folders: base.folders, files: base.files.merging(files) { $1 }, maxPageSize: maxPageSize)
+		}
+
+		/// Returns a decorator that remembers the dir ID of `Directory 1`.
+		private func makeDecoratorThatUsedDirectory1(provider: CloudProviderMock, format: VaultTestFormat) async throws -> any CloudProvider {
+			let decorator = try format.makeDecorator(provider: provider, cryptor: format.makeCryptor())
+			_ = try await decorator.fetchItemMetadata(at: CloudPath("/Directory 1/File 3"))
+			return decorator
+		}
+
+		/// Moves `Directory 1` to another name and creates a new folder in its place, like another device.
+		private func replaceDirectory1(in provider: CloudProviderMock, format: VaultTestFormat) async throws {
+			try await VaultProviderDecoratorTests.replaceDirectory1(in: provider, format: format, localDirectoryURL: tmpDirURL)
+		}
+
+		private static func replaceDirectory1(in provider: CloudProviderMock, format: VaultTestFormat, localDirectoryURL: URL) async throws {
+			let referencePath = CloudPath(format.referencePath("dir1", in: VaultTestFormat.rootDirectory))
+			let movedPath = CloudPath(format.referencePath("moved", in: VaultTestFormat.rootDirectory))
+			switch format {
+			case .vf6:
+				try await provider.moveFile(from: referencePath, to: movedPath)
+			case .vf7:
+				try await provider.moveFolder(from: referencePath, to: movedPath)
+				try await provider.createFolder(at: referencePath)
+			}
+			_ = try await provider.uploadFile(from: makeLocalFile(in: localDirectoryURL, content: "dir3-id"), to: CloudPath(format.dirFilePath("dir1", in: VaultTestFormat.rootDirectory)), mode: .createOnly)
+		}
+
+		/// Deletes the root's reference to a folder, but not the folder's directory.
+		private static func removeReference(_ name: String, from provider: CloudProviderMock, format: VaultTestFormat) async throws {
+			let referencePath = CloudPath(format.referencePath(name, in: VaultTestFormat.rootDirectory))
+			switch format {
+			case .vf6:
+				try await provider.deleteFile(at: referencePath)
+			case .vf7:
+				try await provider.deleteFolder(at: referencePath)
+			}
+		}
+
+		/// The files below the directories with their data, and the folders there with `nil`.
+		private func contents(of directories: [String], in provider: CloudProviderMock) -> [String: Data?] {
+			let items = provider.files.mapValues(Optional.some).merging(provider.folders.map { ($0, nil) }) { $1 }
+			return items.filter { item in directories.contains { item.key.hasUTF8Prefix("\($0)/") } }
+		}
 
 		func assertDeleted(_ temporaryURLs: [URL], sourceLocation: SourceLocation = #_sourceLocation) {
 			#expect(!temporaryURLs.isEmpty, sourceLocation: sourceLocation)

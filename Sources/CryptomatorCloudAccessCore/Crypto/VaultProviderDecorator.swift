@@ -6,6 +6,7 @@
 //  Copyright © 2026 Skymatic GmbH. All rights reserved.
 //
 
+import CryptomatorCryptoLib
 import Foundation
 
 /// Wraps an error of a move's `onCommit`, so that no layer below converts it or takes it for a move that changed something. Its description names no detail of the underlying error, so that a provider's failure log doesn't print the caller's error.
@@ -23,6 +24,10 @@ private struct CommitHookFailure: Error, CustomStringConvertible {
  With this decorator, you can call the cloud provider methods with cleartext paths (relative to `vaultPath`) and the decorator passes ciphertext paths (absolute) to the delegate. It transparently encrypts/decrypts filenames and file contents according to the vault format of its layout.
 
  Use `VaultProviderFactory` to create a new crypto decorator. It stacks the decorator onto the shortening decorator of its format, which is needed to be fully compatible with the format.
+
+ The decorator remembers which directory belongs to a folder, but another device can move the folder away and create a new one at its path. The decorator therefore reads the folder's dir file again on the first use after a page of its parent's listing arrived, or after an upload, a folder creation or a move into the folder failed. A folder delete always reads the dir files. Without such a read, an operation still reaches the directory of the folder that was moved away. On a provider that resolves paths through cached item IDs, the listing also has to refresh the ID of the folder's reference.
+
+ If the folder was replaced, a metadata read, a download and a listing go to the new one. Any other operation changes nothing and throws. It throws `CloudProviderError.parentFolderDoesNotExist` for the folder that an upload, a folder creation or a move goes into, and `CloudProviderError.itemNotFound` for a folder delete and for the folder of a file delete or of a move's source. The next call goes to the new folder.
  */
 final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 	private static var moveReceiptBindingInput: Data {
@@ -76,19 +81,29 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			return try await fetchRootMetadata()
 		}
 		try cleartextCloudPath.checkAsSource()
-		let parentDirId = try await parentDirId(of: cleartextCloudPath)
+		let parentDirId = try await parentDirId(of: cleartextCloudPath, refusingReplaced: false)
 		let ciphertextMetadata = try await layout.fetchCiphertextMetadata(cleartextCloudPath, parentDirId: parentDirId, in: self)
 		return try cleartextMetadata(ciphertextMetadata, cleartextParentPath: cleartextCloudPath.deletingLastPathComponent(), parentDirId: parentDirId)
 	}
 
+	/// A page token names the listed directory, because the items of a directory that no longer belongs to the folder couldn't be decrypted and would be left out. If the folder was replaced since the page before, the call throws `CloudProviderError.pageTokenInvalid` once the replacement is noticed.
 	@concurrent
 	func fetchItemList(forFolderAt cleartextCloudPath: CloudPath, withPageToken pageToken: String?) async throws -> CloudItemList {
 		try Task.checkCancellation()
 		let dirId = try await dirId(of: cleartextCloudPath)
 		let dirPath = try dirPath(of: dirId)
+		let pageTokenPrefix = try cryptor.encryptDirId(dirId) + ":"
+		let ciphertextPageToken = try pageToken.map { pageToken in
+			guard let ciphertextPageToken = pageToken.removingUTF8Prefix(pageTokenPrefix) else {
+				throw CloudProviderError.pageTokenInvalid
+			}
+			return ciphertextPageToken
+		}
 		try Task.checkCancellation()
-		let ciphertextList = try await delegate.fetchItemList(forFolderAt: dirPath, withPageToken: pageToken)
-		return cleartextList(ciphertextList, cleartextParentPath: cleartextCloudPath, parentDirId: dirId)
+		let ciphertextList = try await delegate.fetchItemList(forFolderAt: dirPath, withPageToken: ciphertextPageToken)
+		// Only now, because the page refreshes the item IDs through which some providers read the dir files.
+		try dirIdCache.markSubfolders(of: cleartextCloudPath)
+		return cleartextList(ciphertextList, cleartextParentPath: cleartextCloudPath, parentDirId: dirId).prefixingPageToken(with: pageTokenPrefix)
 	}
 
 	@concurrent
@@ -101,7 +116,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		defer {
 			try? FileManager.default.removeItem(at: ciphertextLocalURL)
 		}
-		let parentDirId = try await parentDirId(of: cleartextCloudPath)
+		let parentDirId = try await parentDirId(of: cleartextCloudPath, refusingReplaced: false)
 		let ciphertextMetadata = try await layout.downloadCiphertextFile(cleartextCloudPath, parentDirId: parentDirId, in: self) { ciphertextCloudPath in
 			try await delegate.downloadFile(from: ciphertextCloudPath, to: ciphertextLocalURL, progress: phases[0], onTaskCreation: onTaskCreation)
 		}
@@ -114,7 +129,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 	}
 
 	@concurrent
-	func uploadFile(from cleartextLocalURL: URL, to cleartextCloudPath: CloudPath, replaceExisting: Bool, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
+	func uploadFile(from cleartextLocalURL: URL, to cleartextCloudPath: CloudPath, mode: CloudUploadMode, progress: Progress?, onTaskCreation: (@concurrent @Sendable (URLSessionUploadTask) async -> Void)?) async throws -> CloudItemMetadata {
 		precondition(cleartextLocalURL.isFileURL)
 		try Task.checkCancellation()
 		let cleartextFile = try LocalUploadFile(cleartextLocalURL)
@@ -125,17 +140,19 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 			try? FileManager.default.removeItem(at: ciphertextLocalURL)
 		}
 		let parentDirId = try await parentDirId(ofTarget: cleartextCloudPath)
-		try await layout.checkUploadTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
-		let ciphertextCloudPath = try layout.fileCiphertextPath(cleartextCloudPath, parentDirId: parentDirId, in: self)
-		do {
-			try await cryptor.encryptContent(from: cleartextFile.url, to: ciphertextLocalURL, progress: phases[1])
-		} catch CocoaError.fileReadNoSuchFile, POSIXError.ENOENT {
-			throw CloudProviderError.itemNotFound
-		} catch POSIXError.EISDIR {
-			throw CloudProviderError.itemTypeMismatch
+		let ciphertextMetadata = try await markingParentOnFailure(ofTarget: cleartextCloudPath) {
+			try await layout.checkUploadTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
+			let ciphertextCloudPath = try layout.fileCiphertextPath(cleartextCloudPath, parentDirId: parentDirId, in: self)
+			do {
+				try await cryptor.encryptContent(from: cleartextFile.url, to: ciphertextLocalURL, progress: phases[1])
+			} catch CocoaError.fileReadNoSuchFile, POSIXError.ENOENT {
+				throw CloudProviderError.itemNotFound
+			} catch POSIXError.EISDIR {
+				throw CloudProviderError.itemTypeMismatch
+			}
+			try Task.checkCancellation()
+			return try await delegate.uploadFile(from: ciphertextLocalURL, to: ciphertextCloudPath, mode: mode, progress: phases[0], onTaskCreation: onTaskCreation)
 		}
-		try Task.checkCancellation()
-		let ciphertextMetadata = try await delegate.uploadFile(from: ciphertextLocalURL, to: ciphertextCloudPath, replaceExisting: replaceExisting, progress: phases[0], onTaskCreation: onTaskCreation)
 		let cleartextMetadata = try cleartextMetadata(ciphertextMetadata, cleartextParentPath: cleartextCloudPath.deletingLastPathComponent(), parentDirId: parentDirId)
 		phases.completeTransfer()
 		return cleartextMetadata
@@ -156,17 +173,20 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		try await layout.prepareFolderCreation(dirIdFileURL: dirIdFileURL, preparedFileURL: preparedFileURL, in: self)
 		let dirPath = try dirPath(of: dirId)
 		let invalidationGeneration = dirIdCache.invalidationGeneration()
+		let markBeforeCreation = dirIdCache.latestMarkNumber()
 		let parentDirId = try await parentDirId(ofTarget: cleartextCloudPath)
-		try await layout.checkFolderCreationTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
-		let referencePath = try layout.folderReferencePath(cleartextCloudPath, parentDirId: parentDirId, in: self)
-		try Task.checkCancellation()
-		try await withoutCancellation {
-			try await self.layout.createReference(at: referencePath, dirIdFileURL: dirIdFileURL, in: self)
-			try await self.delegate.createFolderIfMissing(at: dirPath.deletingLastPathComponent())
-			// The dir ID is new, so a directory that is present is the one that this call created despite a server error.
-			try await self.delegate.createFolderIfMissing(at: dirPath)
-			try await self.layout.didCreateDirectory(at: dirPath, preparedFileURL: preparedFileURL, in: self)
-			try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
+		try await markingParentOnFailure(ofTarget: cleartextCloudPath) {
+			try await layout.checkFolderCreationTarget(cleartextCloudPath, parentDirId: parentDirId, in: self)
+			let referencePath = try layout.folderReferencePath(cleartextCloudPath, parentDirId: parentDirId, in: self)
+			try Task.checkCancellation()
+			try await withoutCancellation {
+				try await self.layout.createReference(at: referencePath, dirIdFileURL: dirIdFileURL, in: self)
+				try await self.delegate.createFolderIfMissing(at: dirPath.deletingLastPathComponent())
+				// The dir ID is new, so a directory that is present is the one that this call created despite a server error.
+				try await self.delegate.createFolderIfMissing(at: dirPath)
+				try await self.layout.didCreateDirectory(at: dirPath, preparedFileURL: preparedFileURL, in: self)
+				try self.dirIdCache.addOrUpdate(cleartextCloudPath, dirId: dirId, confirmingMarksUpTo: markBeforeCreation, unlessInvalidatedSince: invalidationGeneration)
+			}
 		}
 	}
 
@@ -174,7 +194,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 	func deleteFile(at cleartextCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		try cleartextCloudPath.checkAsSource()
-		let parentDirId = try await parentDirId(of: cleartextCloudPath)
+		let parentDirId = try await parentDirId(of: cleartextCloudPath, refusingReplaced: true)
 		let ciphertextCloudPath = try layout.fileCiphertextPath(cleartextCloudPath, parentDirId: parentDirId, in: self)
 		try Task.checkCancellation()
 		try await delegate.deleteFile(at: ciphertextCloudPath)
@@ -215,36 +235,32 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let targetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
 		let ciphertextTargetCloudPath = try layout.fileCiphertextPath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
-		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
+		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath, refusingReplaced: true)
 		let ciphertextSourceCloudPath = try layout.fileCiphertextPath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
-		// A storage that can leave a moved item at its source must not copy a folder's reference through a file move, because no receipt covers it.
-		if physicalProvider is CommitPointMoving, try await layout.fileMoveCopiesDirReference(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath, in: self) {
-			throw CloudProviderError.itemTypeMismatch
+		try await markingParentOnFailure(ofTarget: cleartextTargetCloudPath) {
+			// A storage that can leave a moved item at its source must not copy a folder's reference through a file move, because no receipt covers it.
+			if physicalProvider is CommitPointMoving, try await layout.fileMoveCopiesDirReference(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath, in: self) {
+				throw CloudProviderError.itemTypeMismatch
+			}
+			try Task.checkCancellation()
+			try await delegate.moveFile(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath)
 		}
-		try Task.checkCancellation()
-		try await delegate.moveFile(from: ciphertextSourceCloudPath, to: ciphertextTargetCloudPath)
 	}
 
+	/// Moves the folder that is at the source now, also if it replaced the one that the cache holds.
 	@concurrent
 	func moveFolder(from cleartextSourceCloudPath: CloudPath, to cleartextTargetCloudPath: CloudPath) async throws {
 		try Task.checkCancellation()
 		try cleartextSourceCloudPath.checkAsSource()
 		try cleartextTargetCloudPath.checkAsTarget()
 		try checkTarget(cleartextTargetCloudPath, isOutside: cleartextSourceCloudPath)
-		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let targetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
 		let targetReferencePath = try layout.folderReferencePath(cleartextTargetCloudPath, parentDirId: targetParentDirId, in: self)
-		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
+		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath, refusingReplaced: true)
 		let sourceReferencePath = try layout.folderReferencePath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
-		// Read before the move, because once the move took effect, a folder created at the source caches its own dir ID there, which the target must not get.
-		let cachedSourceDirId = try dirIdCache.get(cleartextSourceCloudPath)
 		try Task.checkCancellation()
-		try await completingMove {
-			try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: nil, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
-		} finalize: {
-			try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: cachedSourceDirId, unlessInvalidatedSince: invalidationGeneration)
-		}
+		try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: nil, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 	}
 
 	// MARK: - VaultProvider API
@@ -258,10 +274,9 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		guard physicalProvider is CommitPointMoving else {
 			return try await moveFolder(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
 		}
-		let invalidationGeneration = dirIdCache.invalidationGeneration()
 		// The target's parent first, so that a missing source parent can't hide a missing target parent.
 		let cachedTargetParentDirId = try await parentDirId(ofTarget: cleartextTargetCloudPath)
-		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath)
+		let sourceParentDirId = try await parentDirId(of: cleartextSourceCloudPath, refusingReplaced: true)
 		let sourceReferencePath = try layout.folderReferencePath(cleartextSourceCloudPath, parentDirId: sourceParentDirId, in: self)
 		let physicalSourceReferencePath = layout.physicalReferencePath(sourceReferencePath, in: self)
 		// Without a readable, non-empty dir file, the move copies no reference to a directory, and the plain move reports what is at the source.
@@ -290,12 +305,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		}
 		try Task.checkCancellation()
 		do {
-			try await completingMove {
-				try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
-			} finalize: {
-				// The dir ID read from the source's dir file, because a cached one may be stale.
-				try dirIdCache.commitMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath, dirId: dirId, unlessInvalidatedSince: invalidationGeneration)
-			}
+			try await moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, uncaching: cleartextSourceCloudPath, and: cleartextTargetCloudPath)
 		} catch let failure as CommitHookFailure {
 			// The hook runs before the first remote change, so nothing was moved.
 			throw failure.underlying
@@ -342,15 +352,15 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 
 	/// Throws `CloudProviderError.itemTypeMismatch` for a file at the path.
 	func dirId(of cleartextPath: CloudPath) async throws -> Data {
-		guard case let .directory(dirId) = try await cachedDirIdReadResult(of: cleartextPath) else {
+		guard case let .directory(dirId) = try await cachedDirIdReadResult(of: cleartextPath, refusingReplaced: false) else {
 			throw CloudProviderError.itemTypeMismatch
 		}
 		return dirId
 	}
 
-	/// Throws `CloudProviderError.itemNotFound` for a file at the parent's path, because no item lies below a file.
-	func parentDirId(of cleartextPath: CloudPath) async throws -> Data {
-		guard case let .directory(dirId) = try await cachedDirIdReadResult(of: cleartextPath.deletingLastPathComponent()) else {
+	/// Throws `CloudProviderError.itemNotFound` for a file at the parent's path, because no item lies below a file, and with `refusingReplaced` if the read of a dir file shows that the parent or a folder that contains it was replaced.
+	func parentDirId(of cleartextPath: CloudPath, refusingReplaced: Bool) async throws -> Data {
+		guard case let .directory(dirId) = try await cachedDirIdReadResult(of: cleartextPath.deletingLastPathComponent(), refusingReplaced: refusingReplaced) else {
 			throw CloudProviderError.itemNotFound
 		}
 		return dirId
@@ -358,7 +368,7 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 
 	func parentDirId(ofTarget cleartextPath: CloudPath) async throws -> Data {
 		do {
-			return try await parentDirId(of: cleartextPath)
+			return try await parentDirId(of: cleartextPath, refusingReplaced: true)
 		} catch CloudProviderError.itemNotFound {
 			throw CloudProviderError.parentFolderDoesNotExist
 		}
@@ -375,8 +385,8 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		return try cryptor.encryptFileName(cleartextPath.lastPathComponent, dirId: parentDirId, encoding: layout.fileNameEncoding)
 	}
 
-	private func cachedDirIdReadResult(of cleartextPath: CloudPath) async throws -> DirIdReadResult {
-		return try await dirIdCache.get(cleartextPath, onMiss: { try await self.layout.readDirId($0, parentDirId: $1, refusingAlias: false, in: self) })
+	private func cachedDirIdReadResult(of cleartextPath: CloudPath, refusingReplaced: Bool) async throws -> DirIdReadResult {
+		return try await dirIdCache.get(cleartextPath, refusingReplaced: refusingReplaced, onMiss: { try await self.layout.readDirId($0, parentDirId: $1, refusingAlias: false, in: self) })
 	}
 
 	// MARK: - Decryption
@@ -386,7 +396,9 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		let cleartextName = try cryptor.decryptFileName(ciphertextBaseName, dirId: parentDirId, encoding: layout.fileNameEncoding)
 		let cleartextPath = cleartextParentPath.appendingPathComponent(cleartextName)
 		let cleartextSize = try cleartextSize(ciphertextMetadata.size, itemType: itemType)
-		return CloudItemMetadata(name: cleartextName, cloudPath: cleartextPath, itemType: itemType, lastModifiedDate: ciphertextMetadata.lastModifiedDate, size: cleartextSize)
+		// A folder's or symlink's metadata can be that of its ciphertext file, which has a version.
+		let version = itemType == .file ? ciphertextMetadata.version : nil
+		return CloudItemMetadata(name: cleartextName, cloudPath: cleartextPath, itemType: itemType, lastModifiedDate: ciphertextMetadata.lastModifiedDate, size: cleartextSize, version: version)
 	}
 
 	private func cleartextSize(_ ciphertextSize: Int?, itemType: CloudItemType) throws -> Int? {
@@ -417,22 +429,47 @@ final class VaultProviderDecorator<Layout: VaultLayout>: VaultProvider {
 		return CloudItemMetadata(name: CloudPath.root.lastPathComponent, cloudPath: .root, itemType: .folder, lastModifiedDate: metadata.lastModifiedDate, size: nil)
 	}
 
-	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source. `String` equality takes canonically equivalent spellings for equal, as the cryptor encrypts names in NFC.
+	/// Throws `CloudProviderError.invalidPath` for a target strictly below the source. Names are compared in the form in which the cryptor encrypts them, which `String` equality doesn't match for every name (e.g. with U+0F73 before or after another combining mark).
 	private func checkTarget(_ cleartextTargetCloudPath: CloudPath, isOutside cleartextSourceCloudPath: CloudPath) throws {
 		let sourceComponents = cleartextSourceCloudPath.pathComponents
 		let targetComponents = cleartextTargetCloudPath.pathComponents
-		if targetComponents.count > sourceComponents.count, targetComponents.starts(with: sourceComponents) {
+		if targetComponents.count > sourceComponents.count, targetComponents.starts(with: sourceComponents, by: { $0.nfcNormalized().utf8.elementsEqual($1.nfcNormalized().utf8) }) {
 			throw CloudProviderError.invalidPath
 		}
 	}
 
-	/// Moves a folder's reference. If the move throws, except where the hook threw or only leftovers remain at the source, neither cleartext path keeps a cached dir ID, because the provider may have applied the move although it threw. A failed invalidation doesn't replace the move's error.
+	/// Moves a folder's reference and drops the cached dir IDs of both cleartext paths, also if the move throws, because the provider may have applied it nevertheless. They stay only if the hook threw. A failed invalidation doesn't replace the error of a move that failed.
 	private func moveReference(from sourceReferencePath: CloudPath, to targetReferencePath: CloudPath, beforeFirstChange: MoveCommitHook?, uncaching cleartextSourceCloudPath: CloudPath, and cleartextTargetCloudPath: CloudPath) async throws {
 		do {
-			try await layout.moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, in: self)
+			try await completingMove {
+				try await markingParentOnFailure(ofTarget: cleartextTargetCloudPath) {
+					try await layout.moveReference(from: sourceReferencePath, to: targetReferencePath, beforeFirstChange: beforeFirstChange, in: self)
+				}
+			} finalize: {
+				try uncacheMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
+			}
 		} catch let error where !(error is CommitHookFailure) && error as? CloudProviderError != .moveCompletedWithSourceRemaining {
-			try? dirIdCache.invalidate(cleartextSourceCloudPath)
-			try? dirIdCache.invalidate(cleartextTargetCloudPath)
+			try? uncacheMove(from: cleartextSourceCloudPath, to: cleartextTargetCloudPath)
+			throw error
+		}
+	}
+
+	/// Drops the cached dir IDs of both paths of a folder move. The target caches none, because the one cached for the source can be outdated.
+	private func uncacheMove(from cleartextSourceCloudPath: CloudPath, to cleartextTargetCloudPath: CloudPath) throws {
+		try dirIdCache.invalidate(cleartextSourceCloudPath)
+		try dirIdCache.invalidate(cleartextTargetCloudPath)
+	}
+
+	/**
+	 Runs the checks and requests that put an item into the target's parent folder, and marks that folder if they fail, except if only leftovers remain at a move's source.
+
+	 The folder can be gone by then, and the item can lie in a directory that no folder refers to anymore. Without the mark, a retry would reach that directory through the cached dir ID, find its own item there and count as done, or write into it. Marking this one folder is enough even if the other device deleted a folder above it, because that delete also removes this folder's dir file. A failed write of the mark doesn't replace the error of the requests.
+	 */
+	private func markingParentOnFailure<T>(ofTarget cleartextPath: CloudPath, _ requests: () async throws -> T) async throws -> T {
+		do {
+			return try await requests()
+		} catch let error where error as? CloudProviderError != .moveCompletedWithSourceRemaining {
+			try? dirIdCache.markFolder(cleartextPath.deletingLastPathComponent())
 			throw error
 		}
 	}

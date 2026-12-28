@@ -84,6 +84,13 @@ extension IntegrationTests.ProviderSpecific {
 			}
 		}
 
+		@Test
+		func versionSavedDuringUploadSessionIsKept() async throws {
+			try await withIntegrationFixture(SharePointTests.backend) { context in
+				try await MicrosoftGraphTests.expectChunkedUploadToLoseRace(tokenSource: SharedCredentials.sharePoint.tokenSource, driveIdentifier: SharePointTestDrive.shared.identifier(), in: context)
+			}
+		}
+
 		private static func makeFolder(in context: IntegrationTestContext) async throws -> MicrosoftGraphTestFolder {
 			return try await MicrosoftGraphTestFolder(tokenSource: SharedCredentials.sharePoint.tokenSource, driveIdentifier: SharePointTestDrive.shared.identifier(), context: context)
 		}

@@ -242,11 +242,10 @@ final class SplitURLSession: Sendable {
 		let cancelsBeforeResume: Bool
 	}
 
-	private static let foregroundSessionDescription = "foreground"
-
 	private let transferSession: URLSession
 	private let transferSessionDescription: String
 	private let metadataSession: URLSession
+	private let foregroundSessionDescription: String
 	private let ownedSessions: [URLSession]
 	private let challengeHandler: ChallengeHandler?
 	private let hooks: Hooks
@@ -254,9 +253,10 @@ final class SplitURLSession: Sendable {
 	/**
 	 - Parameter configuration: The configuration of the transfer session. A background configuration gets its session from `registry`.
 	 - Parameter metadataConfiguration: Without one, a background `configuration` gets a hardened `.default` metadata session, and a foreground one shares its session with the metadata requests.
+	 - Parameter foregroundSessionDescription: The name of the foreground sessions in the debug log.
 	 - Parameter challengeHandler: Decides every authentication challenge of the requests. Without one, the system handles them.
 	 */
-	init(configuration: URLSessionConfiguration, metadataConfiguration: URLSessionConfiguration? = nil, challengeHandler: ChallengeHandler? = nil, hooks: Hooks = Hooks(), registry: BackgroundURLSessionRegistry = .shared) {
+	init(configuration: URLSessionConfiguration, metadataConfiguration: URLSessionConfiguration? = nil, foregroundSessionDescription: String = "foreground", challengeHandler: ChallengeHandler? = nil, hooks: Hooks = Hooks(), registry: BackgroundURLSessionRegistry = .shared) {
 		let delegate = SplitURLSessionDelegate.shared
 		var ownedSessions = [URLSession]()
 		if let identifier = configuration.identifier {
@@ -264,7 +264,7 @@ final class SplitURLSession: Sendable {
 			self.transferSessionDescription = "background \(identifier)"
 		} else {
 			self.transferSession = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-			self.transferSessionDescription = SplitURLSession.foregroundSessionDescription
+			self.transferSessionDescription = foregroundSessionDescription
 			ownedSessions.append(transferSession)
 		}
 		if let metadataConfiguration {
@@ -276,6 +276,7 @@ final class SplitURLSession: Sendable {
 		} else {
 			self.metadataSession = transferSession
 		}
+		self.foregroundSessionDescription = foregroundSessionDescription
 		self.ownedSessions = ownedSessions
 		self.challengeHandler = challengeHandler
 		self.hooks = hooks
@@ -293,7 +294,7 @@ final class SplitURLSession: Sendable {
 	/// - Parameter bodyLimit: The maximum length of the response body. A longer body is discarded and cancels the task, and the outcome records `SplitURLSessionError.responseBodyTooLarge`.
 	func data(_ request: URLRequest, bodyLimit: Int?, bodyLogging: HTTPDebugLogger.BodyLogging, urlLogging: HTTPDebugLogger.URLLogging = .redacted) async throws -> Outcome {
 		let onTaskCreation: (@concurrent @Sendable (URLSessionDataTask) async -> Void)? = nil
-		let attempt = Attempt(sessionDescription: SplitURLSession.foregroundSessionDescription, bodyLimit: bodyLimit, bodyLogging: bodyLogging, urlLogging: urlLogging, downloadHandler: nil, cancelsBeforeResume: false)
+		let attempt = Attempt(sessionDescription: foregroundSessionDescription, bodyLimit: bodyLimit, bodyLogging: bodyLogging, urlLogging: urlLogging, downloadHandler: nil, cancelsBeforeResume: false)
 		return try await perform(metadataSession.dataTask(with: request), request: request, attempt: attempt, progress: nil, onTaskCreation: onTaskCreation)
 	}
 
@@ -304,7 +305,7 @@ final class SplitURLSession: Sendable {
 		case .transfer:
 			(transferSession, transferSessionDescription)
 		case .metadata:
-			(metadataSession, SplitURLSession.foregroundSessionDescription)
+			(metadataSession, foregroundSessionDescription)
 		}
 		let attempt = Attempt(sessionDescription: sessionDescription, bodyLimit: nil, bodyLogging: bodyLogging, urlLogging: urlLogging, downloadHandler: handler, cancelsBeforeResume: cancelsBeforeResume)
 		return try await perform(session.downloadTask(with: request), request: request, attempt: attempt, progress: progress, onTaskCreation: onTaskCreation)

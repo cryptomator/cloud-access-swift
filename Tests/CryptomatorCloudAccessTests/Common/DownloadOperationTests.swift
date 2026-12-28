@@ -28,21 +28,22 @@ extension UnitTests {
 			removeItemRecordingFailure(at: tmpDirURL)
 		}
 
-		@Test
-		func testDownload() async throws {
+		@Test(arguments: [CloudItemVersion("1"), nil])
+		func testDownload(version: CloudItemVersion?) async throws {
 			let stagedFile = OSAllocatedUnfairLock<URL?>(initialState: nil)
 			let downloadedMetadata = try await DownloadOperation.download(to: destinationURL, transfer: { stagedURL in
 				#expect(!FileManager.default.fileExists(atPath: stagedURL.path))
 				#expect(try ProcessTemporaryDirectory.shared.directoryURL().path == stagedURL.deletingLastPathComponent().path)
 				try "hello world".write(to: stagedURL, atomically: true, encoding: .utf8)
 				stagedFile.withLock { $0 = stagedURL }
-				return self.itemMetadata
+				return self.itemMetadata.replacingVersion(with: version)
 			})
 			#expect(downloadedMetadata.name == "file")
 			#expect(CloudPath("/file") == downloadedMetadata.cloudPath)
 			#expect(downloadedMetadata.itemType == .file)
 			#expect(Date(timeIntervalSince1970: 0) == downloadedMetadata.lastModifiedDate)
 			#expect(downloadedMetadata.size == 11)
+			#expect(downloadedMetadata.version == version)
 			#expect(try String(contentsOf: destinationURL, encoding: .utf8) == "hello world")
 			try assertDeleted(stagedFile.withLock { $0 })
 		}

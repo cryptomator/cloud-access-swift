@@ -19,6 +19,11 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # GitHub runs a step without `shell` as `bash -e`. Only an explicit `bash` adds `-o pipefail`, so that a pipe fails if any of its commands does.
+    shell: bash
+
 jobs:
   build:
     name: Build and test
@@ -63,7 +68,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         run: |
-          set -o pipefail
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/simslim.tar.gz" "https://github.com/MobAI-App/simslim/releases/download/v$SIMSLIM_VERSION/simslim-v$SIMSLIM_VERSION-macos-arm64.tar.gz"
           echo "$SIMSLIM_SHA256  $RUNNER_TEMP/simslim.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/simslim.tar.gz" -C "$RUNNER_TEMP" simslim
@@ -95,7 +99,7 @@ jobs:
         background: true
         run: python3 -I -m unittest discover -s Scripts/integration-tests/tests
       - name: Build
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES COMPILATION_CACHE_ENABLE_CACHING=YES | tee "$RUNNER_TEMP/xcodebuild-build.log" | xcbeautify
+        run: env NSUnbufferedIO=YES xcodebuild clean build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -enableCodeCoverage YES COMPILATION_CACHE_ENABLE_CACHING=YES | tee "$RUNNER_TEMP/xcodebuild-build.log" | xcbeautify
         env:
           CLOUD_ACCESS_WARNINGS_AS_ERRORS: '1'
       - name: Check that the package's modules compile with -warnings-as-errors
@@ -112,7 +116,7 @@ jobs:
       - name: Wait for the lint and the integration test script's tests
         wait-all:
       - name: Test
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild test-without-building -xctestrun $(find . -type f -name "*.xctestrun") -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -only-testing:CryptomatorCloudAccessTests -test-timeouts-enabled YES -collect-test-diagnostics never | xcbeautify
+        run: env NSUnbufferedIO=YES xcodebuild test-without-building -xctestrun $(find . -type f -name "*.xctestrun") -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH -only-testing:CryptomatorCloudAccessTests -test-timeouts-enabled YES -collect-test-diagnostics never | xcbeautify
       - name: Print unit-test failures
         if: failure()
         # xcbeautify drops the messages of Swift Testing issues.
@@ -122,7 +126,6 @@ jobs:
         if: env.HAS_SONAR_TOKEN == 'true'
         # The report's absolute paths are made relative to the repository, because the scan's job checks it out at a different path.
         run: |
-          set -o pipefail
           xcresult_path=$(find $DERIVED_DATA_PATH/Logs/Test -name "*.xcresult" | head -n 1)
           bash Scripts/xccov-to-sonarqube-generic.sh "$xcresult_path" | sed "s|$GITHUB_WORKSPACE/||" > sonarqube-generic-coverage.xml
       - name: Upload coverage report
@@ -210,7 +213,7 @@ jobs:
           xcodebuild -version
       - *slim-simulator
       - name: Build
-        run: set -o pipefail && env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH COMPILATION_CACHE_ENABLE_CACHING=YES | xcbeautify
+        run: env NSUnbufferedIO=YES xcodebuild build-for-testing -scheme 'CryptomatorCloudAccess-Package' -destination "name=$DEVICE" -derivedDataPath $DERIVED_DATA_PATH COMPILATION_CACHE_ENABLE_CACHING=YES | xcbeautify
       - name: Determine previous attempt
         id: previous-attempt
         if: github.run_attempt > 1
